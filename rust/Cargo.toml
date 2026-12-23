@@ -1,0 +1,91 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/stage-core",
+    "crates/ue-iostore",
+    "crates/ue-asset",
+    "crates/wrcg-formats",
+    "crates/acr-builder",
+    "crates/stage-studio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Stage Studio Rust Rewrite"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+byteorder = "1.5"
+flate2 = "1.1"
+glam = "0.33"
+half = "2.7"
+libloading = "0.8"
+nalgebra = "0.34"
+rayon = "1.12"
+regex = "1.13"
+ruzstd = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+] }
+
+stage-core = { path = "crates/stage-core" }
+ue-iostore = { path = "crates/ue-iostore" }
+ue-asset = { path = "crates/ue-asset" }
+wrcg-formats = { path = "crates/wrcg-formats" }
+acr-builder = { path = "crates/acr-builder" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_qualifications = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+dbg_macro = "deny"
+print_stdout = "warn"
+# Narrow, justified domain allows for 3D geometry, binary parsers & UE5/WRCG math:
+cast_precision_loss = "allow"      # f32/f64 coordinate, terrain & pixel math intentionally widens/narrows indices
+cast_possible_truncation = "allow" # binary format serializers & mesh/image bounds are validated by format invariants
+cast_sign_loss = "allow"           # non-negative grid/buffer indices converted between signed UE/Kunos coords and usize
+cast_possible_wrap = "allow"       # signed/unsigned FName, export & chunk offsets in UE5 and WRCG binary layouts
+many_single_char_names = "allow"   # 3D math, polar SVD & spline code uses standard x/y/z/u/v/r/s/t symbols
+similar_names = "allow"            # paired format/coordinate names (e.g. wrcg/ue, uasset/uexp, min/max)
+must_use_candidate = "allow"       # avoid noisy #[must_use] churn on pure helper getters and builders
+missing_errors_doc = "allow"       # internal crate Result helpers do not require redundant # Errors boilerplate
+missing_panics_doc = "allow"       # avoid boilerplate # Panics sections on internal slice/index helpers
+module_name_repetitions = "allow"  # domain types like P3dMesh, UAssetPackage, HismClusterBuilder are clearer prefixed
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+# Compile heavy third-party dependencies optimized in dev so local tests and runs stay fast
+# while fast-iterating workspace crates keep opt-level = 0 incremental relinks.
+[profile.dev.package."*"]
+opt-level = 3
+
+# Compute-heavy binary parser, compression & geometry leaf crates benefit from opt-level = 2 in dev/tests.
+[profile.dev.package.wrcg-formats]
+opt-level = 2
+
+[profile.dev.package.ue-iostore]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

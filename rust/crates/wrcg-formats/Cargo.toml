@@ -1,0 +1,19 @@
+[package]
+name = "wrcg-formats"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+byteorder.workspace = true
+flate2.workspace = true
+glam.workspace = true
+half.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+stage-core.workspace = true
+
+[lints]
+workspace = true

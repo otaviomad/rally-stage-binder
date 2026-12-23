@@ -1,0 +1,19 @@
+[package]
+name = "stage-studio"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "stage-studio"
+path = "src/main.rs"
+
+[dependencies]
+acr-builder.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+stage-core.workspace = true
+ue-asset.workspace = true
+ue-iostore.workspace = true
+
+[lints]
+workspace = true

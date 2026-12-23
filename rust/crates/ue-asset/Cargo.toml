@@ -1,0 +1,15 @@
+[package]
+name = "ue-asset"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+byteorder.workspace = true
+ruzstd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+stage-core.workspace = true
+
+[lints]
+workspace = true

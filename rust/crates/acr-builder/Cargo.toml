@@ -1,0 +1,19 @@
+[package]
+name = "acr-builder"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+glam.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+stage-core.workspace = true
+ue-asset.workspace = true
+ue-iostore.workspace = true
+wrcg-formats.workspace = true
+
+[lints]
+workspace = true

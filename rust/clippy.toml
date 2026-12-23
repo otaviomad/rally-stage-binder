@@ -1,0 +1,8 @@
+allow-unwrap-in-tests = true
+allow-print-in-tests = true
+
+disallowed-methods = [
+    { path = "std::process::exit", reason = "Return std::process::ExitCode or anyhow::Result from main so RAII guards (PidLock, temp cleanup) and tests run cleanly" },
+    { path = "std::fs::remove_dir_all", reason = "Use stage_core::fs_ops::remove_dir_retry so transient Windows lock errors (5/32/33/145) are retried consistently" },
+    { path = "std::env::home_dir", reason = "Use stage_core::real_user_profile so ACR Saved/Paks resolves the real Windows Steam profile reliably" },
+]
