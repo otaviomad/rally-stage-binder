@@ -33,7 +33,8 @@ param(
     [int]$CmdTimeoutSec = 20,
     [int]$QuitGraceSec = 15,
     [switch]$ResizeToShotlist,
-    [switch]$AllowAlongsideWrcg
+    [switch]$AllowAlongsideWrcg,
+    [int]$SettleMs = 4000
 )
 
 $ErrorActionPreference = "Stop"
@@ -512,7 +513,7 @@ try {
     $reqW = [int]$cfg.width
     $reqH = [int]$cfg.height
     $defaultHfov = [double]$cfg.hfov_deg
-    $settleMs = if ($null -ne $cfg.settle_ms) { [int]$cfg.settle_ms } else { 2200 }
+    $settleMs = if ($SettleMs -gt 0) { $SettleMs } elseif ($null -ne $cfg.settle_ms) { [int]$cfg.settle_ms } else { 4000 }
     $shots = @($cfg.shots)
     if ($shots.Count -eq 0) { throw "Shotlist contains zero shots." }
 

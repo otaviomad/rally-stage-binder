@@ -17,6 +17,13 @@ const ROADSIDE_TRIM_MASK_UV: [f32; 4] = [0.30, 0.15, 0.13, 0.0];
 /// WRCG authored PBR brightness (e.g. pale `Gravel_Thin` `[155, 134, 111]`) now that vertex colors
 /// emit `R = 255` (pure 4-layer PBR, zero `DetailColorMap`/`MacroBase` bleed-through).
 const SERVICE_PARK_TERRAIN_COLOR_LUMINOSITY: f32 = 1.0;
+/// Maximum allowed `NearSpecular` / `FarSpecular` on `M_ServiceParkTerrain` clones so macro
+/// hills stay matte (stock Wales/Alsace donors ship `0.05`).
+const SERVICE_PARK_TERRAIN_MAX_MACRO_SPECULAR: f32 = 0.08;
+/// Maximum allowed `Material1..4NormalIntensity` on `M_ServiceParkTerrain` / roadside clones so
+/// donors shipping `2.0` (e.g. `MI_AlsaceServiceParkTerrain::Material4NormalIntensity`) never
+/// create a sudden dark bump-contrast step against adjacent layers.
+const TERRAIN_MAX_NORMAL_INTENSITY: f32 = 1.0;
 /// Stock neutral mask texture bound by official zero-VT `ServicePark` roadside MICs.
 const NEUTRAL_MASK_PLACEHOLDER: (&str, &str) = (
     "/Game/Props/MasterMaterials/VT_Placeholder_M",
@@ -155,6 +162,22 @@ pub struct GlassCloneRequest {
     /// Optional specular (`Specular`, present on `MI_LightPoleBGlass`).
     pub specular: Option<f32>,
 }
+
+/// Request to clone a world-Z-up snow-rock donor such as `MI_SweVarWarehouseGProps02`
+/// (`Parent = M_MasterBuildings`, cooked `EnableSnowLayer = true` + `WorldAligned VPW = false`),
+/// patching `Tex Color` / `Tex Normal` / `Tex Packed` and neutralizing `Color Mult` and
+/// `AlbedoControls` while preserving the cooked snow-layer shader permutation.
+#[derive(Debug, Clone)]
+pub struct SnowRockCloneRequest {
+    pub target_package_path: String,
+    pub target_object_name: String,
+    /// `Tex Color` base-color texture `(package_path, object_name)`.
+    pub base_color: (String, String),
+    /// Optional `Tex Normal` texture `(package_path, object_name)`.
+    pub normal: Option<(String, String)>,
+    /// Optional `Tex Packed` ORM texture `(package_path, object_name)`.
+    pub packed_orm: Option<(String, String)>,
+}
 /// Exact `ExpressionGUID` for `M_Simple`'s `Specular` scalar parameter, extracted from cooked
 /// `MI_WalesGravelScatter.uexp` (also compiled into `MI_ItaLivPoles` and `MI_MonBolStoneWallB`).
 const M_SIMPLE_SPECULAR_EXPRESSION_GUID: [u8; 16] = [
@@ -233,6 +256,9 @@ pub struct ServiceParkTerrainCloneRequest {
     pub fade_offset_cm: Option<f32>,
     /// Distance (cm) over which near-to-far fade completes (`Fade Lenght`, default `15_000.0`).
     pub fade_length_cm: Option<f32>,
+    /// Optional stage-wide specular override applied to every present `MaterialNSpecular` and
+    /// `MaterialNSpecularMask` (default `None` uses matte [`TerrainLayerStyle::for_layer`] values).
+    pub layer_specular: Option<f32>,
 }
 
 /// Request to clone a 2-tier zero-VT gravel road + roadside verge blend MIC from
@@ -250,7 +276,7 @@ pub struct GravelRoadsideTrimCloneRequest {
     pub secondary_gravel: TerrainPbrLayerSpec,
     /// External terrain ground layer (`Material1{Color,Normal,Packed}`, `Material1Size`).
     pub external_terrain: TerrainPbrLayerSpec,
-    /// Matched `Material1Specular` & `Material1SpecularMask` (default `0.35`, matching terrain).
+    /// Matched `Material1Specular` & `Material1SpecularMask` (default `0.08`, matching matte terrain).
     pub material1_specular: Option<f32>,
 }
 
@@ -725,6 +751,13 @@ impl MaterialInstanceCloner {
     /// Build a [`MaterialCloneSpec`] for a stock ACR `M_SpeedTree` foliage donor such as
     /// `MI_Olivetree01OliveleafMat`, overriding `ColorOpacity`, `NormalRoughness`, `Subsurface`,
     /// optional `AO Min`/`AO Max`, and optionally zeroing all wind/ripple motion scalars.
+    ///
+    /// Note: verified against `MI_Olivetree01OliveleafMat.uexp` that `CameraFadeEnable` is a
+    /// `StaticSwitchParameter` (`true` at offset `1400`) backed by the compiled shader map —
+    /// left untouched because no `CameraFadeEnable = false` donor permutation exists in
+    /// `work/acr/`, and `Camera Fade Start` / `Camera Fade End` are absent from the donor's
+    /// `ScalarParameterValues` override array (and `OpacityMaskClipValue = 0.3333` sits in
+    /// `BasePropertyOverrides` at offset `1372`).
     pub fn build_foliage_two_sided_spec(
         &self,
         req: &FoliageTwoSidedCloneRequest,
@@ -808,6 +841,46 @@ impl MaterialInstanceCloner {
         self.clone_binary(&spec)
     }
 
+    /// Build a [`MaterialCloneSpec`] for a world-Z-up snow-rock donor (`MI_SweVarWarehouseGProps02`,
+    /// `M_MasterBuildings` with cooked `EnableSnowLayer = true` + `WorldAligned VPW = false`),
+    /// patching `Tex Color` / `Tex Normal` / `Tex Packed` and neutralizing `Color Mult` and
+    /// `AlbedoControls` when present on the donor.
+    pub fn build_snow_rock_spec(&self, req: &SnowRockCloneRequest) -> MaterialCloneSpec {
+        let params = self.inspect_parameters();
+        let mut spec = MaterialCloneSpec {
+            target_package_path: req.target_package_path.clone(),
+            target_object_name: req.target_object_name.clone(),
+            ..Default::default()
+        };
+        for (slot, tex_opt) in [
+            ("Tex Color", Some(&req.base_color)),
+            ("Tex Normal", req.normal.as_ref()),
+            ("Tex Packed", req.packed_orm.as_ref()),
+        ] {
+            if let Some(tex) = tex_opt
+                && matches!(params.get(slot), Some(MaterialParamValue::Texture { .. }))
+            {
+                spec.texture_overrides.insert(slot.to_string(), tex.clone());
+            }
+        }
+        for (name, neutral) in [
+            ("Color Mult", [1.0, 1.0, 1.0, 1.0]),
+            ("AlbedoControls", [1.0, 1.0, 1.0, 0.0]),
+        ] {
+            if matches!(params.get(name), Some(MaterialParamValue::Vector { .. })) {
+                spec.vector_overrides.insert(name.to_string(), neutral);
+            }
+        }
+        spec
+    }
+
+    /// Clone a world-Z-up snow-rock donor (`MI_SweVarWarehouseGProps02`) in a single call,
+    /// preserving its cooked `EnableSnowLayer = true` static-switch shader tail byte-for-byte.
+    pub fn clone_snow_rock(&self, req: &SnowRockCloneRequest) -> Result<(Vec<u8>, Vec<u8>)> {
+        let spec = self.build_snow_rock_spec(req);
+        self.clone_binary(&spec)
+    }
+
     /// Build a [`MaterialCloneSpec`] for a zero-VT 4-layer world-space terrain MIC cloned from
     /// `MI_WalesTerrainServicePark` or `MI_AlsaceServiceParkTerrain` (`M_ServiceParkTerrain`).
     ///
@@ -826,13 +899,11 @@ impl MaterialInstanceCloner {
 
         for (i, layer) in req.layers.iter().enumerate() {
             let n = i + 1;
-            apply_numbered_terrain_layer(
-                &mut spec,
-                &params,
-                n,
-                layer,
-                TerrainLayerStyle::for_layer(n),
-            );
+            let mut style = TerrainLayerStyle::for_layer(n);
+            if let Some(specular) = req.layer_specular {
+                style.specular = specular;
+            }
+            apply_numbered_terrain_layer(&mut spec, &params, n, layer, style);
         }
 
         // Bind far-zone T_Near_{C,N,L} to Material1 so distant hills match the stage instead of Alsace grass.
@@ -860,13 +931,21 @@ impl MaterialInstanceCloner {
             ("Slope Mask Intensity", 0.0),
             ("Fade Offset", req.fade_offset_cm.unwrap_or(13_500.0)),
             ("Fade Lenght", req.fade_length_cm.unwrap_or(15_000.0)),
-            ("BlendingNoiseContrast", 4.0),
+            ("BlendingNoiseContrast", 0.85),
             ("BlendingNoiseMultiply", 0.8),
             ("BlendingNoiseTiling1", 0.003),
         ];
         for (name, val) in neutral_scalars {
             if matches!(params.get(name), Some(MaterialParamValue::Scalar { .. })) {
                 spec.scalar_overrides.insert(name.to_string(), val);
+            }
+        }
+        for name in ["NearSpecular", "FarSpecular"] {
+            if let Some(MaterialParamValue::Scalar { value, .. }) = params.get(name)
+                && *value > SERVICE_PARK_TERRAIN_MAX_MACRO_SPECULAR
+            {
+                spec.scalar_overrides
+                    .insert(name.to_string(), SERVICE_PARK_TERRAIN_MAX_MACRO_SPECULAR);
             }
         }
         spec
@@ -1058,7 +1137,7 @@ impl MaterialInstanceCloner {
         // and neutralize `AlbedoControls`/`RoughMin`/`RoughMax` so donor `MasksA`/`MasksB`
         // (`T_HafrenSouth1101_M1/M2`) can NEVER bleed stock CoarseRocks/AlsaceGreenGrass2 patches!
         let style = TerrainLayerStyle {
-            specular: req.material1_specular.unwrap_or(0.35),
+            specular: req.material1_specular.unwrap_or(0.08),
             ..Default::default()
         };
         for layer_n in 1..=9usize {
@@ -1398,26 +1477,26 @@ struct TerrainLayerStyle {
 }
 
 impl TerrainLayerStyle {
-    /// Organic per-slot style variation (official `MI_AlsaceServiceParkTerrain` uses
-    /// `BlendContrast` 0.5/1/2/1 and `Specular` 0.7/0.2/0.2/0.2); all values stay in 0.5–0.7
-    /// so layers break up crisply without the flat dark/muddy look of a single 0.40/0.35.
+    /// Soft per-slot blend contrast (near stock `MI_WalesTerrainServicePark`'s `0.0` contrast
+    /// and `BlendingNoiseContrast = 1.0` so vertex-color gradients stay smooth) with matte
+    /// terrain specular (`NearSpecular = 0.05`, `FarSpecular = 0.05`, `Material1Specular = 0.10`).
     fn for_layer(layer_num: usize) -> Self {
         match layer_num {
             1 => Self {
-                blend_contrast: 0.65,
-                specular: 0.65,
+                blend_contrast: 0.10,
+                specular: 0.06,
             },
             2 => Self {
-                blend_contrast: 0.60,
-                specular: 0.55,
+                blend_contrast: 0.15,
+                specular: 0.06,
             },
             3 => Self {
-                blend_contrast: 0.70,
-                specular: 0.60,
+                blend_contrast: 0.15,
+                specular: 0.08,
             },
             4 => Self {
-                blend_contrast: 0.55,
-                specular: 0.65,
+                blend_contrast: 0.15,
+                specular: 0.10,
             },
             _ => Self::default(),
         }
@@ -1427,8 +1506,8 @@ impl TerrainLayerStyle {
 impl Default for TerrainLayerStyle {
     fn default() -> Self {
         Self {
-            blend_contrast: 0.40,
-            specular: 0.35,
+            blend_contrast: 0.15,
+            specular: 0.08,
         }
     }
 }
@@ -1547,9 +1626,13 @@ fn apply_numbered_terrain_layer(
         }
     }
 
+    let normal_intensity = match layer.normal_intensity {
+        Some(v) if v.is_finite() => v.clamp(0.0, TERRAIN_MAX_NORMAL_INTENSITY),
+        _ => TERRAIN_MAX_NORMAL_INTENSITY,
+    };
     for (suffix, val) in [
         ("Size", layer.size_m.unwrap_or(2.5)),
-        ("NormalIntensity", layer.normal_intensity.unwrap_or(1.0)),
+        ("NormalIntensity", normal_intensity),
         ("BlendContrast", style.blend_contrast),
         ("Specular", style.specular),
         ("SpecularMask", style.specular),
@@ -3071,6 +3154,7 @@ mod tests {
             macro_var_mask: None,
             fade_offset_cm: Some(4_500.0),
             fade_length_cm: Some(8_000.0),
+            layer_specular: None,
         };
 
         let tmp = std::env::temp_dir().join("ue_asset_service_park_terrain_test");
@@ -3082,45 +3166,40 @@ mod tests {
 
         let rt = MaterialInstanceCloner::open_donor(&dst).unwrap();
         let params = rt.inspect_parameters();
-        for (slot, expected_obj) in [
-            ("Material1Color", "T_Layer1_C"),
-            ("Material2Normal", "T_Layer2_N"),
-            ("Material3Packed", "T_Layer3_L"),
-            ("Material4Color", "T_Layer4_C"),
-            ("DetailColorMap", "T_TileMacro_0_0_C"),
-            ("MacroNormal", "T_TileMacro_0_0_N"),
-            ("T_Near_C", "T_Layer1_C"),
+        assert_service_park_terrain_params(&params);
+        assert_macro_specular_matte(&params);
+        for name in [
+            "Material1AlbedoControls",
+            "Material2AlbedoControls",
+            "Material3AlbedoControls",
+            "Material4AlbedoControls",
+            "Material2Tint",
+            "Material3Tint",
         ] {
             assert!(
-                matches!(params.get(slot), Some(MaterialParamValue::Texture { object_name, .. }) if object_name == expected_obj),
-                "expected {slot} == {expected_obj}, got {:?}",
-                params.get(slot)
-            );
-        }
-        for (name, expected) in [
-            ("Color_Luminosity", 1.0f32),
-            ("Color_Desaturation", 0.0),
-            ("Hue Intensity", 0.0),
-            ("Flow Mask Intensity", 0.0),
-            ("Slope Mask Intensity", 0.0),
-            ("BlendingNoiseContrast", 4.0),
-            ("Material1Size", 2.0),
-            ("Material2Size", 2.5),
-            ("Material3Size", 3.0),
-            ("Fade Offset", 4_500.0),
-            ("Fade Lenght", 8_000.0),
-        ] {
-            assert!(
-                matches!(params.get(name), Some(MaterialParamValue::Scalar { value, .. }) if (*value - expected).abs() < 1e-4),
-                "expected {name} == {expected}, got {:?}",
+                matches!(
+                    params.get(name),
+                    Some(MaterialParamValue::Vector { value, .. }) if vec4_approx_eq(*value, [1.0, 1.0, 1.0, 0.0])
+                ),
+                "expected {name} neutralized to [1, 1, 1, 0], got {:?}",
                 params.get(name)
             );
         }
-        assert!(matches!(
-            params.get("Material2Tint"),
-            Some(MaterialParamValue::Vector { value, .. }) if vec4_approx_eq(*value, [1.0, 1.0, 1.0, 0.0])
-        ));
         let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+    }
+
+    fn assert_macro_specular_matte(params: &BTreeMap<String, MaterialParamValue>) {
+        for name in ["NearSpecular", "FarSpecular"] {
+            assert!(
+                matches!(
+                    params.get(name),
+                    Some(MaterialParamValue::Scalar { value, .. })
+                        if *value <= SERVICE_PARK_TERRAIN_MAX_MACRO_SPECULAR + 1e-6
+                ),
+                "expected {name} <= {SERVICE_PARK_TERRAIN_MAX_MACRO_SPECULAR}, got {:?}",
+                params.get(name)
+            );
+        }
     }
 
     #[test]
@@ -3283,7 +3362,7 @@ mod tests {
             normal: Some((format!("/Game/Test/T_L{idx}_N"), format!("T_L{idx}_N"))),
             packed_orm: Some((format!("/Game/Test/T_L{idx}_L"), format!("T_L{idx}_L"))),
             size_m: Some(2.5),
-            normal_intensity: Some(1.0),
+            normal_intensity: Some(if idx == 4 { 2.0 } else { 1.0 }),
         };
         let req = ServiceParkTerrainCloneRequest {
             target_package_path: "/Game/Test/Terrain/MI_AlsaceClone_0_0".to_string(),
@@ -3302,14 +3381,21 @@ mod tests {
             ("Material2Size", 2.5),
             ("Material3Size", 2.5),
             ("Material4Size", 2.5),
-            ("Material1BlendContrast", 0.65),
-            ("Material2BlendContrast", 0.60),
-            ("Material3BlendContrast", 0.70),
-            ("Material4BlendContrast", 0.55),
-            ("Material1Specular", 0.65),
-            ("Material2Specular", 0.55),
-            ("Material3Specular", 0.60),
-            ("BlendingNoiseContrast", 4.0),
+            ("Material1BlendContrast", 0.10),
+            ("Material2BlendContrast", 0.15),
+            ("Material3BlendContrast", 0.15),
+            ("Material4BlendContrast", 0.15),
+            ("Material1Specular", 0.06),
+            ("Material1SpecularMask", 0.06),
+            ("Material2Specular", 0.06),
+            ("Material2SpecularMask", 0.06),
+            ("Material3Specular", 0.08),
+            ("Material3SpecularMask", 0.08),
+            ("Material1NormalIntensity", TERRAIN_MAX_NORMAL_INTENSITY),
+            ("Material2NormalIntensity", TERRAIN_MAX_NORMAL_INTENSITY),
+            ("Material3NormalIntensity", TERRAIN_MAX_NORMAL_INTENSITY),
+            ("Material4NormalIntensity", TERRAIN_MAX_NORMAL_INTENSITY),
+            ("BlendingNoiseContrast", 0.85),
             ("Color_Luminosity", 1.0),
             ("Fade Offset", 13_500.0),
             ("Fade Lenght", 15_000.0),
@@ -3320,10 +3406,46 @@ mod tests {
                 params.get(name)
             );
         }
+        for name in [
+            "Material1AlbedoControls",
+            "Material1Tint",
+            "Material2AlbedoControls",
+            "Material3AlbedoControls",
+        ] {
+            assert!(
+                matches!(
+                    params.get(name),
+                    Some(MaterialParamValue::Vector { value, .. }) if vec4_approx_eq(*value, [1.0, 1.0, 1.0, 0.0])
+                ),
+                "expected {name} neutralized to [1, 1, 1, 0], got {:?}",
+                params.get(name)
+            );
+        }
+        assert_macro_specular_matte(&params);
         assert!(matches!(
             params.get("T_MacroVarMask"),
             Some(MaterialParamValue::Texture { object_name, .. }) if object_name == "T_NeutralMask"
         ));
+
+        let mut override_req = req;
+        override_req.layer_specular = Some(0.10);
+        let (oua, oue) = cloner.clone_service_park_terrain(&override_req).unwrap();
+        let ort = MaterialInstanceCloner::from_donor_bytes(&oua, oue).unwrap();
+        let op = ort.inspect_parameters();
+        for name in [
+            "Material1Specular",
+            "Material1SpecularMask",
+            "Material2Specular",
+            "Material2SpecularMask",
+            "Material3Specular",
+            "Material3SpecularMask",
+        ] {
+            assert!(
+                matches!(op.get(name), Some(MaterialParamValue::Scalar { value, .. }) if (*value - 0.10).abs() < 1e-4),
+                "expected override {name} == 0.10, got {:?}",
+                op.get(name)
+            );
+        }
     }
 
     #[test]
@@ -3418,7 +3540,7 @@ mod tests {
         }
         assert!(matches!(
             lp.get("Material1Specular"),
-            Some(MaterialParamValue::Scalar { value, .. }) if (*value - 0.35).abs() < 1e-4
+            Some(MaterialParamValue::Scalar { value, .. }) if (*value - 0.08).abs() < 1e-4
         ));
         assert!(matches!(
             lp.get("Material2AlbedoControls"),
@@ -4106,5 +4228,266 @@ mod tests {
                 second_name
             ));
         }
+    }
+
+    fn assert_service_park_terrain_params(params: &BTreeMap<String, MaterialParamValue>) {
+        for (slot, expected_obj) in [
+            ("Material1Color", "T_Layer1_C"),
+            ("Material2Normal", "T_Layer2_N"),
+            ("Material3Packed", "T_Layer3_L"),
+            ("Material4Color", "T_Layer4_C"),
+            ("DetailColorMap", "T_TileMacro_0_0_C"),
+            ("MacroNormal", "T_TileMacro_0_0_N"),
+            ("T_Near_C", "T_Layer1_C"),
+        ] {
+            assert!(
+                matches!(params.get(slot), Some(MaterialParamValue::Texture { object_name, .. }) if object_name == expected_obj),
+                "expected {slot} == {expected_obj}, got {:?}",
+                params.get(slot)
+            );
+        }
+        for (name, expected) in [
+            ("Color_Luminosity", 1.0f32),
+            ("Color_Desaturation", 0.0),
+            ("Hue Intensity", 0.0),
+            ("Flow Mask Intensity", 0.0),
+            ("Slope Mask Intensity", 0.0),
+            ("BlendingNoiseContrast", 0.85),
+            ("Material1Size", 2.0),
+            ("Material2Size", 2.5),
+            ("Material3Size", 3.0),
+            ("Fade Offset", 4_500.0),
+            ("Fade Lenght", 8_000.0),
+            ("Material1Specular", 0.06),
+            ("Material2Specular", 0.06),
+            ("Material2SpecularMask", 0.06),
+            ("Material1NormalIntensity", TERRAIN_MAX_NORMAL_INTENSITY),
+            ("Material3NormalIntensity", TERRAIN_MAX_NORMAL_INTENSITY),
+        ] {
+            assert!(
+                matches!(params.get(name), Some(MaterialParamValue::Scalar { value, .. }) if (*value - expected).abs() < 1e-4),
+                "expected {name} == {expected}, got {:?}",
+                params.get(name)
+            );
+        }
+    }
+
+    fn build_synthetic_snow_rock_uexp() -> Vec<u8> {
+        let mut uexp = Vec::new();
+        // VectorParameterValues: Color Mult + AlbedoControls (non-unit donor values).
+        for (name_idx, rgba) in [(8i32, [0.6f32, 0.7, 0.8, 1.0]), (9, [1.3, 0.9, 1.0, 0.0])] {
+            uexp.extend_from_slice(&[0x00, 0x07, 0x00, 0x07]);
+            uexp.extend_from_slice(&name_idx.to_le_bytes());
+            uexp.extend_from_slice(&0i32.to_le_bytes());
+            uexp.push(0x02);
+            uexp.extend_from_slice(&(-1i32).to_le_bytes());
+            for c in rgba {
+                uexp.extend_from_slice(&c.to_le_bytes());
+            }
+            uexp.extend_from_slice(&[0xAA; 16]);
+        }
+        // TextureParameterValues: Tex Color (-4), Tex Normal (-6), Tex Packed (-8).
+        for (name_idx, imp_ref) in [(5i32, -4i32), (6, -6), (7, -8)] {
+            uexp.extend_from_slice(&[0x00, 0x07, 0x00, 0x07]);
+            uexp.extend_from_slice(&name_idx.to_le_bytes());
+            uexp.extend_from_slice(&0i32.to_le_bytes());
+            uexp.push(0x02);
+            uexp.extend_from_slice(&(-1i32).to_le_bytes());
+            uexp.extend_from_slice(&imp_ref.to_le_bytes());
+            uexp.extend_from_slice(&[0xCC; 16]);
+        }
+        // Sentinel representing cooked StaticSwitchParameter(EnableSnowLayer = true) + shader map tail.
+        uexp.extend_from_slice(&[0x00, 0x0B, 0x00, 0x07]);
+        uexp.extend_from_slice(&10i32.to_le_bytes());
+        uexp.extend_from_slice(&0i32.to_le_bytes());
+        uexp.push(0x02);
+        uexp.extend_from_slice(&(-1i32).to_le_bytes());
+        uexp.push(1); // EnableSnowLayer = true
+        uexp.extend_from_slice(b"FMaterialShaderMapContent");
+        uexp.extend_from_slice(&0x9E2A_83C1u32.to_le_bytes());
+        uexp
+    }
+
+    fn synthetic_snow_rock_donor() -> MaterialInstanceCloner {
+        let mut names = vec![
+            "/Script/CoreUObject".to_string(),
+            "/Script/Engine".to_string(),
+            "Package".to_string(),
+            "Material".to_string(),
+            "Texture2D".to_string(),
+            "Tex Color".to_string(),
+            "Tex Normal".to_string(),
+            "Tex Packed".to_string(),
+            "Color Mult".to_string(),
+            "AlbedoControls".to_string(),
+            "EnableSnowLayer".to_string(),
+        ];
+        let names_ref_count = names.len() as i32;
+        let push_name = |ns: &mut Vec<String>, s: &str| -> i32 {
+            let idx = ns.len() as i32;
+            ns.push(s.to_string());
+            idx
+        };
+        let parent_pkg = push_name(&mut names, "/Game/Props/MasterMaterials/M_MasterBuildings");
+        let parent_obj = push_name(&mut names, "M_MasterBuildings");
+        let tex_c_pkg = push_name(&mut names, "/Game/Props/Sweden/T_Donor_C");
+        let tex_c_obj = push_name(&mut names, "T_Donor_C");
+        let tex_n_pkg = push_name(&mut names, "/Game/Props/Sweden/T_Donor_N");
+        let tex_n_obj = push_name(&mut names, "T_Donor_N");
+        let tex_p_pkg = push_name(&mut names, "/Game/Props/Sweden/T_Donor_P");
+        let tex_p_obj = push_name(&mut names, "T_Donor_P");
+        let obj_mi = push_name(&mut names, "MI_SweVarWarehouseGProps02");
+
+        let imports = vec![
+            FullImportEntry::new(0, 2, 0, parent_pkg),
+            FullImportEntry::new(1, 3, -1, parent_obj),
+            FullImportEntry::new(0, 2, 0, tex_c_pkg),
+            FullImportEntry::new(1, 4, -3, tex_c_obj),
+            FullImportEntry::new(0, 2, 0, tex_n_pkg),
+            FullImportEntry::new(1, 4, -5, tex_n_obj),
+            FullImportEntry::new(0, 2, 0, tex_p_pkg),
+            FullImportEntry::new(1, 4, -7, tex_p_obj),
+        ];
+
+        let uexp = build_synthetic_snow_rock_uexp();
+        let header = UAssetHeader {
+            folder_name: "/Game/Props/Sweden/MI_SweVarWarehouseGProps02".to_string(),
+            package_flags: 0,
+            names,
+            names_referenced_from_export_data_count: names_ref_count,
+            imports,
+            exports: vec![FullExportEntry {
+                class_index: 0,
+                super_index: 0,
+                template_index: 0,
+                outer_index: 0,
+                object_name: (obj_mi, 0),
+                object_flags: 0,
+                serial_size: (uexp.len() - 4) as i64,
+                serial_offset: 0,
+                b_forced_export: 0,
+                b_not_for_client: 0,
+                b_not_for_server: 0,
+                b_is_inherited_instance: 0,
+                package_flags: 0,
+                b_not_always_loaded_for_editor_game: 0,
+                b_is_asset: 1,
+                b_generate_public_hash: 0,
+                first_export_dependency: 0,
+                ser_before_ser_deps: 0,
+                create_before_ser_deps: 0,
+                ser_before_create_deps: 0,
+                create_before_create_deps: 0,
+            }],
+            preload_dependencies: Vec::new(),
+            data_resources: Vec::new(),
+            trailing_null_bytes: 0,
+        };
+        MaterialInstanceCloner {
+            header,
+            raw_uexp: uexp,
+        }
+    }
+
+    #[test]
+    fn snow_rock_cloner_patches_slots_neutralizes_vectors_and_preserves_snow_tail() {
+        let donor = synthetic_snow_rock_donor();
+        let tail_len = 4 + 4 + 4 + 1 + 4 + 1 + b"FMaterialShaderMapContent".len() + 4;
+        let orig_tail = donor.raw_uexp[donor.raw_uexp.len() - tail_len..].to_vec();
+
+        let (ua, ue) = donor
+            .clone_snow_rock(&SnowRockCloneRequest {
+                target_package_path: "/Game/Environments/Sweden/Materials/MI_SnowBoulder_01"
+                    .to_string(),
+                target_object_name: "MI_SnowBoulder_01".to_string(),
+                base_color: (
+                    "/Game/Environments/Sweden/Textures/T_Boulder_C".to_string(),
+                    "T_Boulder_C".to_string(),
+                ),
+                normal: Some((
+                    "/Game/Environments/Sweden/Textures/T_Boulder_N".to_string(),
+                    "T_Boulder_N".to_string(),
+                )),
+                packed_orm: Some((
+                    "/Game/Environments/Sweden/Textures/T_Boulder_L".to_string(),
+                    "T_Boulder_L".to_string(),
+                )),
+            })
+            .unwrap();
+        let rt = MaterialInstanceCloner::from_donor_bytes(&ua, ue).unwrap();
+        assert_eq!(
+            rt.parent_material(),
+            Some((
+                "/Game/Props/MasterMaterials/M_MasterBuildings".to_string(),
+                "M_MasterBuildings".to_string()
+            ))
+        );
+        let params = rt.inspect_parameters();
+        assert_texture_param(
+            &params,
+            "Tex Color",
+            "/Game/Environments/Sweden/Textures/T_Boulder_C",
+            "T_Boulder_C",
+        );
+        assert_texture_param(
+            &params,
+            "Tex Normal",
+            "/Game/Environments/Sweden/Textures/T_Boulder_N",
+            "T_Boulder_N",
+        );
+        assert_texture_param(
+            &params,
+            "Tex Packed",
+            "/Game/Environments/Sweden/Textures/T_Boulder_L",
+            "T_Boulder_L",
+        );
+        assert!(matches!(
+            params.get("Color Mult"),
+            Some(MaterialParamValue::Vector { value, .. }) if vec4_approx_eq(*value, [1.0, 1.0, 1.0, 1.0])
+        ));
+        assert!(matches!(
+            params.get("AlbedoControls"),
+            Some(MaterialParamValue::Vector { value, .. }) if vec4_approx_eq(*value, [1.0, 1.0, 1.0, 0.0])
+        ));
+        assert_eq!(
+            &rt.raw_uexp[rt.raw_uexp.len() - tail_len..],
+            orig_tail.as_slice()
+        );
+
+        // Optional normal/packed_orm = None leaves donor bindings untouched.
+        let (ua2, ue2) = donor
+            .clone_snow_rock(&SnowRockCloneRequest {
+                target_package_path: "/Game/Environments/Sweden/Materials/MI_SnowBoulder_02"
+                    .to_string(),
+                target_object_name: "MI_SnowBoulder_02".to_string(),
+                base_color: (
+                    "/Game/Environments/Sweden/Textures/T_Boulder2_C".to_string(),
+                    "T_Boulder2_C".to_string(),
+                ),
+                normal: None,
+                packed_orm: None,
+            })
+            .unwrap();
+        let p2 = MaterialInstanceCloner::from_donor_bytes(&ua2, ue2)
+            .unwrap()
+            .inspect_parameters();
+        assert_texture_param(
+            &p2,
+            "Tex Color",
+            "/Game/Environments/Sweden/Textures/T_Boulder2_C",
+            "T_Boulder2_C",
+        );
+        assert_texture_param(
+            &p2,
+            "Tex Normal",
+            "/Game/Props/Sweden/T_Donor_N",
+            "T_Donor_N",
+        );
+        assert_texture_param(
+            &p2,
+            "Tex Packed",
+            "/Game/Props/Sweden/T_Donor_P",
+            "T_Donor_P",
+        );
     }
 }

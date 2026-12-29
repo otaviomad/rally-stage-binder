@@ -11,6 +11,9 @@ use wrcg_formats::terrain_extract::{ExtractedTerrain, PwsSplatTile};
 pub const TILE_SIZE_M: f32 = 128.0;
 pub const SNOW_CHROMA: f32 = 0.15;
 pub const SNOW_TARGET_SRGB_MEAN: f32 = 0.86;
+/// Unit-luminance cool sky-snow tint matching Sweden's `RoadSimple` (`[186, 207, 214]`) and
+/// `PWS` macro (`[203, 223, 229]`) hues (derived from sRGB `[192, 212, 222]`).
+pub const SNOW_TINT_RGB: [f32; 3] = [0.921, 1.017, 1.065];
 
 const CONFORM_GRID_CELL_M: f32 = 8.0;
 const CONFORM_SHOULDER_M: f32 = 2.5;
@@ -72,8 +75,13 @@ const CONFORM_CURB_RECESS_M: f32 = 0.03;
 /// Vertical ceiling above curb base Z (meters) within which terrain is clamped below the curb.
 const CONFORM_CURB_PROTECT_CEIL_M: f32 = 1.50;
 /// Bank margin (meters) and depth recess (meters) for `RIVER_SPAWNER` meshes below coarse terrain.
-const CONFORM_RIVER_MARGIN_M: f32 = 1.00;
+/// Terrain at or below `riv_z + CONFORM_RIVER_TAPER_START_M` recesses fully to `riv_z - 0.15 m`,
+/// tapering linearly to untouched terrain at `riv_z + CONFORM_RIVER_CEILING_M` so dry sandy banks
+/// never form sheer vertical canyon walls (`fr_07`).
+const CONFORM_RIVER_MARGIN_M: f32 = 0.25;
 const CONFORM_RIVER_RECESS_M: f32 = 0.15;
+const CONFORM_RIVER_TAPER_START_M: f32 = 0.15;
+const CONFORM_RIVER_CEILING_M: f32 = 0.45;
 
 // Collision-only terrain recess under ground `.PRM` road slabs for Kunos DM `BakedData`.
 // Visual terrain tiles remain flush (`0.0 cm`) with road Z.
@@ -126,6 +134,10 @@ const TUNNEL_ROOF_CLEAR_M: f32 = 2.5;
 const TUNNEL_BORE_MIN_SPAN_M: f32 = 1.3;
 /// Maximum height above the road surface (meters) counted as the floor side of a tunnel bore.
 const TUNNEL_BORE_LOW_M: f32 = 1.2;
+/// Nominal tunnel masonry arch ceiling clearance above the road surface (meters). Overhanging
+/// terrain triangles inside a tunnel zone carrying overburden (`max_dz >= TUNNEL_ROOF_CLEAR_M`)
+/// while dipping strictly below this ceiling pierce the upper arch crown (`fr_10` keystone shard).
+const TUNNEL_ARCH_CEILING_M: f32 = 4.8;
 /// Horizontal padding (meters) around `BuriedTunnel` / `TUNNEL` `.PRM` meshes covering portal mouths.
 const CONFORM_TUNNEL_ZONE_PAD_M: f32 = 4.0;
 
@@ -1181,6 +1193,99 @@ pub fn sample_pws_layer_weights(
     [1.0, 0.0, 0.0, 0.0]
 }
 
+/// Bilinearly sample normalized `(0.0, [w1, w2, w3, w4])` (`sum(w) == 1.0`, `w_macro == 0.0`) at
+/// WRCG `(wx_m, wy_m)` from the finest-level `.PWS` `68 x 68` splat tile covering that point.
+///
+/// Designed for `M_ServiceParkTerrain` vertex-color blending:
+/// - 4-tap bilinear filtering prevents square splat stepping across vertices.
+/// - `.PWS` Layer 0 is remapped to `layer_zero_id` before matching `top4_ids`.
+/// - `w_macro` is ALWAYS `0.0` (`R = 255`) so `M_ServiceParkTerrain` never samples low-resolution
+///   dark `MacroBase` / `DetailColorMap` puddles. Weight on layers outside `top4_ids` is dropped
+///   and the remaining top-4 weights are renormalized to `1.0`.
+/// - Returns `(0.0, [0.0, 1.0, 0.0, 0.0])` (`Material2`, the tile's most dominant off-road layer
+///   when distinct from `Material1`) when no top-4 layer contributes or no splat tile covers
+///   `(wx_m, wy_m)`, falling back to `[1.0, 0.0, 0.0, 0.0]` only when `top4_ids[1] == top4_ids[0]`.
+#[must_use]
+pub fn sample_pws_layer_weights_with_macro(
+    splat_tiles: &[PwsSplatTile],
+    wx_m: f32,
+    wy_m: f32,
+    top4_ids: [u8; 4],
+    layer_zero_id: Option<u8>,
+) -> (f32, [f32; 4]) {
+    const PWS_SPLAT_DIM: usize = 68;
+    // `select_tile_top4_layers` pins `top4_ids[0]` to the bright roadside gravel layer on
+    // road-touching tiles; fall back to `top4_ids[1]` (dominant off-road terrain) so uncovered or
+    // 5th-layer wedges inside fields never flash roadside gravel.
+    let fallback = if top4_ids[1] == top4_ids[0] {
+        [1.0, 0.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0, 0.0]
+    };
+    let remap = |raw: u8| -> u8 {
+        let id = raw & 0x7F;
+        if id == 0 {
+            layer_zero_id.unwrap_or(0)
+        } else {
+            id
+        }
+    };
+    for tile in splat_tiles.iter().rev() {
+        let n = tile.node;
+        if wx_m < n.x0_m || wx_m > n.x0_m + n.size_m || wy_m < n.y0_m || wy_m > n.y0_m + n.size_m {
+            continue;
+        }
+        if tile.splat.len() < PWS_SPLAT_DIM * PWS_SPLAT_DIM || n.size_m <= 1e-4 {
+            continue;
+        }
+        let inv = 1.0 / n.size_m;
+        let tx = ((wx_m - n.x0_m) * inv).clamp(0.0, 1.0);
+        let ty = ((wy_m - n.y0_m) * inv).clamp(0.0, 1.0);
+        let fx = 2.0 + tx * 63.0;
+        let fy = 2.0 + (1.0 - ty) * 63.0;
+        let sx0 = (fx.floor() as usize).min(PWS_SPLAT_DIM - 2);
+        let sy0 = (fy.floor() as usize).min(PWS_SPLAT_DIM - 2);
+        let ux = (fx - sx0 as f32).clamp(0.0, 1.0);
+        let uy = (fy - sy0 as f32).clamp(0.0, 1.0);
+        let taps = [
+            (sx0, sy0, (1.0 - ux) * (1.0 - uy)),
+            (sx0 + 1, sy0, ux * (1.0 - uy)),
+            (sx0, sy0 + 1, (1.0 - ux) * uy),
+            (sx0 + 1, sy0 + 1, ux * uy),
+        ];
+        let mut out = [0.0f32; 4];
+        for (sx, sy, tap_w) in taps {
+            if tap_w <= 0.0 {
+                continue;
+            }
+            let [raw_l0, raw_l1, raw_w0] = tile.splat[sy * PWS_SPLAT_DIM + sx];
+            if raw_l0 == 0xFF {
+                continue;
+            }
+            let raw_l1 = if raw_l1 == 0xFF { raw_l0 } else { raw_l1 };
+            let l0 = remap(raw_l0);
+            let l1 = remap(raw_l1);
+            let w0 = f32::from(raw_w0) / 255.0;
+            let w1 = 1.0 - w0;
+            for (layer_id, weight) in [(l0, w0 * tap_w), (l1, w1 * tap_w)] {
+                if let Some(slot) = top4_ids.iter().position(|&id| id == layer_id) {
+                    out[slot] += weight;
+                }
+            }
+        }
+        let total = out.iter().sum::<f32>();
+        if total > 1e-6 {
+            let inv_total = 1.0 / total;
+            for w in &mut out {
+                *w *= inv_total;
+            }
+            return (0.0, out);
+        }
+        return (0.0, fallback);
+    }
+    (0.0, fallback)
+}
+
 /// True when any retained `.PWS` splat tile references Layer 0 with non-trivial weight
 /// (`>= ~1%`). Layer 0 has no `.PLM` `TerrainLayerComponent` on stages like Panzerplatte, so it
 /// needs an explicit synthesized dry dirt/gravel texture instead of collapsing to `GRASS_01`.
@@ -1856,28 +1961,33 @@ impl RoadShoulderConformer {
             min_dz = min_dz.min(dz);
             max_dz = max_dz.max(dz);
         }
-        min_dz <= TUNNEL_BORE_LOW_M
+        let floor_to_roof = min_dz <= TUNNEL_BORE_LOW_M
             && max_dz >= TUNNEL_ROOF_CLEAR_M
-            && (in_tunnel_zone || Self::has_roof_vertex_over_road(tri, road))
+            && (in_tunnel_zone || Self::has_roof_vertex_over_road(tri, road));
+        let upper_arch_pierce =
+            in_tunnel_zone && min_dz < TUNNEL_ARCH_CEILING_M && max_dz >= TUNNEL_ROOF_CLEAR_M;
+        floor_to_roof || upper_arch_pierce
     }
 
     /// True when terrain triangle `(ta, tb, tc)` (WRCG meters) slices vertically through a road
     /// tunnel bore (floor `<= z_road + 1.2 m` to roof `>= z_road + 2.5 m`) either inside a
     /// registered tunnel zone (`BuriedTunnel` / `TUNNEL` `.PRM` padded by `4.0 m`) or with a roof
-    /// vertex directly overhead inside the road surface. Open-air steep cliffs beside the road
-    /// return `false`.
+    /// vertex directly overhead inside the road surface. Inside a tunnel zone, narrow-span
+    /// (`< 1.3 m`) `0.5 m` arch shards dipping below `TUNNEL_ARCH_CEILING_M` with
+    /// `max_dz >= TUNNEL_ROOF_CLEAR_M` are also culled while solid roofs
+    /// (`min_dz >= TUNNEL_ARCH_CEILING_M`) and open-air steep cliffs stay intact.
     #[must_use]
     pub fn tri_pierces_tunnel_bore(&self, ta: [f32; 3], tb: [f32; 3], tc: [f32; 3]) -> bool {
-        let min_z = ta[2].min(tb[2]).min(tc[2]);
-        let max_z = ta[2].max(tb[2]).max(tc[2]);
-        if max_z - min_z < TUNNEL_BORE_MIN_SPAN_M {
-            return false;
-        }
         let t_min_x = ta[0].min(tb[0]).min(tc[0]);
         let t_max_x = ta[0].max(tb[0]).max(tc[0]);
         let t_min_y = ta[1].min(tb[1]).min(tc[1]);
         let t_max_y = ta[1].max(tb[1]).max(tc[1]);
         let in_tunnel_zone = self.tri_overlaps_tunnel_zone(t_min_x, t_max_x, t_min_y, t_max_y);
+        let min_z = ta[2].min(tb[2]).min(tc[2]);
+        let max_z = ta[2].max(tb[2]).max(tc[2]);
+        if !in_tunnel_zone && max_z - min_z < TUNNEL_BORE_MIN_SPAN_M {
+            return false;
+        }
         let cx0 = (t_min_x / CONFORM_GRID_CELL_M).floor() as i32;
         let cx1 = (t_max_x / CONFORM_GRID_CELL_M).floor() as i32;
         let cy0 = (t_min_y / CONFORM_GRID_CELL_M).floor() as i32;
@@ -2256,10 +2366,17 @@ impl RoadShoulderConformer {
                 }
             }
         }
-        if let Some(riv_z) = river_z
-            && old_z <= riv_z + TUNNEL_ROOF_CLEAR_M
-        {
-            target = target.min(riv_z - CONFORM_RIVER_RECESS_M);
+        if let Some(riv_z) = river_z {
+            let recess_z = riv_z - CONFORM_RIVER_RECESS_M;
+            let taper_start_z = riv_z + CONFORM_RIVER_TAPER_START_M;
+            let taper_end_z = riv_z + CONFORM_RIVER_CEILING_M;
+            if old_z <= taper_start_z {
+                target = target.min(recess_z);
+            } else if old_z < taper_end_z {
+                let t = (old_z - taper_start_z) / (taper_end_z - taper_start_z);
+                let taper_z = recess_z + (old_z - recess_z) * t;
+                target = target.min(taper_z);
+            }
         }
         Some(self.clamp_to_curb_ceiling(x, y, old_z, target))
     }
@@ -3043,8 +3160,9 @@ pub fn select_gravel_verge_layer(
 /// Select the top-4 WRCG terrain layer IDs for a single `128 m` terrain tile, preserving ALL
 /// stage biomes (e.g. Panzerplatte `00=GRASS_01` and `08=MUD_GRASS_01`) instead of dropping
 /// layers 5..14 globally. `.PWS` Layer 0 is remapped to `layer_zero_id` before weighting so its
-/// dirt/gravel areas choose the stage's real crisp PBR source layer. On road-touching tiles,
-/// pins slot 0 (`Material1`) to `roadside_layer_id` so `RoadSide.Material1` matches bit-for-bit.
+/// dirt/gravel areas choose the stage's real crisp PBR source layer. Samples a `±4 m` border halo
+/// at reduced weight so adjacent tiles agree on shared-edge biomes. On road-touching tiles, pins
+/// slot 0 (`Material1`) to `roadside_layer_id` so `RoadSide.Material1` matches bit-for-bit.
 #[must_use]
 pub fn select_tile_top4_layers(
     tile_bounds_m: [f32; 3],
@@ -3056,50 +3174,61 @@ pub fn select_tile_top4_layers(
 ) -> [u8; 4] {
     let valid: HashSet<u8> = valid_layer_ids.iter().copied().collect();
     let mut weights = [0.0f64; 128];
+    let remap = |id: u8| {
+        if id == 0 {
+            layer_zero_id.unwrap_or(0)
+        } else {
+            id
+        }
+    };
+    let mut sample_splat = |wx: f32, wy: f32, weight_scale: f64| {
+        for tile in splat_tiles.iter().rev() {
+            let n = tile.node;
+            if wx < n.x0_m || wx > n.x0_m + n.size_m || wy < n.y0_m || wy > n.y0_m + n.size_m {
+                continue;
+            }
+            if tile.splat.len() < 68 * 68 || n.size_m <= 1e-4 {
+                continue;
+            }
+            let tx = ((wx - n.x0_m) / n.size_m).clamp(0.0, 1.0);
+            let ty = ((wy - n.y0_m) / n.size_m).clamp(0.0, 1.0);
+            let sx = (2 + (tx * 63.0).round() as usize).min(67);
+            let sy = (2 + ((1.0 - ty) * 63.0).round() as usize).min(67);
+            let [raw_l0, raw_l1, raw_w0] = tile.splat[sy * 68 + sx];
+            let base_l0 = raw_l0 & 0x7F;
+            let base_l1 = if raw_l1 == 0xFF {
+                base_l0
+            } else {
+                raw_l1 & 0x7F
+            };
+            let l0 = remap(base_l0);
+            let l1 = remap(base_l1);
+            let w0 = f64::from(raw_w0) / 255.0;
+            if valid.contains(&l0) {
+                weights[l0 as usize] += w0 * weight_scale;
+            }
+            if valid.contains(&l1) {
+                weights[l1 as usize] += (1.0 - w0) * weight_scale;
+            }
+            break;
+        }
+    };
     let [x0, y0, size] = tile_bounds_m;
     let step = size / 16.0;
     for gy in 0..16 {
         let wy = y0 + (gy as f32 + 0.5) * step;
         for gx in 0..16 {
             let wx = x0 + (gx as f32 + 0.5) * step;
-            for tile in splat_tiles.iter().rev() {
-                let n = tile.node;
-                if wx < n.x0_m || wx > n.x0_m + n.size_m || wy < n.y0_m || wy > n.y0_m + n.size_m {
-                    continue;
-                }
-                if tile.splat.len() < 68 * 68 || n.size_m <= 1e-4 {
-                    continue;
-                }
-                let tx = ((wx - n.x0_m) / n.size_m).clamp(0.0, 1.0);
-                let ty = ((wy - n.y0_m) / n.size_m).clamp(0.0, 1.0);
-                let sx = (2 + (tx * 63.0).round() as usize).min(67);
-                let sy = (2 + ((1.0 - ty) * 63.0).round() as usize).min(67);
-                let [raw_l0, raw_l1, raw_w0] = tile.splat[sy * 68 + sx];
-                let base_l0 = raw_l0 & 0x7F;
-                let base_l1 = if raw_l1 == 0xFF {
-                    base_l0
-                } else {
-                    raw_l1 & 0x7F
-                };
-                let remap = |id: u8| {
-                    if id == 0 {
-                        layer_zero_id.unwrap_or(0)
-                    } else {
-                        id
-                    }
-                };
-                let l0 = remap(base_l0);
-                let l1 = remap(base_l1);
-                let w0 = f64::from(raw_w0) / 255.0;
-                if valid.contains(&l0) {
-                    weights[l0 as usize] += w0;
-                }
-                if valid.contains(&l1) {
-                    weights[l1 as usize] += 1.0 - w0;
-                }
-                break;
-            }
+            sample_splat(wx, wy, 1.0);
         }
+    }
+    let halo = 4.0_f32.min(size * 0.25);
+    for g in 0..16 {
+        let coord = (g as f32 + 0.5) * step;
+        sample_splat(x0 + coord, y0 - halo, 0.5);
+        sample_splat(x0 + coord, y0 + size + halo, 0.5);
+        sample_splat(x0 - halo, y0 + coord, 0.5);
+        sample_splat(x0 + size + halo, y0 + coord, 0.5);
     }
 
     let mut ranked: Vec<(u8, f64)> = valid_layer_ids
@@ -3642,8 +3771,75 @@ struct AdaptiveTilePlan {
     partial_tris: HashMap<(u8, u8), Vec<[u32; 3]>>,
 }
 
+fn splat_texel_has_hole_bit(texel: [u8; 3]) -> bool {
+    let [l0, l1, w0] = texel;
+    let active = if w0 >= 128 { l0 } else { l1 };
+    let val = if active == 0xFF {
+        if l0 == 0xFF { 0 } else { l0 }
+    } else {
+        active
+    };
+    (val & 0x80) != 0
+}
+
+fn collect_tile_lv7_hole_tiles(
+    splat_tiles: &[PwsSplatTile],
+    x0: f32,
+    y0: f32,
+    size_m: f32,
+) -> Vec<&PwsSplatTile> {
+    const PWS_SPLAT_DIM: usize = 68;
+    let x1 = x0 + size_m;
+    let y1 = y0 + size_m;
+    splat_tiles
+        .iter()
+        .filter(|t| {
+            let n = t.node;
+            if n.level < 7
+                || n.size_m <= 1e-4
+                || t.splat.len() < PWS_SPLAT_DIM * PWS_SPLAT_DIM
+                || n.x0_m >= x1
+                || n.x0_m + n.size_m <= x0
+                || n.y0_m >= y1
+                || n.y0_m + n.size_m <= y0
+            {
+                return false;
+            }
+            for sy in 2..66 {
+                let row = sy * PWS_SPLAT_DIM;
+                if t.splat[row + 2..row + 66]
+                    .iter()
+                    .copied()
+                    .any(splat_texel_has_hole_bit)
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+fn is_lv7_hole_at(hole_tiles: &[&PwsSplatTile], wx: f32, wy: f32) -> bool {
+    const PWS_SPLAT_DIM: usize = 68;
+    for tile in hole_tiles.iter().rev() {
+        let n = tile.node;
+        if wx < n.x0_m || wx > n.x0_m + n.size_m || wy < n.y0_m || wy > n.y0_m + n.size_m {
+            continue;
+        }
+        let inv = 1.0 / n.size_m;
+        let tx = ((wx - n.x0_m) * inv).clamp(0.0, 1.0);
+        let ty = ((wy - n.y0_m) * inv).clamp(0.0, 1.0);
+        let sx = 2 + ((tx * 64.0).floor() as usize).min(63);
+        let sy = 2 + (((1.0 - ty) * 64.0).floor() as usize).min(63);
+        return splat_texel_has_hole_bit(tile.splat[sy * PWS_SPLAT_DIM + sx]);
+    }
+    false
+}
+
 struct AdaptiveLatticeCtx<'a> {
     input: &'a AdaptiveTerrainBakeInput<'a>,
+    lv7_hole_tiles: &'a [&'a PwsSplatTile],
     x0: f32,
     y0: f32,
     sub: usize,
@@ -3708,8 +3904,15 @@ impl AdaptiveLatticeCtx<'_> {
         let a = Vec3::from_array(self.local_pos[i0 as usize]);
         let b = Vec3::from_array(self.local_pos[i1 as usize]);
         let c = Vec3::from_array(self.local_pos[i2 as usize]);
+        let s = self.input.shift_m;
+        if !self.lv7_hole_tiles.is_empty() {
+            let cx = (a.x + b.x + c.x) * (0.01 / 3.0) + s[0];
+            let cy = -(a.y + b.y + c.y) * (0.01 / 3.0) + s[1];
+            if is_lv7_hole_at(self.lv7_hole_tiles, cx, cy) {
+                return;
+            }
+        }
         if let Some(sc) = self.input.conformer {
-            let s = self.input.shift_m;
             let to_wrcg = |p: Vec3| [p.x * 0.01 + s[0], -p.y * 0.01 + s[1], p.z * 0.01 + s[2]];
             if sc.tri_pierces_tunnel_bore(to_wrcg(a), to_wrcg(b), to_wrcg(c)) {
                 return;
@@ -4254,8 +4457,11 @@ fn emit_adaptive_tile(
     let mut indices = Vec::with_capacity(TILE_BASE_CELLS * TILE_BASE_CELLS * 8);
     let x0 = plan.tx as f32 * TILE_SIZE_M;
     let y0 = plan.ty as f32 * TILE_SIZE_M;
+    let lv7_hole_tiles =
+        collect_tile_lv7_hole_tiles(&input.terrain.splat_tiles, x0, y0, TILE_SIZE_M);
     let mut ctx = AdaptiveLatticeCtx {
         input,
+        lv7_hole_tiles: &lv7_hole_tiles,
         x0,
         y0,
         sub,
@@ -4482,8 +4688,9 @@ pub fn bake_terrain_tiles_with_conformer(
         .collect()
 }
 
-/// Snow texture blue-tint desaturation (port of `wr_fixes.py:snow_tone`:
-/// chroma = 0.15, target mean sRGB = 0.86).
+/// Cool-harmonize snow diffuse textures toward Sweden's sky-snow hue (`SNOW_TINT_RGB`) while
+/// matching `SNOW_TARGET_SRGB_MEAN` (`0.86`) so `.PRM` snowbanks blend cleanly against cool cyan
+/// `RoadSimple` snow roads and `PWS` macro terrain without turning warm pinkish-grey.
 pub fn tone_snow_rgb(rgb: &mut [u8]) {
     if rgb.len() < 3 {
         return;
@@ -4503,9 +4710,9 @@ pub fn tone_snow_rgb(rgb: &mut [u8]) {
         let g = f32::from(px[1]) / 255.0;
         let b = f32::from(px[2]) / 255.0;
         let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        let nr = ((lum + (r - lum) * SNOW_CHROMA) * gain).clamp(0.0, 1.0);
-        let ng = ((lum + (g - lum) * SNOW_CHROMA) * gain).clamp(0.0, 1.0);
-        let nb = ((lum + (b - lum) * SNOW_CHROMA) * gain).clamp(0.0, 1.0);
+        let nr = ((lum + (r - lum) * SNOW_CHROMA) * SNOW_TINT_RGB[0] * gain).clamp(0.0, 1.0);
+        let ng = ((lum + (g - lum) * SNOW_CHROMA) * SNOW_TINT_RGB[1] * gain).clamp(0.0, 1.0);
+        let nb = ((lum + (b - lum) * SNOW_CHROMA) * SNOW_TINT_RGB[2] * gain).clamp(0.0, 1.0);
         px[0] = (nr * 255.0).round() as u8;
         px[1] = (ng * 255.0).round() as u8;
         px[2] = (nb * 255.0).round() as u8;
@@ -5333,6 +5540,92 @@ mod tests {
     }
 
     #[test]
+    fn sample_pws_layer_weights_with_macro_bilinear_and_macro_fallback() {
+        use wrcg_formats::terrain_extract::PwsNode;
+        let node = PwsNode {
+            index: 0,
+            level: 5,
+            x0_m: 0.0,
+            y0_m: 0.0,
+            size_m: 128.0,
+            offset: 0,
+            compressed_size: 1,
+        };
+        let mut splat = vec![[1u8, 3u8, 128u8]; 68 * 68];
+        // Adjacent texels in row sy = 33: sx = 33 is 100% layer 1, sx = 34 is 100% layer 2.
+        splat[33 * 68 + 33] = [1u8, 1u8, 255u8];
+        splat[33 * 68 + 34] = [2u8, 2u8, 255u8];
+        // Texel (sx=10, sy=10) mixes unmapped layer 9 (50%) with mapped layer 2 (50%).
+        splat[10 * 68 + 10] = [9u8, 2u8, 128u8];
+        // Texel (sx=50, sy=33) mixes Layer 0 (20%) with mapped layer 2 (80%).
+        splat[33 * 68 + 50] = [0u8, 2u8, 51u8];
+        let tiles = vec![PwsSplatTile { node, splat }];
+        let top4 = [1u8, 2u8, 3u8, 4u8];
+
+        // All contributing layers in top4 -> w_macro == 0.0 and exact slot weights.
+        let (wm_all, w_all) =
+            sample_pws_layer_weights_with_macro(&tiles, 10.0, 10.0, top4, Some(6));
+        assert!(wm_all.abs() < 1e-6, "expected w_macro == 0, got {wm_all}");
+        assert!((w_all[0] - 128.0 / 255.0).abs() < 2e-3);
+        assert!((w_all[2] - 127.0 / 255.0).abs() < 2e-3);
+        assert!((wm_all + w_all.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+
+        // Exact midpoint between (sx=33, sy=33) and (sx=34, sy=33) blends 50/50 bilinearly.
+        let mid_x = 128.0 * 31.5 / 63.0;
+        let mid_y = 128.0 * (1.0 - 31.0 / 63.0);
+        let (wm_mid, w_mid) =
+            sample_pws_layer_weights_with_macro(&tiles, mid_x, mid_y, top4, Some(6));
+        assert!(wm_mid.abs() < 1e-6);
+        assert!(
+            (w_mid[0] - 0.5).abs() < 1e-3 && (w_mid[1] - 0.5).abs() < 1e-3,
+            "expected bilinear 50/50 blend between adjacent texels, got {w_mid:?}"
+        );
+        assert!((wm_mid + w_mid.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+
+        // Unmapped 5th layer 9 folds proportionally into remaining top-4 layers with w_macro == 0.0.
+        let u_x = 128.0 * 8.0 / 63.0;
+        let u_y = 128.0 * (1.0 - 8.0 / 63.0);
+        let (wm_5th, w_5th) = sample_pws_layer_weights_with_macro(&tiles, u_x, u_y, top4, Some(6));
+        assert!(wm_5th.abs() < 1e-6, "expected w_macro == 0, got {wm_5th}");
+        assert!(
+            (w_5th[1] - 1.0).abs() < 1e-5 && w_5th[0].abs() < 1e-6,
+            "expected layer 2 to renorm to 1.0 when layer 9 is unmapped, got {w_5th:?}"
+        );
+        assert!((w_5th.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+
+        // Layer 0 remaps onto Gravel_Thin (6): inside top4 -> exact slot weight; absent -> renorm to top4.
+        let l0_x = 128.0 * 48.0 / 63.0;
+        let l0_y = 128.0 * (1.0 - 31.0 / 63.0);
+        let (wm_l0_in, w_l0_in) =
+            sample_pws_layer_weights_with_macro(&tiles, l0_x, l0_y, [6u8, 2, 3, 4], Some(6));
+        assert!(wm_l0_in.abs() < 1e-6);
+        assert!((w_l0_in[0] - 51.0 / 255.0).abs() < 2e-3);
+        let (wm_l0_out, w_l0_out) =
+            sample_pws_layer_weights_with_macro(&tiles, l0_x, l0_y, top4, None);
+        assert!(wm_l0_out.abs() < 1e-6);
+        assert!((w_l0_out[1] - 1.0).abs() < 1e-5);
+
+        // Uncovered point and all-unmapped point fall back to Material2 (dominant off-road layer)
+        // when distinct from Material1, keeping Material1 only when top4_ids[1] == top4_ids[0].
+        assert_eq!(
+            sample_pws_layer_weights_with_macro(&tiles, 500.0, 500.0, top4, Some(6)),
+            (0.0, [0.0, 1.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            sample_pws_layer_weights_with_macro(&tiles, u_x, u_y, [41, 42, 43, 44], None),
+            (0.0, [0.0, 1.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            sample_pws_layer_weights_with_macro(&tiles, u_x, u_y, [41, 41, 41, 41], None),
+            (0.0, [1.0, 0.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            sample_pws_layer_weights_with_macro(&tiles, 500.0, 500.0, [41, 41, 41, 41], None),
+            (0.0, [1.0, 0.0, 0.0, 0.0])
+        );
+    }
+
+    #[test]
     fn terrain_layer_zero_detection_and_dry_dirt_source_selection() {
         use wrcg_formats::terrain_extract::PwsNode;
         let node = PwsNode {
@@ -5433,6 +5726,39 @@ mod tests {
         assert!(
             !unmapped.contains(&6),
             "without layer_zero_id, raw Layer 0 must not select Gravel_Thin: {unmapped:?}"
+        );
+
+        // Border halo (±4 m): biome strip right across the shared edge x = [128, 132] is picked up
+        // by tile [0, 0, 128] so adjacent tiles share edge layers.
+        let left_tile = PwsSplatTile {
+            node,
+            splat: vec![[1u8, 1u8, 255u8]; 68 * 68],
+        };
+        let mut right_splat = vec![[1u8, 1u8, 255u8]; 68 * 68];
+        for sy in 2..66 {
+            for sx in 2..6 {
+                right_splat[sy * 68 + sx] = [9u8, 9u8, 255u8];
+            }
+        }
+        let right_tile = PwsSplatTile {
+            node: PwsNode {
+                index: 1,
+                x0_m: 128.0,
+                ..node
+            },
+            splat: right_splat,
+        };
+        let halo_pick = select_tile_top4_layers(
+            [0.0, 0.0, 128.0],
+            &[left_tile, right_tile],
+            &[1, 2, 3, 4, 9],
+            1,
+            None,
+            false,
+        );
+        assert!(
+            halo_pick.contains(&9),
+            "±4 m border halo must pick up shared-edge biome layer 9: {halo_pick:?}"
         );
     }
 
@@ -6521,6 +6847,7 @@ mod tests {
         );
         let mut ctx = AdaptiveLatticeCtx {
             input: &input,
+            lv7_hole_tiles: &[],
             x0: 0.0,
             y0: 0.0,
             sub,
@@ -6714,10 +7041,10 @@ mod tests {
             [13.0, 6.25, 9.90], // 3: within 0.5 m of curb (old < 9.94) -> capped <= 9.91 (-3 cm)
             [13.0, 6.25, 9.96], // 4: within 0.5 m of curb (old >= 9.94) -> recessed <= 9.91 (-3 cm)
             [13.0, 7.20, 9.90], // 5: 1.2 m from curb (> 0.5 m) -> normal (outside lift dist)
-            [23.0, 8.0, 10.20], // 6: inside river outside road -> recessed to 9.35 (-0.15 m)
+            [23.0, 8.0, 9.60], // 6: z-fighting riverbed inside river (riv_z + 0.10) -> recessed to 9.35 (-0.15 m)
             [23.0, 5.0, 10.00], // 7: river under road asphalt -> stays flush at 10.0 (no trench)
-            [26.8, 8.0, 10.20], // 8: 0.8 m river bank margin -> recessed to 9.35 (-0.15 m)
-            [4.0, 6.3, 9.20],  // 9: deep cliff pocket (0.80 m > 0.45 m) -> stays unlifted at 9.20
+            [26.15, 8.0, 9.60], // 8: 0.15 m river bank margin (<= 0.25 m) -> recessed to 9.35 (-0.15 m)
+            [4.0, 6.3, 9.20],   // 9: deep cliff pocket (0.80 m > 0.45 m) -> stays unlifted at 9.20
             [13.0, 6.25, 11.94], // 10: well above curb (> +1.50 m ceiling) -> not recessed to 9.91
         ];
         conform_terrain_with_conformer(&mut pos, &sc);
@@ -6951,6 +7278,230 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fr07_river_conform_tapers_bank_and_preserves_dry_sandy_banks() {
+        let river_tris = [
+            ([0.0f32, 0.0, 10.0], [10.0, 0.0, 10.0], [10.0, 10.0, 10.0]),
+            ([0.0, 0.0, 10.0], [10.0, 10.0, 10.0], [0.0, 10.0, 10.0]),
+        ];
+        let sc = RoadShoulderConformer::build(&[]).with_river_footprints(&river_tris);
+        let mut pos = vec![
+            [5.0f32, 5.0, 10.10], // 0: z-fighting bed (riv_z + 0.10) -> recessed to 9.85
+            [5.0, 5.0, 10.30],    // 1: mid-taper (riv_z + 0.30) -> smoothly blended to 10.075
+            [5.0, 5.0, 10.45],    // 2: taper ceiling (riv_z + 0.45) -> untouched
+            [5.0, 5.0, 11.50],    // 3: dry sandy bank (riv_z + 1.50) -> 0 m drop
+            [5.0, 5.0, 12.40],    // 4: higher dry bank (riv_z + 2.40) -> 0 m drop
+            [10.15, 5.0, 10.10],  // 5: within 0.25 m bank margin -> recessed to 9.85
+            [10.80, 5.0, 10.10],  // 6: outside 0.25 m margin -> untouched
+        ];
+        conform_terrain_with_conformer(&mut pos, &sc);
+        assert!((pos[0][2] - 9.85).abs() < 1e-5, "got {}", pos[0][2]);
+        assert!(
+            (pos[1][2] - 10.075).abs() < 1e-5,
+            "mid-taper must blend smoothly to 10.075, got {}",
+            pos[1][2]
+        );
+        assert!((pos[2][2] - 10.45).abs() < 1e-5, "got {}", pos[2][2]);
+        assert!(
+            (pos[3][2] - 11.50).abs() < 1e-5,
+            "dry bank +1.5 m must not drop, got {}",
+            pos[3][2]
+        );
+        assert!(
+            (pos[4][2] - 12.40).abs() < 1e-5,
+            "dry bank +2.4 m must not drop, got {}",
+            pos[4][2]
+        );
+        assert!((pos[5][2] - 9.85).abs() < 1e-5, "got {}", pos[5][2]);
+        assert!(
+            (pos[6][2] - 10.10).abs() < 1e-5,
+            "point outside 0.25 m margin must stay untouched, got {}",
+            pos[6][2]
+        );
+    }
+
+    #[test]
+    fn fr10_tunnel_arch_overburden_shard_culled_while_solid_roof_kept() {
+        let road_tris = [
+            ([0.0f32, 0.0, 10.0], [20.0, 0.0, 10.0], [20.0, 6.0, 10.0]),
+            ([0.0, 0.0, 10.0], [20.0, 6.0, 10.0], [0.0, 6.0, 10.0]),
+        ];
+        let tunnel_tris = [
+            ([0.0f32, 0.0, 10.0], [10.0, 0.0, 10.0], [10.0, 6.0, 10.0]),
+            ([0.0, 0.0, 10.0], [10.0, 6.0, 10.0], [0.0, 6.0, 10.0]),
+        ];
+        let sc =
+            RoadShoulderConformer::build(&road_tris).with_buried_tunnel_road_tris(&tunnel_tris);
+        // A: keystone shard spanning dz = [2.2 .. 6.0] inside tunnel bore -> CULL
+        assert!(sc.tri_pierces_tunnel_bore([3.0, 2.0, 12.2], [6.0, 2.0, 16.0], [4.5, 4.5, 14.5]));
+        // B: solid roof overburden spanning dz = [5.5 .. 8.0] inside tunnel bore -> KEEP
+        assert!(!sc.tri_pierces_tunnel_bore([3.0, 2.0, 15.5], [6.0, 2.0, 18.0], [4.5, 4.5, 16.5]));
+        // C: dipping arch shard spanning dz = [1.4 .. 3.6] inside tunnel bore -> CULL
+        assert!(sc.tri_pierces_tunnel_bore([3.0, 2.0, 11.4], [6.0, 2.0, 13.6], [4.5, 4.5, 12.8]));
+        // D: open-air cliff spanning dz = [2.2 .. 6.0] outside tunnel zone -> KEEP
+        assert!(!sc.tri_pierces_tunnel_bore(
+            [17.0, 2.0, 12.2],
+            [19.0, 2.0, 16.0],
+            [18.0, 4.5, 14.5]
+        ));
+    }
+
+    #[test]
+    fn fr10_lv7_05m_narrow_span_tunnel_arch_shard_culled() {
+        // Exact micro-probe geometry from fr_10 FR_TUNNEL_01: 0.5 m lv7 sub-triangle with
+        // dz = [4.13, 4.93, 4.76] m (span = 0.78 m < TUNNEL_BORE_MIN_SPAN_M = 1.3 m).
+        let road_z = 382.84_f32;
+        let road_tris = [
+            (
+                [1120.0, -365.0, road_z],
+                [1150.0, -365.0, road_z],
+                [1150.0, -350.0, road_z],
+            ),
+            (
+                [1120.0, -365.0, road_z],
+                [1150.0, -350.0, road_z],
+                [1120.0, -350.0, road_z],
+            ),
+        ];
+        let tunnel_tris = [
+            (
+                [1125.0, -362.0, road_z],
+                [1138.0, -362.0, road_z],
+                [1138.0, -352.0, road_z],
+            ),
+            (
+                [1125.0, -362.0, road_z],
+                [1138.0, -352.0, road_z],
+                [1125.0, -352.0, road_z],
+            ),
+        ];
+        let sc =
+            RoadShoulderConformer::build(&road_tris).with_buried_tunnel_road_tris(&tunnel_tris);
+        // Narrow-span 0.5 m hanging arch shard inside FR_TUNNEL_01 -> CULL.
+        assert!(sc.tri_pierces_tunnel_bore(
+            [1130.50, -356.50, 386.97],
+            [1131.00, -356.50, 387.75],
+            [1130.50, -357.00, 387.60],
+        ));
+        // Flat solid overburden strictly above TUNNEL_ARCH_CEILING_M (4.8 m) -> KEEP.
+        assert!(!sc.tri_pierces_tunnel_bore(
+            [1130.50, -356.50, road_z + 5.1],
+            [1131.00, -356.50, road_z + 5.3],
+            [1130.50, -357.00, road_z + 5.2],
+        ));
+        // Same narrow-span shard outside tunnel zone -> KEEP.
+        assert!(!sc.tri_pierces_tunnel_bore(
+            [1146.50, -356.50, 386.97],
+            [1147.00, -356.50, 387.75],
+            [1146.50, -357.00, 387.60],
+        ));
+    }
+
+    #[test]
+    fn fr10_lv7_05m_hole_bit_culled_without_affecting_solid_neighbor() {
+        use wrcg_formats::terrain_extract::{
+            PWS_SPLAT_DIM, PWS_TILE_VERTS, PwsFineHeightMap, PwsFineHeightTile, PwsNode,
+            PwsSplatTile,
+        };
+        // Verify bake_terrain_tiles_adaptive_05m honors explicit lv7 0x80 hole bit (0x81) even
+        // when the parent 2 m tri_layers_2m has no 0x80 bit, without turning 0xFF into a hole.
+        let (raw_pos, tris, layers) = build_2m_grid(64, 64, 0.0, 0.0, |_x, _y| 10.0);
+        let fine_tiles_05m = PwsFineHeightMap::from_tiles(vec![PwsFineHeightTile {
+            node: PwsNode {
+                index: 1,
+                level: 7,
+                x0_m: 0.0,
+                y0_m: 0.0,
+                size_m: 32.0,
+                offset: 0,
+                compressed_size: 1,
+            },
+            heights: vec![10.0f32; PWS_TILE_VERTS * PWS_TILE_VERTS],
+        }]);
+        let mut splat = vec![[1u8, 0xFFu8, 0u8]; PWS_SPLAT_DIM * PWS_SPLAT_DIM];
+        // Mark the single 0.5 m cell x=[4.0, 4.5], y=[4.0, 4.5] with hole bit 0x81.
+        let hole_col = 2 + 8; // 4.0 / 0.5 = 8
+        let hole_row = 2 + 55; // (32.0 - 4.5) / 0.5 = 55
+        splat[hole_row * PWS_SPLAT_DIM + hole_col] = [0x81, 0x01, 255];
+        let mut terrain = empty_terrain_with_fine_map(fine_tiles_05m);
+        terrain.splat_tiles.push(PwsSplatTile {
+            node: PwsNode {
+                index: 1,
+                level: 7,
+                x0_m: 0.0,
+                y0_m: 0.0,
+                size_m: 32.0,
+                offset: 0,
+                compressed_size: 1,
+            },
+            splat,
+        });
+        let local_road = [
+            ([2.0f32, 2.0, 10.0], [8.0, 2.0, 10.0], [8.0, 8.0, 10.0]),
+            ([2.0, 2.0, 10.0], [8.0, 8.0, 10.0], [2.0, 8.0, 10.0]),
+        ];
+        let tiles = bake_terrain_tiles_adaptive_05m(&AdaptiveTerrainBakeInput {
+            terrain: &terrain,
+            visual_positions_2m_m: &raw_pos,
+            triangles_2m: &tris,
+            tri_layers_2m: &layers,
+            conformer: None,
+            section1_conformer: None,
+            road_tris_m: &local_road,
+            wall_tris_m: &[],
+            cliff_footprints: &[],
+            shift_m: [0.0; 3],
+        });
+        assert_eq!(tiles.len(), 1);
+        let tile = &tiles[0];
+        let mut hole_emitted = 0usize;
+        let mut solid_neighbor_emitted = 0usize;
+        for tri in tile.indices.as_chunks::<3>().0 {
+            let p = |i: u32| {
+                let v = tile.positions_cm[i as usize];
+                [v[0] * 0.01, -v[1] * 0.01]
+            };
+            let [a, b, c] = [p(tri[0]), p(tri[1]), p(tri[2])];
+            let cx = (a[0] + b[0] + c[0]) / 3.0;
+            let cy = (a[1] + b[1] + c[1]) / 3.0;
+            if (4.0..4.5).contains(&cx) && (4.0..4.5).contains(&cy) {
+                hole_emitted += 1;
+            } else if (4.5..5.0).contains(&cx) && (4.0..4.5).contains(&cy) {
+                solid_neighbor_emitted += 1;
+            }
+        }
+        assert_eq!(
+            hole_emitted, 0,
+            "0.5 m sub-triangles carrying lv7 hole bit 0x81 must be skipped"
+        );
+        assert_eq!(
+            solid_neighbor_emitted, 2,
+            "neighboring non-hole 0.5 m sub-triangles (with 0xFF secondary) must remain"
+        );
+    }
+
+    #[test]
+    fn snow_tone_harmonizes_warm_snowbank_to_cool_sky_snow() {
+        let mut rgb = [206u8, 200, 184].repeat(64);
+        tone_snow_rgb(&mut rgb);
+        let [r, g, b] = [f32::from(rgb[0]), f32::from(rgb[1]), f32::from(rgb[2])];
+        assert!(
+            b > g && g > r,
+            "toned snowbank must match cool blue-white snow (B > G > R), got {r},{g},{b}"
+        );
+        let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+        assert!(
+            (lum - SNOW_TARGET_SRGB_MEAN).abs() < 0.02,
+            "toned snowbank lum must stay near {SNOW_TARGET_SRGB_MEAN}, got {lum}"
+        );
+        let r_over_g = r / g;
+        let b_over_g = b / g;
+        assert!(
+            (r_over_g - 192.0 / 212.0).abs() < 0.03 && (b_over_g - 222.0 / 212.0).abs() < 0.03,
+            "snowbank chroma ratios must match cool target [192,212,222], got R/G={r_over_g:.3} B/G={b_over_g:.3}"
+        );
     }
 
     #[test]

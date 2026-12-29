@@ -31,13 +31,13 @@ const MAX_SPECTATORS_PER_SPAWNER: usize = 12;
 /// Hard horizontal radius cap (UE5 cm) from a spawner's `Root` anchor to any spectator element.
 const MAX_SPAWNER_LOCAL_RADIUS_CM: f64 = 850.0;
 /// Default WRCG `.PLM` spectator thinning fraction (`crowd_spawn.fraction`).
-pub const WR_CROWD_DEFAULT_FRACTION: f64 = 0.33333;
+pub const WR_CROWD_DEFAULT_FRACTION: f64 = 0.55;
 /// Default WRCG `.PLM` spectator spatial cluster cell edge in meters (`crowd_spawn.cluster_m`).
 pub const WR_CROWD_DEFAULT_CLUSTER_M: f64 = 12.0;
 /// Default spacing between red smoke flare cells in meters (`crowd_spawn.flare_spacing_m`).
 pub const WR_CROWD_DEFAULT_FLARE_SPACING_M: f64 = 40.0;
 /// Legacy `MIN_ROUTE_M`: nobody closer than this to the route centerline (meters).
-pub const MIN_WRCG_SPECTATOR_ROUTE_M: f64 = 5.0;
+pub const MIN_WRCG_SPECTATOR_ROUTE_M: f64 = 2.0;
 /// Tighter centerline clearance (meters) for artist-placed safety officials standing behind
 /// start-ramp barriers or beside shoulder ambulances.
 const MIN_WRCG_OFFICIAL_ROUTE_M: f64 = 3.0;
@@ -135,7 +135,12 @@ impl CrowdRegion {
             || upper.contains("SANREMO")
         {
             Self::Greece
-        } else if upper.contains("JAPAN") || upper.contains("FINLAND") {
+        } else if upper.contains("JAPAN")
+            || upper.starts_with("JP_")
+            || upper.contains("WRCGJP")
+            || upper.contains("OKAZAKI")
+            || upper.contains("FINLAND")
+        {
             Self::Autumn
         } else {
             Self::Alsace
@@ -503,8 +508,86 @@ const MIN_BLOCKING_TOP_Z_M: f64 = 0.15;
 const MARSHAL_NUDGE_STEP_M: f64 = 0.5;
 const MARSHAL_NUDGE_MAX_STEPS: usize = 6;
 
+/// Returns `true` ONLY for real man-made building/structure props (never rocks, cliffs,
+/// boulders, stones, scarps, walls, fences, barriers, signs, or poles).
+#[must_use]
+pub fn is_building_prop_token(name: &str, psi_path: &str) -> bool {
+    const BUILDING_TOKENS: &[&str] = &[
+        "HOUSE",
+        "BUILDING",
+        "BARN",
+        "SHED",
+        "CABIN",
+        "GARAGE",
+        "CHURCH",
+        "CHAPEL",
+        "MILL",
+        "WAREHOUSE",
+        "FACTORY",
+        "COTTAGE",
+        "VILLA",
+        "SILO",
+        "TOWER",
+        "HANGAR",
+        "STATION",
+        "HOTEL",
+        "CAFE",
+        "SHOP",
+        "MARKET",
+        "SCHOOL",
+        "FARM",
+        "TENT",
+        "CANOPY",
+        "GAZEBO",
+        "KIOSK",
+        "STAND",
+        "GRANDSTAND",
+        "TRIBUNE",
+        "BRIDGE",
+        "VIADUCT",
+        "TUNNEL",
+        "CONTAINER",
+    ];
+    const NON_BUILDING_SUBSTRINGS: &[&str] = &[
+        "ROCK",
+        "CLIFF",
+        "BOULDER",
+        "SCARP",
+        "ROCHER",
+        "STONEWALL",
+        "FENCE",
+        "BARRIER",
+        "SIGNPOST",
+        "SIGNBOARD",
+        "LIGHTPOLE",
+        "FLAGPOLE",
+    ];
+    const NON_BUILDING_TOKENS: &[&str] = &[
+        "ROCK", "CLIFF", "BOULDER", "STONE", "SCARP", "WALL", "FENCE", "BARRIER", "SIGN", "POLE",
+        "ROCHER",
+    ];
+    let hay = format!("{name} {psi_path}").to_ascii_uppercase();
+    if NON_BUILDING_SUBSTRINGS.iter().any(|sub| hay.contains(sub)) {
+        return false;
+    }
+    let mut has_building = false;
+    for raw_tok in hay.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if raw_tok.is_empty() {
+            continue;
+        }
+        let stem = raw_tok.trim_end_matches(|c: char| c.is_ascii_digit());
+        if NON_BUILDING_TOKENS.contains(&raw_tok) || NON_BUILDING_TOKENS.contains(&stem) {
+            return false;
+        }
+        if BUILDING_TOKENS.contains(&raw_tok) || BUILDING_TOKENS.contains(&stem) {
+            has_building = true;
+        }
+    }
+    has_building
+}
+
 /// World-space horizontal oriented bounding box (OBB) of a placed solid prop in WRCG meters,
-/// used for map-universal crowd and marshal obstacle clearance.
+/// used for map-universal crowd, marshal, grass, and building-only tall-tree clearance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PropObstacleObb {
     /// World-space center `(x, y)` in WRCG meters.
@@ -519,6 +602,9 @@ pub struct PropObstacleObb {
     pub min_z_m: f64,
     /// World-space maximum Z of the prop bounding box in WRCG meters.
     pub max_z_m: f64,
+    /// True only for man-made structures ([`is_building_prop_token`]), so tall trees are never
+    /// stripped across large cliff/rock assemblies.
+    pub is_building: bool,
 }
 
 impl PropObstacleObb {
@@ -1464,6 +1550,46 @@ mod tests {
             CrowdRegion::from_stage_hint("NZ_NEW_ZEALAND", false).manager_blueprint_class(),
             "BC_CrowdSystemManager_Wales_C"
         );
+        for hint in ["JP_03", "WRCGJP_S1", "OKAZAKI_S2"] {
+            assert_eq!(
+                CrowdRegion::from_stage_hint(hint, false),
+                CrowdRegion::Autumn,
+                "Japan stage hint {hint} must map to Autumn"
+            );
+        }
+    }
+
+    #[test]
+    fn building_prop_token_matches_structures_and_rejects_rocks_cliffs_walls() {
+        for (name, psi) in [
+            ("House_145", "DATA:/PROPS/HOUSE_01.PSI"),
+            ("Grandstand_A", "DATA:/PROPS/TRIBUNE_02.PSI"),
+            ("Container03", "DATA:/PROPS/CONTAINER.PSI"),
+            ("Bridge_01", "DATA:/PROPS/VIADUCT.PSI"),
+        ] {
+            assert!(
+                is_building_prop_token(name, psi),
+                "{name} / {psi} must be classified as building"
+            );
+        }
+        for (name, psi) in [
+            ("MILD_NORDIC_CLIFF_01", "DATA:/PROPS/MILD_NORDIC_CLIFF.PSI"),
+            ("ROCK_ASSEMBLY_02", "DATA:/PROPS/ROCK_ASSEMBLY.PSI"),
+            ("Rock62_04", "DATA:/PROPS/Rock62.PSI"),
+            ("MAD_CLIFF", "DATA:/PROPS/MAD_CLIFF.PSI"),
+            ("CLIFF_MODULAR_01", "DATA:/PROPS/CLIFF_MODULAR.PSI"),
+            ("STONE_WALL_01", "DATA:/PROPS/STONEWALL.PSI"),
+            ("WOOD_FENCE_02", "DATA:/PROPS/FENCE.PSI"),
+            ("BARRIER_01", "DATA:/PROPS/BARRIER.PSI"),
+            ("SIGN_STOP", "DATA:/PROPS/SIGN_01.PSI"),
+            ("LIGHT_POLE_01", "DATA:/PROPS/POLE.PSI"),
+            ("STONE_SCARP", "DATA:/PROPS/SCARP.PSI"),
+        ] {
+            assert!(
+                !is_building_prop_token(name, psi),
+                "{name} / {psi} must NOT be classified as building"
+            );
+        }
     }
 
     #[test]
@@ -1573,9 +1699,9 @@ mod tests {
                 node_name: format!("PublicVA_{:02}", i + 1),
             });
         }
-        // One spot too close (<5 m) to the route must be rejected.
+        // One spot too close (<2 m) to the route must be rejected, while 2.5 m survives.
         spots.push(WrcgSpectatorSpot {
-            position_m: glam::Vec3::new(50.0, 3.0, 0.0),
+            position_m: glam::Vec3::new(50.0, 1.5, 0.0),
             original_yaw_deg: Some(0.0),
             seated: false,
             group: "Public_Man".to_string(),
@@ -1659,6 +1785,7 @@ mod tests {
                 half_extents_m: [1.0, 1.0],
                 min_z_m: 0.0,
                 max_z_m: 2.3,
+                is_building: false,
             },
             // Chair at (70, 10) — seated spectator MUST be preserved even if OBB existed
             PropObstacleObb {
@@ -1668,6 +1795,7 @@ mod tests {
                 half_extents_m: [0.5, 0.5],
                 min_z_m: 0.0,
                 max_z_m: 0.9,
+                is_building: false,
             },
             // Overhead arch spanning (90, 10), bottom Z = 2.5 m > 2.0 m
             PropObstacleObb {
@@ -1677,6 +1805,7 @@ mod tests {
                 half_extents_m: [2.0, 1.0],
                 min_z_m: 2.5,
                 max_z_m: 6.0,
+                is_building: false,
             },
             // 45-deg rotated closed building centered at (120, 12), long thin box (3.0 x 0.6 half-ext)
             PropObstacleObb {
@@ -1686,6 +1815,7 @@ mod tests {
                 half_extents_m: [3.0, 0.6],
                 min_z_m: 0.0,
                 max_z_m: 4.0,
+                is_building: true,
             },
         ];
         let spot = |x: f32, y: f32, seated: bool, name: &str| WrcgSpectatorSpot {

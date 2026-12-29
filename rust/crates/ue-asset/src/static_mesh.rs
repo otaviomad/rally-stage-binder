@@ -304,18 +304,32 @@ impl StaticMeshLodBuilder {
         uv0: [f32; 2],
         bgra: [u8; 4],
     ) -> u32 {
+        self.add_vertex_multi_uv_colored(position, normal, tangent, 1.0, &[uv0], bgra)
+    }
+
+    /// Add a vertex with explicit tangent-basis handedness (`binormal_sign`), multiple UV sets,
+    /// and a per-vertex UE5 `FColor` (`[B, G, R, A]`) stored in `FColorVertexBuffer`.
+    pub fn add_vertex_multi_uv_colored(
+        &mut self,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        tangent: [f32; 3],
+        binormal_sign: f32,
+        uvs: &[[f32; 2]],
+        color_bgra: [u8; 4],
+    ) -> u32 {
         if self.colors.is_empty() && !self.positions.is_empty() {
             self.colors
                 .resize(self.positions.len(), [255, 255, 255, 255]);
         }
         let idx = self.positions.len() as u32;
-        self.positions.push(position);
+        self.positions.push(pos);
         self.tangents_x.push(pack_normal(tangent, 1.0));
-        self.tangents_z.push(pack_normal(normal, 1.0));
-        let mut ch = vec![[0.0, 0.0]; self.num_tex_coords as usize];
-        ch[0] = uv0;
+        self.tangents_z.push(pack_normal(normal, binormal_sign));
+        let mut ch = uvs.to_vec();
+        ch.resize(self.num_tex_coords as usize, [0.0, 0.0]);
         self.uvs.push(ch);
-        self.colors.push(bgra);
+        self.colors.push(color_bgra);
         idx
     }
 
@@ -3097,5 +3111,90 @@ mod tests {
         );
         let rt = StaticMeshAsset::from_bytes(&uasset, &uexp).unwrap();
         assert_eq!(rt.material_imports, mats);
+    }
+
+    #[test]
+    fn multi_uv_colored_vertices_preserve_binormal_sign_and_section1_zero_color() {
+        let mut lb = StaticMeshLodBuilder::new(2).with_full_precision_uvs(true);
+        let sec0_color = [10u8, 80, 200, 255];
+        let sec0_verts = [
+            ([0.0, 0.0, 0.0], [[0.25f32, 0.75], [4.0, 8.0]]),
+            ([100.0, 0.0, 0.0], [[0.5, 0.75], [5.0, 8.0]]),
+            ([0.0, 100.0, 0.0], [[0.25, 0.5], [4.0, 7.0]]),
+        ];
+        let sec0: Vec<u32> = sec0_verts
+            .into_iter()
+            .map(|(p, uvs)| {
+                lb.add_vertex_multi_uv_colored(
+                    p,
+                    [0.0, 0.0, 1.0],
+                    [1.0, 0.0, 0.0],
+                    -1.0,
+                    &uvs,
+                    sec0_color,
+                )
+            })
+            .collect();
+        lb.add_triangle(sec0[0], sec0[1], sec0[2]);
+        lb.add_section(0, 0, 1, true, true);
+
+        let sec1_color = [0u8, 0, 0, 0];
+        let sec1_verts = [
+            ([200.0, 0.0, 1.0], [[0.125f32, 0.375], [1.5, 2.5]]),
+            ([300.0, 0.0, 1.0], [[0.625, 0.375], [2.5, 2.5]]),
+            ([200.0, 100.0, 1.0], [[0.125, 0.875], [1.5, 3.5]]),
+        ];
+        let sec1: Vec<u32> = sec1_verts
+            .into_iter()
+            .map(|(p, uvs)| {
+                lb.add_vertex_multi_uv_colored(
+                    p,
+                    [0.0, 0.0, 1.0],
+                    [1.0, 0.0, 0.0],
+                    1.0,
+                    &uvs,
+                    sec1_color,
+                )
+            })
+            .collect();
+        lb.add_triangle(sec1[0], sec1[1], sec1[2]);
+        lb.add_section(1, 3, 1, false, true);
+
+        let mats = ["Terrain", "Road"]
+            .into_iter()
+            .map(|slot| StaticMeshMaterialRef {
+                package_path: format!("/Game/Test/Materials/MI_{slot}"),
+                asset_name: format!("MI_{slot}"),
+                slot_name: slot.to_string(),
+                class_name: MaterialImportClass::MaterialInstanceConstant,
+            })
+            .collect();
+        let sm = StaticMeshAsset::new(
+            "/Game/Test/SM_MultiUvColored",
+            "SM_MultiUvColored",
+            mats,
+            vec![lb.build()],
+            BodySetupAggGeom::default(),
+        );
+        let (uasset, uexp) = sm.to_bytes().unwrap();
+        let rt = StaticMeshAsset::from_bytes(&uasset, &uexp).unwrap();
+        let lod = &rt.lods[0];
+        assert_eq!(lod.num_tex_coords, 2);
+        assert!(lod.use_full_precision_uvs);
+        assert_eq!(lod.colors.len(), 6);
+        for (i, (expected_sign, expected_col)) in [(-1.0f32, sec0_color), (1.0f32, sec1_color)]
+            .into_iter()
+            .flat_map(|pair| std::iter::repeat_n(pair, 3))
+            .enumerate()
+        {
+            let (_, sign) = unpack_normal(lod.tangents_z[i]);
+            assert!(
+                (sign - expected_sign).abs() < 1e-4,
+                "vertex {i} binormal_sign expected {expected_sign}, got {sign}"
+            );
+            assert_eq!(lod.colors[i], expected_col);
+        }
+        assert_eq!(lod.uvs[0], sec0_verts[0].1);
+        assert_eq!(lod.uvs[3], sec1_verts[0].1);
     }
 }

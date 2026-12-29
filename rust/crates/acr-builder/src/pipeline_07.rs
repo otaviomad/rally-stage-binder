@@ -1106,11 +1106,11 @@ const fn uds_dry_inputs(is_arid: bool) -> UdsDrivingInputs {
 const fn uds_cool_inputs(biome: DmBiome) -> UdsDrivingInputs {
     match biome {
         DmBiome::Temperate => UdsDrivingInputs {
-            cloud_coverage: 0.35,
-            fog_amount: 0.50,
-            mie_scattering_scale: 0.0040,
+            cloud_coverage: 1.05,
+            fog_amount: 1.40,
+            mie_scattering_scale: 0.011,
             mie_anisotropy: 0.62,
-            height_fog_contribution: 1.6,
+            height_fog_contribution: 3.2,
             weather_fog_range: [0.0, 3.0],
             weather_cloudy_range: [0.3, 1.6],
             rayleigh_scattering_scale: DayPhaseFloatSpec {
@@ -1123,17 +1123,17 @@ const fn uds_cool_inputs(biome: DmBiome) -> UdsDrivingInputs {
                 foggy_cloudy_blend_mode: FoggyCloudyBlendMode::Add,
                 foggy_additive: -0.2,
                 cloudy_additive: -0.2,
-                sunrise: 1.35,
-                day: 1.6,
-                sunset: 1.35,
+                sunrise: 1.55,
+                day: 2.0,
+                sunset: 1.55,
                 night: 1.3,
             },
-            overall_intensity_internal: 1.6,
+            overall_intensity_internal: 2.0,
             sky_light_color_multiplier: None,
-            lower_hemisphere_tint: [0.50, 0.46, 0.40, 1.0],
+            lower_hemisphere_tint: [0.68, 0.65, 0.58, 1.0],
             exposure_brightness_range: [-8.0, 4.0],
-            global_gloominess: 0.08,
-            global_fogginess: 0.03,
+            global_gloominess: 0.52,
+            global_fogginess: 0.22,
         },
         DmBiome::Alpine => UdsDrivingInputs {
             cloud_coverage: 0.35,
@@ -1219,7 +1219,9 @@ fn infer_dm_biome_for_atmosphere(input: &WorldPartitionComposeInput<'_>) -> DmBi
     match input.foliage_region {
         FoliageRegion::NordicSnow => DmBiome::NordicSnow,
         FoliageRegion::Alpine => DmBiome::Alpine,
-        FoliageRegion::Mediterranean | FoliageRegion::AridDesert => DmBiome::MediterraneanDry,
+        FoliageRegion::Mediterranean | FoliageRegion::Portugal | FoliageRegion::AridDesert => {
+            DmBiome::MediterraneanDry
+        }
         FoliageRegion::Savanna => DmBiome::TropicalSavanna,
         FoliageRegion::Wales
         | FoliageRegion::CentralEurope
@@ -1277,6 +1279,7 @@ fn build_stage_atmosphere_patch_spec(
         month: sky.month as i32,
         day: sky.day as i32,
         time_zone_hours: f64::from(sky.utc_offset_hours),
+        time_of_day: (dm_biome == DmBiome::Temperate).then_some(1_315.0),
         cloud_coverage: uds.cloud_coverage,
         fog_amount: uds.fog_amount,
         auto_exposure_bias: CALIBRATED_AUTO_EXPOSURE_BIAS,
@@ -1538,6 +1541,13 @@ fn emit_acr07_night_lights(
     Ok(hero_lights.len())
 }
 
+fn is_tunnel_light_name(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    ["TUNNEL", "GALLERY", "UNDERPASS", "LAMP_TUNNEL"]
+        .iter()
+        .any(|tok| up.contains(tok))
+}
+
 /// Select up to `max_lights` hero night lamps (`PointLight` / `SpotLight`), prioritizing lamps
 /// closest to the start/finish/service-park corridor, calibrated to `12.0` Candelas with
 /// `cast_shadows = false`.
@@ -1585,6 +1595,12 @@ pub(crate) fn select_hero_night_lights(
     }
 
     for (idx, light) in plm_lights.iter().enumerate() {
+        // WRCG `.PLM` outdoor `OmniLight`s are night-only street/camp lights; leaving them on in
+        // broad daylight washes adjacent foliage (e.g. `ar_10` cyan bush light). Keep genuine
+        // tunnel interior lights at full calibrated strength.
+        if !light.is_spot && !is_tunnel_light_name(&light.name) {
+            continue;
+        }
         let trs = wrcg_transform_to_ue_trs(light.world_transform, shift_m);
         let r = (light.color_rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
         let g = (light.color_rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -2552,6 +2568,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn select_hero_night_lights_drops_outdoor_daytime_omnilights_and_keeps_tunnel_lights() {
+        let mk_light = |name: &str, is_spot: bool, x_m: f32| PlacedLightInstance {
+            name: name.to_string(),
+            is_spot,
+            world_transform: glam::Mat4::from_translation(glam::Vec3::new(x_m, 0.0, 4.0)),
+            color_rgba: [0.0, 1.0, 1.0, 1.0],
+            intensity: 2_000.0,
+            radius_m: 90.0,
+            temperature_k: 6_500.0,
+            use_temperature: false,
+            cast_shadows: false,
+            inner_cone_deg: 30.0,
+            outer_cone_deg: 60.0,
+        };
+        let lights = vec![
+            mk_light("OMNILIGHT", false, 10.0),
+            mk_light("CampLamp_Omni_02", false, 15.0),
+            mk_light("TUNNEL_LIGHT_01", false, 20.0),
+            mk_light("GALLERY_OMNILIGHT", false, 25.0),
+            mk_light("UNDERPASS_02", false, 30.0),
+            mk_light("LAMP_TUNNEL_01", false, 35.0),
+        ];
+        let route = vec![RoutePoint {
+            s_m: 0.0,
+            pos: DVec3::ZERO,
+        }];
+        let selected = select_hero_night_lights(&[], &lights, &route, [0.0; 3], 24);
+        let names: Vec<&str> = selected.iter().map(|l| l.actor_name.as_str()).collect();
+        assert_eq!(selected.len(), 4, "kept={names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains("CampLamp") && !n.contains("WrcgLight_000_")),
+            "outdoor daytime omnilights must be dropped, got {names:?}"
+        );
+        for expected in [
+            "TUNNEL_LIGHT_01",
+            "GALLERY_OMNILIGHT",
+            "UNDERPASS_02",
+            "LAMP_TUNNEL_01",
+        ] {
+            assert!(
+                names.iter().any(|n| n.contains(expected)),
+                "expected tunnel light {expected} in {names:?}"
+            );
+        }
+        assert!(
+            selected
+                .iter()
+                .all(|l| (l.intensity - HERO_NIGHT_LIGHT_INTENSITY_CANDELAS).abs() < 1e-4)
+        );
+    }
+
     fn test_atmosphere_plan(region: &str) -> StageAtmospherePlan {
         StageAtmospherePlan {
             sky: crate::atmosphere::DmSkyConfig {
@@ -3293,7 +3363,7 @@ mod tests {
                 "Wales",
                 CrowdRegion::Wales,
                 FoliageRegion::Wales,
-                (0.35, 0.50, Some(0.0040), Some(0.62), Some(1.6)),
+                (1.05, 1.40, Some(0.011), Some(0.62), Some(3.2)),
             ),
         ];
         for (stage_name, region, mgr, foliage_region, expected) in cases {
@@ -3492,15 +3562,24 @@ mod tests {
                 Some([1.04, 0.99, 0.90, 1.0])
             );
             assert_eq!(med.rayleigh_scattering_scale.map(|r| r.day), Some(0.06));
+            assert_eq!(med.time_of_day, None);
         }
-        // Temperate (JP): distinct non-zero mild gloom/fog below Wales donor (0.45 / 0.20).
+        // Temperate (JP/EE/DE/GB/NZ): soft overcast sky & lifted midday lighting matching Wales/Panzer.
+        assert_eq!(jp.time_of_day, Some(1_315.0));
         assert_eq!(jp.weather_fog_range, Some([0.0, 3.0]));
-        assert_eq!(jp.global_gloominess, Some(0.08));
-        assert_eq!(jp.global_fogginess, Some(0.03));
+        assert_eq!(jp.cloud_coverage, 1.05);
+        assert_eq!(jp.fog_amount, 1.40);
+        assert_eq!(jp.overall_intensity.map(|o| o.day), Some(2.0));
+        assert_eq!(jp.overall_intensity_internal, Some(2.0));
+        assert_eq!(jp.global_gloominess, Some(0.52));
+        assert_eq!(jp.global_fogginess, Some(0.22));
+        assert_eq!(jp.mie_scattering_scale, Some(0.011));
         assert_eq!(jp.mie_anisotropy, Some(0.62));
-        assert_eq!(jp.lower_hemisphere_tint, Some([0.50, 0.46, 0.40, 1.0]));
+        assert_eq!(jp.height_fog_contribution, Some(3.2));
+        assert_eq!(jp.lower_hemisphere_tint, Some([0.68, 0.65, 0.58, 1.0]));
         assert!(jp.sky_light_color_multiplier.is_none());
         // Winter (SE): crisp cool-tinted snow bounce, distinct from warm arid bounce.
+        assert_eq!(se.time_of_day, None);
         assert_eq!(se.weather_fog_range, Some([0.0, 2.5]));
         assert_eq!(se.global_gloominess, Some(0.05));
         assert_eq!(se.global_fogginess, Some(0.05));
@@ -3802,7 +3881,7 @@ mod tests {
             },
         ];
         let preset = DmBiomeLightingPreset::for_biome(DmBiome::Temperate);
-        assert!((preset.auto_exposure_bias - 0.65).abs() < 1e-5);
+        assert!((preset.auto_exposure_bias - 1.05).abs() < 1e-5);
         let baked = bake_dm_gi(&DmGiBakeInput {
             heightfield: DmHeightfieldView {
                 nx,

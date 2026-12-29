@@ -340,6 +340,8 @@ local function handle_init(seq, args)
         return
     end
     local want_fulltex = args:find("fulltex=1", 1, true) ~= nil
+    local dil_str = args:match("dil=([%d%.]+)")
+    local target_dil = tonumber(dil_str) or 1.0
     local ok_mb = exec_console(world, pc, "r.MotionBlurQuality 0")
     local ok_dof = exec_console(world, pc, "r.DepthOfFieldQuality 0")
     exec_console(world, pc, "r.VSync 0")
@@ -348,11 +350,12 @@ local function handle_init(seq, args)
         ok_ft = exec_console(world, pc, "r.Streaming.FullyLoadUsedTextures 1")
     end
 
-    -- Freeze world simulation while keeping rendering/WP/TSR ticking.
+    -- Default global time dilation to 1.0 so BC_CrowdSystemManager / BC_Crowd_C
+    -- spectators populate and unhide after camera teleport; pass dil=0.0001 to freeze.
     local gs = get_gs()
     local ok_dil = false
     if valid(gs) then
-        ok_dil = pcall(function() gs:SetGlobalTimeDilation(world, 0.0001) end)
+        ok_dil = pcall(function() gs:SetGlobalTimeDilation(world, target_dil) end)
     end
 
     local hud_ok, collapsed, still_vis = collapse_ui(pc)

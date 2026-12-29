@@ -69,19 +69,20 @@ pub const ROAD_SNOW_DETREND_SIGMA_PX: f32 = 0.0;
 /// Edge-band tint strength blending outer gravel/dirt road pixels toward adjacent soil albedo.
 const ROAD_GRAVEL_EDGE_TINT_BLEND: f32 = 0.82;
 /// Terrain `M_Simple` `Global_ColorIntensity` applied to `Section 0` tiles (`MI_*Terrain_*`).
-/// Dividing baked gravel road overlay albedo by this factor keeps `Section 0` gravel shoulders
-/// brightness-matched with `Section 1` `MI_*RoadSimple` (`1.0x`).
-pub(crate) const TERRAIN_GLOBAL_COLOR_INTENSITY: f32 = 1.28;
-/// Chromaticity blend strength pulling pale/cool gravel toward the stage's own mean `.PWS`
-/// terrain albedo linear RGB while preserving luminance and local contrast.
-pub(crate) const GRAVEL_ROAD_CHROMA_HARMONIZE_STRENGTH: f32 = 0.72;
+/// Matched 1:1 with `Section 1` `MI_*RoadSimple` (`1.00`) so terrain hills, snowbanks, and road
+/// shoulders never wash out or brighten above the road mesh.
+pub(crate) const TERRAIN_GLOBAL_COLOR_INTENSITY: f32 = 1.00;
+/// Chromaticity blend strength pulling gravel toward the stage's own mean `.PWS` terrain albedo.
+/// Disabled (`0.00`) to preserve WRCG's authored gravel road hues (e.g. Kenya red terracotta,
+/// Estonia yellow sand, NZ neutral grey) instead of muddying them toward green grass/savanna.
+pub(crate) const GRAVEL_ROAD_CHROMA_HARMONIZE_STRENGTH: f32 = 0.00;
 /// Edge-band tint strength blending outer snow road pixels toward adjacent terrain albedo.
 const ROAD_SNOW_EDGE_TINT_BLEND: f32 = 0.35;
 /// Maximum number of distinct stage road-space variants blended into the `2x`-taller strip.
 const ROAD_DETREND_MAX_VARIANTS: usize = 4;
 /// Maximum number of distinct per-surface `MI_<Stage>RoadSimple*` material slots preserved on
 /// `Section 1` (`0` = primary, `1..MAX_ROAD_SIMPLE_SLOTS` = secondary surfaces, overflow -> `0`).
-pub const MAX_ROAD_SIMPLE_SLOTS: usize = 6;
+pub const MAX_ROAD_SIMPLE_SLOTS: usize = 16;
 /// Interior U-band (`[0.15, 0.85]`) used to compare candidate variants without edge/curb bias.
 const ROAD_VARIANT_INTERIOR_U_MIN: f32 = 0.15;
 const ROAD_VARIANT_INTERIOR_U_MAX: f32 = 0.85;
@@ -103,7 +104,8 @@ const ROAD_SHOULDER_MAX_PROBE_M: f32 = 2.50;
 /// (exact multiple of `ROAD_OVERLAY_MASK_CELL_M = 0.25` and `>= ROAD_SHOULDER_MAX_PROBE_M + 0.25`).
 const ROAD_OVERLAY_PAD_M: f32 = 2.75;
 /// Maximum alpha-weighted blend strength when compositing optional WRCG `MaterialTireMap` overlays
-/// (`TARMAC_USURES_A` / `DAMAGEMARKS_ASPHALT_CRACKS_01`) into `RoadSimple` strips.
+/// (`TARMAC_USURES_A` / `DAMAGEMARKS_ASPHALT_CRACKS_01`) into `RoadSimple` strips (skipped for
+/// `COBBLE` / `PAVE` masonry surfaces).
 const TIRE_MAP_COMPOSITE_STRENGTH: f32 = 0.45;
 /// Spatial grid cell size (meters) over the stage's ground-level road triangles.
 const ROAD_GRID_CELL_M: f32 = 4.0;
@@ -161,6 +163,9 @@ impl RoadSurfaceClass {
         let up = raw.to_ascii_uppercase();
         if up.contains("SNOW") || up.contains("ICE") {
             Self::Snow
+        } else if up.contains("COBBLE") {
+            // Match masonry paving before color adjectives like "SANDY_BROWN".
+            Self::Tarmac
         } else if up.contains("GRAVEL")
             || up.contains("DIRT")
             || up.contains("SAND")
@@ -1287,9 +1292,11 @@ impl RoadBakeScene {
                         );
                     }
                     for c in 0..3 {
-                        let base_c = f32::from(dst[c]);
-                        let tinted_road_c = road[c] + (base_c - road[c]) * tint;
-                        dst[c] = (base_c + (tinted_road_c - base_c) * alpha)
+                        let base_lin = srgb_to_linear((f32::from(dst[c]) / 255.0).clamp(0.0, 1.0));
+                        let road_lin = srgb_to_linear((road[c] / 255.0).clamp(0.0, 1.0));
+                        let tinted_road_lin = road_lin + (base_lin - road_lin) * tint;
+                        let out_lin = base_lin + (tinted_road_lin - base_lin) * alpha;
+                        dst[c] = (linear_to_srgb(out_lin.clamp(0.0, 1.0)) * 255.0)
                             .round()
                             .clamp(0.0, 255.0) as u8;
                     }
@@ -1407,14 +1414,16 @@ impl RoadBakeScene {
             srgb_to_linear((road[1] / 255.0).clamp(0.0, 1.0)) * scale,
             srgb_to_linear((road[2] / 255.0).clamp(0.0, 1.0)) * scale,
         ];
-        if let Some(terr_rgb) = self.terrain_mean_linear_rgb {
+        let blend = GRAVEL_ROAD_CHROMA_HARMONIZE_STRENGTH;
+        if blend > 1e-5
+            && let Some(terr_rgb) = self.terrain_mean_linear_rgb
+        {
             let tr = terr_rgb[0].max(0.0);
             let tg = terr_rgb[1].max(0.0);
             let tb = terr_rgb[2].max(0.0);
             let terr_luma = 0.2126 * tr + 0.7152 * tg + 0.0722 * tb;
             let px_luma = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
             if terr_luma > 1e-5 && px_luma > 1e-5 {
-                let blend = GRAVEL_ROAD_CHROMA_HARMONIZE_STRENGTH;
                 let terr_chroma = [tr / terr_luma, tg / terr_luma, tb / terr_luma];
                 for c in 0..3 {
                     let ch = lin[c] / px_luma;
@@ -1422,6 +1431,7 @@ impl RoadBakeScene {
                 }
             }
         }
+        let mut clamped = false;
         if !inside_collar && let Some(ref_luma) = interior_luma {
             let px_luma = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
             let base_luma = 0.2126 * srgb_to_linear((base_srgb[0] / 255.0).clamp(0.0, 1.0))
@@ -1433,11 +1443,12 @@ impl RoadBakeScene {
                 lin[0] *= k;
                 lin[1] *= k;
                 lin[2] *= k;
+                clamped = true;
             }
         }
         if (scale - 1.0).abs() > 1e-6
-            || self.terrain_mean_linear_rgb.is_some()
-            || interior_luma.is_some()
+            || (blend > 1e-5 && self.terrain_mean_linear_rgb.is_some())
+            || clamped
         {
             for c in 0..3 {
                 road[c] = (linear_to_srgb(lin[c].clamp(0.0, 1.0)) * 255.0).clamp(0.0, 255.0);
@@ -1742,8 +1753,9 @@ pub struct RoadSimpleMaterialSlot<'a> {
 }
 
 /// Resolve the effective high-pass detrending sigma (pixels) for a road slot.
-/// Concrete/slab/block/paving textures (including `03_02`) and gravel/snow maps disable
-/// detrending (`0.0`) so expansion joints, tonal slab variety, and rocky contrast remain sharp.
+/// Concrete/slab/block/paving/cobblestone textures (including `03_02`) and gravel/snow maps
+/// disable detrending (`0.0`) so expansion joints, masonry seams, tonal variety, and rocky
+/// contrast remain sharp.
 #[must_use]
 pub fn effective_road_detrend_sigma_px(surface_class: RoadSurfaceClass, diffuse_uri: &str) -> f32 {
     let up = diffuse_uri.to_ascii_uppercase();
@@ -1754,12 +1766,18 @@ pub fn effective_road_detrend_sigma_px(surface_class: RoadSurfaceClass, diffuse_
         || up.contains("BLOCK")
         || up.contains("SLAB")
         || up.contains("PAV")
+        || up.contains("COBBLE")
         || up.contains("03_02")
     {
         0.0
     } else {
         surface_class.verge_policy().detrend_sigma_px
     }
+}
+
+fn should_skip_tire_map_overlay(diffuse_uri: &str) -> bool {
+    let up = diffuse_uri.to_ascii_uppercase();
+    up.contains("COBBLE") || up.contains("PAVE")
 }
 
 fn composite_tire_map_rgba(diffuse_rgba: &mut [u8], w: usize, h: usize, tire: RoadTireMapRgba<'_>) {
@@ -1807,13 +1825,13 @@ fn composite_tire_map_rgba(diffuse_rgba: &mut [u8], w: usize, h: usize, tire: Ro
 
 const NON_SNOW_ROAD_MAX_LINEAR_LUMA: f32 = 0.28;
 const NON_SNOW_ROAD_TARGET_LINEAR_LUMA: f32 = 0.26;
-const GRAVEL_ROAD_MAX_LINEAR_LUMA: f32 = 0.145;
-const GRAVEL_ROAD_TARGET_LINEAR_LUMA: f32 = 0.120;
-const GRAVEL_NORMAL_NOISE_MEAN_ABS_DX_THRESHOLD: f32 = 30.0;
-const GRAVEL_NORMAL_XY_ATTENUATION: f32 = 0.55;
+const GRAVEL_ROAD_MAX_LINEAR_LUMA: f32 = 0.175;
+const GRAVEL_ROAD_TARGET_LINEAR_LUMA: f32 = 0.160;
+const GRAVEL_NORMAL_NOISE_MEAN_ABS_DX_THRESHOLD: f32 = 22.0;
+const GRAVEL_NORMAL_XY_ATTENUATION: f32 = 0.65;
 
-/// Blend overly noisy `GravelOrDirt` tangent-space `RoadSimpleN` maps `0.55×` toward flat
-/// `(128, 128)` when mean `|nx - 128| > 30`, then renormalize unit `nz` while leaving alpha
+/// Blend overly spiky `GravelOrDirt` tangent-space `RoadSimpleN` maps `0.65×` toward flat
+/// `(128, 128)` when mean `|nx - 128| > 22`, then renormalize unit `nz` while leaving alpha
 /// untouched. Calm gravel, tarmac, and snow normal maps are returned unchanged.
 fn attenuate_noisy_gravel_normal_rgba(normal_rgba: &mut [u8], surface_class: RoadSurfaceClass) {
     if surface_class != RoadSurfaceClass::GravelOrDirt {
@@ -1850,9 +1868,11 @@ fn attenuate_noisy_gravel_normal_rgba(normal_rgba: &mut [u8], surface_class: Roa
 }
 
 /// Scale overly bright non-snow `RoadSimpleB` strips down while preserving linear chromaticity
-/// and contrast: tarmac/concrete clamp above `0.28` -> `0.26`, gravel/dirt clamp above `0.145`
-/// -> `0.120` (eliminating pale/glaring gravel across Mexico/Greece/Portugal/Argentina/NZ).
-/// Snow/ice roads are left untouched.
+/// and contrast: tarmac/concrete clamp above `0.28` -> `0.26`, gravel/dirt softly tame bright
+/// sandy/chalky textures above `0.175` -> `0.160` (matching `M_ServiceParkTerrain` dry gravel
+/// verges `0.160` and leaving Kenya terracotta ~`0.160` untouched while taming Greece, Estonia,
+/// and Mexico gravel `0.19..0.30` against bright road-vs-verge splits). Snow/ice roads are left
+/// untouched.
 fn compress_chalky_non_snow_road_albedo(diffuse_rgba: &mut [u8], surface_class: RoadSurfaceClass) {
     let (max_luma, target_luma) = match surface_class {
         RoadSurfaceClass::Snow => return,
@@ -1934,7 +1954,8 @@ pub(crate) fn harmonize_gravel_road_with_terrain_chroma(
 
 /// Build a detiled `2x`-taller `RoadSimple` strip with URI-aware detrending (concrete/slab maps
 /// keep crisp joints at `0.0 px`), disabled `flip_v` normal inversion, optional
-/// `MaterialTireMap` alpha wear/crack compositing, and non-snow chalk-albedo clamping.
+/// `MaterialTireMap` alpha wear/crack compositing (skipped on `COBBLE` / `PAVE` masonry roads),
+/// and non-snow chalk-albedo clamping.
 #[must_use]
 pub fn build_detiled_road_simple_strip_for_surface_with_tire_map(
     variants: &[RoadSimpleVariantRgba<'_>],
@@ -1945,7 +1966,9 @@ pub fn build_detiled_road_simple_strip_for_surface_with_tire_map(
 ) -> Option<DetiledRoadSimpleStrip> {
     let sigma = effective_road_detrend_sigma_px(surface_class, diffuse_uri);
     let mut strip = build_detiled_road_simple_strip(variants, max_width, sigma)?;
-    if let Some(tire) = tire_map {
+    if let Some(tire) = tire_map
+        && !should_skip_tire_map_overlay(diffuse_uri)
+    {
         composite_tire_map_rgba(
             &mut strip.diffuse_rgba,
             strip.width as usize,
@@ -3833,6 +3856,10 @@ const SHOULDER_MID_CREST_CLEARANCE_M: f32 = 0.005;
 /// toward recessed or buried terrain, letting sunken cliff-side pockets close flush with zero
 /// raised step / straight shadow stripe.
 const SHOULDER_MAX_DOWNWARD_DROP_M: f32 = 0.45;
+/// Maximum terrain-normal blend weight applied at outer `.PRM` shoulder vertices (`c0`/`c8`) so
+/// steep climbing cutbanks soften into the flat inner road edge (`c1`) without a sharp concave
+/// lighting crease.
+const SHOULDER_OUTER_NORMAL_BLEND_MAX: f32 = 0.48;
 
 #[derive(Clone, Copy)]
 struct ShoulderVert {
@@ -3886,8 +3913,9 @@ fn push_shoulder_tri(
     });
 }
 
-/// Snap outer shoulder vertices (`outer_weight == 1.0`) toward `(z_grid_bary, nrm_grid_bary)`
-/// while keeping inner vertices (`outer_weight == 0.0`) untouched and welded to Section 1.
+/// Snap outer shoulder vertices (`outer_weight == 1.0`) toward `z_grid_bary` and softly blend
+/// their normals toward `nrm_grid_bary` (capped at [`SHOULDER_OUTER_NORMAL_BLEND_MAX`]) while
+/// keeping inner vertices (`outer_weight == 0.0`) untouched and welded to Section 1.
 /// Downward drops are clamped to [`SHOULDER_MAX_DOWNWARD_DROP_M`] (`0.45 m`) relative to `orig_z`
 /// (`z_prm`) so sunken shoulder pockets close flush without raised ledges or shadow stripes.
 /// Every mixed inner/outer shoulder triangle is split uniformly along its `c1--c0` edges with a
@@ -3924,11 +3952,10 @@ pub fn conform_shoulder_tris_to_terrain(
                     w
                 };
                 pos[2] = target_z;
-                if eff_w >= 1.0 - 1e-4 {
-                    nrm = nrm_grid;
-                } else if eff_w > 1e-4 {
-                    let mut blended = (Vec3::from_array(nrm) * (1.0 - eff_w)
-                        + Vec3::from_array(nrm_grid) * eff_w)
+                let nrm_w = eff_w * SHOULDER_OUTER_NORMAL_BLEND_MAX;
+                if nrm_w > 1e-4 {
+                    let mut blended = (Vec3::from_array(nrm) * (1.0 - nrm_w)
+                        + Vec3::from_array(nrm_grid) * nrm_w)
                         .normalize_or(Vec3::Z);
                     if blended.z < 0.0 {
                         blended = -blended;
@@ -5927,7 +5954,10 @@ mod tests {
 
         let alpha_at = |wx: f32| -> f32 {
             let luma = pixel_luma(&albedo, dim, wx, 74.0);
-            ((200.0 - luma) / (200.0 - 46.0)).clamp(0.0, 1.0)
+            let base_lin = srgb_to_linear(200.0 / 255.0);
+            let road_lin = srgb_to_linear(46.0 / 255.0);
+            let out_lin = srgb_to_linear(luma / 255.0);
+            ((base_lin - out_lin) / (base_lin - road_lin)).clamp(0.0, 1.0)
         };
         let a_005 = alpha_at(c1 - 0.05);
         let a_008 = alpha_at(c1 - 0.08);
@@ -6014,14 +6044,14 @@ mod tests {
                         "c0 outer vertex must snap to z_grid_bary ({zg}), got {}",
                         p[2]
                     );
-                    let ang = n
-                        .dot(Vec3::from_array(ng))
-                        .clamp(-1.0, 1.0)
-                        .acos()
-                        .to_degrees();
+                    let expected_nrm = (Vec3::from_array(prm_nrm)
+                        * (1.0 - SHOULDER_OUTER_NORMAL_BLEND_MAX)
+                        + Vec3::from_array(ng) * SHOULDER_OUTER_NORMAL_BLEND_MAX)
+                        .normalize_or(Vec3::Z);
+                    let ang = n.dot(expected_nrm).clamp(-1.0, 1.0).acos().to_degrees();
                     assert!(
                         ang < 0.1,
-                        "c0 normal must match nrm_grid_bary, got {ang} deg"
+                        "c0 normal must blend softly toward nrm_grid_bary, got {ang} deg"
                     );
                     c0_checked += 1;
                 }
@@ -6037,6 +6067,71 @@ mod tests {
                 .to_degrees()
                 > 4.0
         );
+    }
+
+    #[test]
+    fn section0_shoulder_softens_steep_embankment_outer_normal_without_kink() {
+        // Climbing ~31 deg embankment outside x = 0.0 (separate vertices at the crease so the
+        // embankment face keeps its true ~31 deg vertex normal) while road edge c1 sits flat at
+        // z = 10.0.
+        let pos = vec![
+            [-2.0, 0.0, 11.2],
+            [0.0, 0.0, 10.0],
+            [-2.0, 4.0, 11.2],
+            [0.0, 4.0, 10.0],
+            [0.0, 0.0, 10.0],
+            [2.0, 0.0, 10.0],
+            [0.0, 4.0, 10.0],
+            [2.0, 4.0, 10.0],
+        ];
+        let tris = vec![[0, 1, 3], [0, 3, 2], [4, 5, 7], [4, 7, 6]];
+        let visual_sampler = TerrainSurfaceSampler::build(&pos, &tris, &[0u8; 4]);
+        let prm_nrm = [0.0, 0.0, 1.0];
+        let (_, embankment_nrm) = visual_sampler.sample_z_and_normal(-0.25, 2.0).unwrap();
+        let terrain_tilt_deg = Vec3::from_array(embankment_nrm)
+            .dot(Vec3::from_array(prm_nrm))
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
+        assert!(terrain_tilt_deg > 28.0);
+
+        let shoulder = vec![Section1RoadTri {
+            pos: [[0.25, 1.0, 10.0], [-0.25, 1.0, 10.0], [-0.25, 3.0, 10.0]],
+            nrm: [prm_nrm; 3],
+            uv0: [[0.5, 0.0], [0.0, 0.0], [0.0, 1.0]],
+            outer_weight: [0.0, 1.0, 1.0],
+            material_slot: 0,
+        }];
+        let conformed = conform_shoulder_tris_to_terrain(&shoulder, &visual_sampler);
+        let mut checked_outer = 0usize;
+        for tri in &conformed {
+            for k in 0..3 {
+                let n = Vec3::from_array(tri.nrm[k]);
+                let tilt_deg = n
+                    .dot(Vec3::from_array(prm_nrm))
+                    .clamp(-1.0, 1.0)
+                    .acos()
+                    .to_degrees();
+                if tri.outer_weight[k] < 1e-6 {
+                    assert!(
+                        tilt_deg < 0.01,
+                        "c1 inner normal must stay flat: {tilt_deg}"
+                    );
+                    assert!((tri.pos[k][2] - 10.0).abs() < 1e-6);
+                } else if (tri.outer_weight[k] - 1.0).abs() < 1e-6 {
+                    let (zg, _) = visual_sampler
+                        .sample_z_and_normal(tri.pos[k][0], tri.pos[k][1])
+                        .unwrap();
+                    assert!((tri.pos[k][2] - zg).abs() < 1e-4);
+                    assert!(
+                        tilt_deg > terrain_tilt_deg * 0.35 && tilt_deg < terrain_tilt_deg * 0.55,
+                        "c0 outer normal must soften (~48%) instead of snapping {terrain_tilt_deg:.1} deg, got {tilt_deg:.1} deg"
+                    );
+                    checked_outer += 1;
+                }
+            }
+        }
+        assert!(checked_outer > 0);
     }
 
     #[test]
@@ -6095,7 +6190,7 @@ mod tests {
     }
 
     #[test]
-    fn section0_shoulder_closes_18cm_pocket_flush_and_gravel_chroma_is_065() {
+    fn section0_shoulder_closes_18cm_pocket_flush_and_preserves_gravel_chroma() {
         let pos = vec![
             [-1.0, 0.0, 9.82],
             [1.0, 0.0, 9.82],
@@ -6123,7 +6218,8 @@ mod tests {
             (outer_min_z - 9.82).abs() < 1e-5,
             "0.18 m sunken pocket must drop flush (> 0.06 m old clamp), got {outer_min_z}"
         );
-        assert!((GRAVEL_ROAD_CHROMA_HARMONIZE_STRENGTH - 0.72).abs() < 1e-6);
+        assert!((GRAVEL_ROAD_CHROMA_HARMONIZE_STRENGTH - 0.00).abs() < 1e-6);
+        assert!((TERRAIN_GLOBAL_COLOR_INTENSITY - 1.00).abs() < 1e-6);
         assert!((ROAD_GRAVEL_OVERLAY_FRINGE_M - 2.00).abs() < 1e-6);
     }
 
@@ -6873,7 +6969,7 @@ mod tests {
             let luma =
                 0.2126 * f32::from(q[0]) + 0.7152 * f32::from(q[1]) + 0.0722 * f32::from(q[2]);
             assert!(
-                luma <= 120.0,
+                luma <= 136.0,
                 "gravel shoulder at +{x_off} m overshot into bright halo rgb={q:?} luma={luma:.1}"
             );
         }
@@ -6936,8 +7032,8 @@ mod tests {
         let mut positions = Vec::new();
         let mut uv_raw = Vec::new();
         let mut indices = Vec::new();
-        // Emit (7 - i) quads so descending usage count matches index order 0..=6.
-        for q in 0..(7 - i) {
+        // Emit descending quad counts so usage order matches index order 0..=MAX_ROAD_SIMPLE_SLOTS.
+        for q in 0..(MAX_ROAD_SIMPLE_SLOTS + 1).saturating_sub(i).max(1) {
             let y0 = (q as f32) * 10.0;
             let base = positions.len() as u32;
             positions.extend_from_slice(&[
@@ -7015,7 +7111,10 @@ mod tests {
     }
 
     #[test]
-    fn road_bake_scene_assigns_material_slots_in_order_and_caps_at_six() {
+    fn road_bake_scene_assigns_material_slots_in_order_and_caps_at_max() {
+        const {
+            assert!(MAX_ROAD_SIMPLE_SLOTS >= 12);
+        }
         let tmp_dir = std::env::temp_dir().join(format!(
             "road_bake_multislot_{}_{}",
             std::process::id(),
@@ -7027,7 +7126,7 @@ mod tests {
         std::fs::create_dir_all(tmp_dir.join("WIN32").join("ROADS")).unwrap();
         let ptx_bytes = make_test_rgba_ptx(4, 4, [90, 90, 90, 255]);
         let mut assets = Vec::new();
-        for i in 0..7usize {
+        for i in 0..=MAX_ROAD_SIMPLE_SLOTS {
             let fname = format!("RS_SURF_{i:02}_DIFF.PTX");
             std::fs::write(tmp_dir.join("WIN32").join("ROADS").join(&fname), &ptx_bytes).unwrap();
             assets.push(build_multislot_test_prm_asset(
@@ -7041,19 +7140,19 @@ mod tests {
             pws_path: String::new(),
             origin_xy_m: [-50.0, -50.0],
             height_2m_cell_m: 2.0,
-            height_2m_width: 151,
-            height_2m_height: 151,
-            heights_2m: vec![10.0; 151 * 151],
+            height_2m_width: 251,
+            height_2m_height: 251,
+            heights_2m: vec![10.0; 251 * 251],
             positions: vec![
                 [-50.0, -50.0, 10.0],
-                [250.0, -50.0, 10.0],
-                [250.0, 250.0, 10.0],
-                [-50.0, 250.0, 10.0],
+                [450.0, -50.0, 10.0],
+                [450.0, 450.0, 10.0],
+                [-50.0, 450.0, 10.0],
             ],
             triangles: vec![[0, 1, 2], [0, 2, 3]],
             tri_layers: vec![0, 0],
-            mesh_window_m: [-50.0, -50.0, 300.0],
-            mesh_cell_m: 300.0,
+            mesh_window_m: [-50.0, -50.0, 500.0],
+            mesh_cell_m: 500.0,
             decoded_tile_count: 0,
             macro_color_tiles: Vec::new(),
             splat_tiles: Vec::new(),
@@ -7098,13 +7197,13 @@ mod tests {
         for t in &built.section1_tris {
             slot_by_x.insert((t.pos[0][0] / 20.0).floor() as i32, t.material_slot);
         }
-        for i in 0..6i32 {
+        for i in 0..MAX_ROAD_SIMPLE_SLOTS as i32 {
             assert_eq!(slot_by_x.get(&i).copied(), Some(i as u16));
         }
         assert_eq!(
-            slot_by_x.get(&6).copied(),
+            slot_by_x.get(&(MAX_ROAD_SIMPLE_SLOTS as i32)).copied(),
             Some(0),
-            "7th distinct road surface must fall back to slot 0"
+            "surface beyond MAX_ROAD_SIMPLE_SLOTS must fall back to slot 0"
         );
     }
 
@@ -7313,6 +7412,19 @@ mod tests {
         assert_eq!(
             effective_road_detrend_sigma_px(
                 RoadSurfaceClass::Tarmac,
+                "DATA:/ROADS/RS_COBBLESTONE_SANDY_BROWN_01_01_DIFF.PTX"
+            ),
+            0.0
+        );
+        assert_eq!(
+            RoadSurfaceClass::classify_uri(Some(
+                "DATA:/ROADS/RS_COBBLESTONE_SANDY_BROWN_01_01_DIFF.PTX"
+            )),
+            RoadSurfaceClass::Tarmac
+        );
+        assert_eq!(
+            effective_road_detrend_sigma_px(
+                RoadSurfaceClass::Tarmac,
                 "DATA:/ROADS/RS_ASPHALT_01_01_DIFF.PTX"
             ),
             ROAD_DETREND_SIGMA_PX
@@ -7349,6 +7461,94 @@ mod tests {
             (65.0..=90.0).contains(&out_luma),
             "expected tire map darkening around 78, got {out_luma}"
         );
+    }
+
+    #[test]
+    fn cobblestone_and_paved_roads_skip_tire_map_compositing_while_gravel_and_asphalt_apply() {
+        let (w, h) = (32u32, 32u32);
+        let diff = [120u8, 100, 82, 255].repeat((w * h) as usize);
+        let tire_rgba = [0u8, 0, 0, 200].repeat((w * h) as usize);
+        let variant = [RoadSimpleVariantRgba {
+            width: w,
+            height: h,
+            diffuse_rgba: &diff,
+            normal_rgba: None,
+        }];
+        let tire = Some(RoadTireMapRgba {
+            width: w,
+            height: h,
+            rgba: &tire_rgba,
+        });
+
+        for (surface_class, uri) in [
+            (
+                RoadSurfaceClass::Tarmac,
+                "DATA:/ROADS/RS_COBBLESTONE_SANDY_BROWN_01_01_DIFF.PTX",
+            ),
+            (
+                RoadSurfaceClass::Tarmac,
+                "DATA:/ROADS/RS_PAVED_STONE_01_DIFF.PTX",
+            ),
+        ] {
+            let without_tire = build_detiled_road_simple_strip_for_surface_with_tire_map(
+                &variant,
+                w,
+                surface_class,
+                uri,
+                None,
+            )
+            .expect("strip without tire map")
+            .diffuse_rgba;
+            let with_tire = build_detiled_road_simple_strip_for_surface_with_tire_map(
+                &variant,
+                w,
+                surface_class,
+                uri,
+                tire,
+            )
+            .expect("strip with skipped tire map")
+            .diffuse_rgba;
+            assert_eq!(
+                with_tire, without_tire,
+                "tire map must be skipped for {uri}"
+            );
+        }
+
+        for (surface_class, uri) in [
+            (
+                RoadSurfaceClass::GravelOrDirt,
+                "DATA:/ROADS/RS_GRAVEL_MX_DIFF.PTX",
+            ),
+            (
+                RoadSurfaceClass::Tarmac,
+                "DATA:/ROADS/RS_ASPHALT_01_01_DIFF.PTX",
+            ),
+        ] {
+            let without_tire = build_detiled_road_simple_strip_for_surface_with_tire_map(
+                &variant,
+                w,
+                surface_class,
+                uri,
+                None,
+            )
+            .expect("strip without tire map")
+            .diffuse_rgba;
+            let with_tire = build_detiled_road_simple_strip_for_surface_with_tire_map(
+                &variant,
+                w,
+                surface_class,
+                uri,
+                tire,
+            )
+            .expect("strip with composited tire map")
+            .diffuse_rgba;
+            assert!(
+                with_tire[0] < without_tire[0].saturating_sub(25),
+                "expected tire-map darkening for {uri}: before={} after={}",
+                without_tire[0],
+                with_tire[0]
+            );
+        }
     }
 
     fn mean_linear_luma_rgba8(rgba: &[u8]) -> f32 {
@@ -7388,11 +7588,9 @@ mod tests {
         .diffuse_rgba
     }
 
-    #[test]
-    fn non_snow_chalky_gravel_albedo_guard_compresses_only_bright_non_snow_roads() {
-        let (w, h) = (32u32, 32u32);
-
-        // Chalky warm gravel (~0.41 linear luma, ~sRGB [189, 165, 140]) with alternating pebble contrast.
+    fn assert_chalky_and_regional_gravel_taming(w: u32, h: u32) {
+        // Truly chalky warm gravel (~0.396 linear luma, ~sRGB [189, 165, 140]) with alternating
+        // pebble contrast tames above 0.175 down to ~0.160 instead of blowing out chalk-white.
         let mut chalk = Vec::with_capacity((w * h * 4) as usize);
         for i in 0..(w * h) {
             let delta = if (i & 1) == 0 { 8i16 } else { -8i16 };
@@ -7412,17 +7610,36 @@ mod tests {
         );
         let out_luma = mean_linear_luma_rgba8(&gravel_rgba);
         assert!(
-            (0.11..=0.135).contains(&out_luma),
-            "expected chalky gravel compressed into [0.11, 0.135] linear luma, got {out_luma:.4}"
+            (0.15..=0.17).contains(&out_luma),
+            "expected chalky gravel tamed into [0.15, 0.17] linear luma, got {out_luma:.4}"
         );
         // Preserves warm hue ordering (R > G > B) and contrast between light and dark pebbles.
         let (first, second) = (&gravel_rgba[0..4], &gravel_rgba[4..8]);
         assert!(first[0] > first[1] && first[1] > first[2]);
         assert_ne!(first[0], second[0]);
 
-        // Mexico-like gravel (lin_luma ~0.153 > 0.145) compresses to ~0.120 and matches
-        // Section 0 overlay calibration 1:1 once multiplied by TERRAIN_GLOBAL_COLOR_INTENSITY.
-        let mx_gravel = [131u8, 103, 77, 255].repeat((w * h) as usize);
+        // Greece/Estonia-range bright gravel (~0.203 linear luma > 0.175) tames to ~0.160 so it
+        // matches M_ServiceParkTerrain dry gravel verges without a brightness cliff.
+        let gr_gravel = [138u8, 122, 105, 255].repeat((w * h) as usize);
+        let gr_in_luma = mean_linear_luma_rgba8(&gr_gravel);
+        assert!((0.195..=0.215).contains(&gr_in_luma));
+        let gr_rgba = detiled_road_strip_diffuse(
+            w,
+            h,
+            &gr_gravel,
+            RoadSurfaceClass::GravelOrDirt,
+            "DATA:/ROADS/RS_GRAVEL_GR_DIFF.PTX",
+            "gr gravel strip",
+        );
+        let gr_out_luma = mean_linear_luma_rgba8(&gr_rgba);
+        assert!(
+            (0.15..=0.17).contains(&gr_out_luma),
+            "expected GR/EE gravel tamed into [0.15, 0.17] linear luma, got {gr_out_luma:.4}"
+        );
+
+        // Mexico sandy gravel (167, 146, 124 -> lin_luma ~0.303) tames cleanly to ~0.160
+        // and matches Section 0 overlay calibration 1:1.
+        let mx_gravel = [167u8, 146, 124, 255].repeat((w * h) as usize);
         let mx_rgba = detiled_road_strip_diffuse(
             w,
             h,
@@ -7433,8 +7650,8 @@ mod tests {
         );
         let mx_out_luma = mean_linear_luma_rgba8(&mx_rgba);
         assert!(
-            mx_out_luma <= GRAVEL_ROAD_MAX_LINEAR_LUMA && (0.11..=0.13).contains(&mx_out_luma),
-            "expected MX gravel compressed to ~0.120 (<= 0.145), got {mx_out_luma:.4}"
+            (0.15..=0.17).contains(&mx_out_luma),
+            "expected MX sandy gravel tamed into [0.15, 0.17] linear luma, got {mx_out_luma:.4}"
         );
         let (_scales, overlay_lumas) = compute_overlay_diffuse_calibration(
             &[RoadTexture::from_rgba(w as usize, h as usize, mx_gravel)],
@@ -7444,6 +7661,30 @@ mod tests {
         assert!(
             (overlay_effective - mx_out_luma).abs() < 0.005,
             "Section 0 ({overlay_effective:.4}) and Section 1 ({mx_out_luma:.4}) must match 1:1"
+        );
+    }
+
+    #[test]
+    fn non_snow_chalky_gravel_albedo_guard_compresses_only_bright_non_snow_roads() {
+        let (w, h) = (32u32, 32u32);
+        assert_chalky_and_regional_gravel_taming(w, h);
+
+        // Kenya terracotta (~0.160 linear luma <= 0.175) remains completely untouched (1.0x).
+        let ke_gravel = [156u8, 97, 65, 255].repeat((w * h) as usize);
+        let ke_in_luma = mean_linear_luma_rgba8(&ke_gravel);
+        assert!((0.155..=0.165).contains(&ke_in_luma));
+        let ke_rgba = detiled_road_strip_diffuse(
+            w,
+            h,
+            &ke_gravel,
+            RoadSurfaceClass::GravelOrDirt,
+            "DATA:/ROADS/RS_GRAVEL_KE_DIFF.PTX",
+            "ke gravel strip",
+        );
+        assert_eq!(
+            &ke_rgba[0..4],
+            &[156, 97, 65, 255],
+            "Kenya terracotta (~0.160) must remain untouched"
         );
 
         // Bright concrete/tarmac above 0.28 still compresses to ~0.26 (not gravel's 0.120).
@@ -7485,6 +7726,35 @@ mod tests {
             "asphalt strip",
         );
         assert_eq!(&asphalt_rgba[0..4], &[57, 56, 56, 255]);
+    }
+
+    #[test]
+    fn kenya_terracotta_gravel_preserves_warm_hue() {
+        let (w, h) = (32u32, 32u32);
+        // Kenya terracotta (141, 104, 71 -> lin_luma ~0.160) stays warm terracotta (lin R/G > 1.8)
+        // and is not muddied toward green savanna mean albedo.
+        let ke_gravel = [141u8, 104, 71, 255].repeat((w * h) as usize);
+        let mut ke_rgba = detiled_road_strip_diffuse(
+            w,
+            h,
+            &ke_gravel,
+            RoadSurfaceClass::GravelOrDirt,
+            "DATA:/ROADS/RS_GRAVEL_KE_DIFF.PTX",
+            "ke gravel strip",
+        );
+        harmonize_gravel_road_with_terrain_chroma(
+            &mut ke_rgba,
+            [0.06, 0.14, 0.04],
+            GRAVEL_ROAD_CHROMA_HARMONIZE_STRENGTH,
+        );
+        let ke_lin_r = srgb_to_linear(f32::from(ke_rgba[0]) / 255.0);
+        let ke_lin_g = srgb_to_linear(f32::from(ke_rgba[1]) / 255.0);
+        let ke_rg = ke_lin_r / ke_lin_g;
+        assert!(
+            ke_rg > 1.8,
+            "Kenya terracotta must stay warm (lin R/G > 1.8, not shifted green), got {ke_rg:.3} rgb={:?}",
+            &ke_rgba[0..4]
+        );
     }
 
     #[test]
@@ -7937,7 +8207,7 @@ mod tests {
                 / px.len() as f32
         };
 
-        // Noisy gravel (mean |nx - 128| = 50 > 30) blends XY 0.55x toward (128, 128) and raises nz.
+        // Noisy gravel (mean |nx - 128| = 50 > 22) blends XY 0.65x toward (128, 128) and raises nz.
         let noisy_nrm = make_normal(50, -40);
         let noisy_strip = build_detiled_road_simple_strip_for_surface_with_tire_map(
             &[RoadSimpleVariantRgba {
@@ -7956,12 +8226,12 @@ mod tests {
         let out_dx = mean_abs_dx(&out_nrm);
         assert!(
             (out_dx - 50.0 * GRAVEL_NORMAL_XY_ATTENUATION).abs() <= 1.0,
-            "expected noisy gravel |nx-128| attenuated to ~27.5, got {out_dx:.2}"
+            "expected noisy gravel |nx-128| attenuated to ~32.5, got {out_dx:.2}"
         );
         let out_dy = (f32::from(out_nrm[1]) - 128.0).abs();
         assert!(
             (out_dy - 40.0 * GRAVEL_NORMAL_XY_ATTENUATION).abs() <= 1.0,
-            "expected noisy gravel |ny-128| attenuated to ~22.0, got {out_dy:.2}"
+            "expected noisy gravel |ny-128| attenuated to ~26.0, got {out_dy:.2}"
         );
         assert!(
             out_nrm[2] > noisy_nrm[2],
@@ -7999,21 +8269,135 @@ mod tests {
         let planar_dx = mean_abs_dx(&planar_strip.normal_rgba.expect("planar gravel normal"));
         assert!(
             (planar_dx - 50.0 * GRAVEL_NORMAL_XY_ATTENUATION).abs() <= 1.5,
-            "expected planar gravel |nx-128| attenuated to ~27.5, got {planar_dx:.2}"
+            "expected planar gravel |nx-128| attenuated to ~32.5, got {planar_dx:.2}"
         );
 
-        // Calm gravel (mean |nx - 128| = 18 <= 30) stays unchanged.
+        // Moderate spiky gravel (mean |nx - 128| = 25 > 22) is softly attenuated too.
+        let mut moderate_nrm = make_normal(25, -20);
+        attenuate_noisy_gravel_normal_rgba(&mut moderate_nrm, RoadSurfaceClass::GravelOrDirt);
+        let moderate_dx = mean_abs_dx(&moderate_nrm);
+        assert!(
+            (moderate_dx - 25.0 * GRAVEL_NORMAL_XY_ATTENUATION).abs() <= 1.0,
+            "expected moderate gravel |nx-128| attenuated to ~16.25, got {moderate_dx:.2}"
+        );
+
+        // Calm gravel (mean |nx - 128| = 18 <= 22) stays unchanged.
         let mut calm_nrm = make_normal(18, -12);
         let calm_before = calm_nrm.clone();
         attenuate_noisy_gravel_normal_rgba(&mut calm_nrm, RoadSurfaceClass::GravelOrDirt);
         assert_eq!(calm_nrm, calm_before);
 
-        // Tarmac and Snow stay untouched even when mean |nx - 128| > 30.
+        // Tarmac and Snow stay untouched even when mean |nx - 128| > 22.
         let mut tarmac_nrm = noisy_nrm.clone();
         attenuate_noisy_gravel_normal_rgba(&mut tarmac_nrm, RoadSurfaceClass::Tarmac);
         assert_eq!(tarmac_nrm, noisy_nrm);
         let mut snow_nrm = noisy_nrm.clone();
         attenuate_noisy_gravel_normal_rgba(&mut snow_nrm, RoadSurfaceClass::Snow);
         assert_eq!(snow_nrm, noisy_nrm);
+    }
+
+    #[test]
+    fn rasterize_albedo_blends_shoulder_in_linear_rgb_without_boundary_cliff() {
+        let dim = 512usize;
+        let tile = [64.0, 64.0, 32.0];
+        let tile_pixel_luma = |buf: &[u8], wx: f32, wy: f32| -> f32 {
+            let px = (((wx - tile[0]) * dim as f32 / tile[2]).floor() as usize).min(dim - 1);
+            let py = (((wy - tile[1]) * dim as f32 / tile[2]).floor() as usize).min(dim - 1);
+            let o = (py * dim + px) * 4;
+            0.2126 * f32::from(buf[o])
+                + 0.7152 * f32::from(buf[o + 1])
+                + 0.0722 * f32::from(buf[o + 2])
+        };
+        // High-contrast tarmac fringe midpoint (wx_center = 64.15625, fringe ~= 0.531,
+        // edge_tint_blend = 0.0) proves linear RGB blending (~153 sRGB) vs raw sRGB (~125 sRGB).
+        let mut tarmac_scene = simple_scene(road_quad(64.0, 72.0, 64.0, 84.0, [1.0; 3]), false);
+        tarmac_scene.diffuse_textures[0] = flat_tex([200, 200, 200]);
+        let mut tarmac_albedo = vec![40u8; dim * dim * 4];
+        for px in tarmac_albedo.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let mut normal = vec![255u8; (dim / 2) * (dim / 2) * 4];
+        for px in normal.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[128, 128, 255, 255]);
+        }
+        tarmac_scene.apply_tile_overlay(
+            tile,
+            dim as u32,
+            (dim / 2) as u32,
+            &mut tarmac_albedo,
+            &mut normal,
+        );
+        let mut sum_mid = 0.0f32;
+        for y in 65..84 {
+            sum_mid += tile_pixel_luma(&tarmac_albedo, 64.15, y as f32);
+        }
+        let mean_mid = sum_mid / 19.0;
+        assert!(
+            (142.0..=164.0).contains(&mean_mid),
+            "expected linear RGB midpoint ~153 (not sRGB ~125), got {mean_mid:.2}"
+        );
+
+        // Matching calibrated Mexico sandy gravel (167, 146, 124 -> tamed to ~0.160 linear luma)
+        // across Section 1 <-> Section 0 boundary stays continuous with zero brightness cliff even
+        // with green terrain mean set.
+        let sand = [167u8, 146, 124];
+        let mut sand_cal = [sand[0], sand[1], sand[2], 255];
+        compress_chalky_non_snow_road_albedo(&mut sand_cal, RoadSurfaceClass::GravelOrDirt);
+        let mut gravel_scene = simple_scene(road_quad(64.0, 72.0, 64.0, 84.0, [1.0; 3]), false)
+            .with_surface_class(RoadSurfaceClass::GravelOrDirt)
+            .with_terrain_mean_linear_rgb(Some([0.06, 0.14, 0.04]));
+        gravel_scene.diffuse_textures[0] = flat_tex(sand);
+        let (scales, lumas) = compute_overlay_diffuse_calibration(
+            &gravel_scene.diffuse_textures,
+            RoadSurfaceClass::GravelOrDirt,
+        );
+        gravel_scene.overlay_diffuse_scales = scales;
+        gravel_scene.overlay_diffuse_interior_luma = lumas;
+        let sec1 = vec![
+            Section1RoadTri {
+                pos: [[66.0, 64.0, 0.0], [72.0, 64.0, 0.0], [72.0, 84.0, 0.0]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.15, 0.0], [1.0, 0.0], [1.0, 1.0]],
+                outer_weight: [0.0; 3],
+                material_slot: 0,
+            },
+            Section1RoadTri {
+                pos: [[66.0, 64.0, 0.0], [72.0, 84.0, 0.0], [66.0, 84.0, 0.0]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.15, 0.0], [1.0, 1.0], [0.15, 1.0]],
+                outer_weight: [0.0; 3],
+                material_slot: 0,
+            },
+        ];
+        gravel_scene.section1_grid = build_section1_grid(&sec1);
+        gravel_scene.section1_tris = sec1;
+        let mut gravel_albedo = vec![0u8; dim * dim * 4];
+        for px in gravel_albedo.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&sand_cal);
+        }
+        gravel_scene.apply_tile_overlay(
+            tile,
+            dim as u32,
+            (dim / 2) as u32,
+            &mut gravel_albedo,
+            &mut normal,
+        );
+        let inside = tile_pixel_luma(&gravel_albedo, 66.25, 74.0);
+        let shoulder = tile_pixel_luma(&gravel_albedo, 65.75, 74.0);
+        let outside = tile_pixel_luma(&gravel_albedo, 64.25, 74.0);
+        let expected = 0.2126 * f32::from(sand_cal[0])
+            + 0.7152 * f32::from(sand_cal[1])
+            + 0.0722 * f32::from(sand_cal[2]);
+        let cal_lin_luma = mean_linear_luma_rgba8(&sand_cal);
+        assert!(
+            (0.15..=0.17).contains(&cal_lin_luma),
+            "expected calibrated MX gravel linear luma in [0.15, 0.17], got {cal_lin_luma:.4}"
+        );
+        assert!(
+            (inside - expected).abs() <= 1.5
+                && (shoulder - inside).abs() <= 1.5
+                && (outside - shoulder).abs() <= 1.5,
+            "expected seamless linear sandy gravel across Sec1<->Sec0: inside={inside:.1} shoulder={shoulder:.1} outside={outside:.1} expected={expected:.1}"
+        );
     }
 }

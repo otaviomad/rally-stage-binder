@@ -1214,6 +1214,10 @@ fn extract_placed_props(
 
     deduplicate_utility_poles(&mut placements);
 
+    // 1c. Parked vehicles placed as `PublicComponent` nodes referencing a `MeshType == "0"`
+    // car `PublicGraphicBankComponent` (e.g. `"Car 18"`).
+    extract_public_parked_vehicles(fs, pkgs, scene, stage_mask, &mut placements);
+
     let unique_uris: BTreeSet<String> = placements.iter().map(|p| p.psi_path.clone()).collect();
 
     // 2. Parse each unique prop asset (.PSI -> .P3D + .PMA) once in parallel.
@@ -1255,6 +1259,194 @@ fn extract_placed_props(
     }
 
     (catalog, instances)
+}
+
+/// Grounded passenger-car `.PSI` assets (`z_min` in `[-0.01, +0.06] m`, length along local `+Y`,
+/// width along local `+X`) selected for `PublicComponent` `"Car 18"` parked vehicles.
+/// Excludes `CRUISER.PSI` (`z_min = -0.90`), `PRIUS_01.PSI` (`z_min = +0.20`), `CAR_02.PSI`
+/// (`2.91 m` miniature, `z_min = +0.16`), trucks, buses, pickups, and aircraft.
+const SUMMER_PARKED_CAR_PSIS: &[&str] = &[
+    "WIN32/GRAPH/PROPS/VEHICLES/CAR/CAR_01.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/CAR/CAR_03.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/CAR/CAR_04.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/CAR/CADILLAC.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/CMN_CAR_01.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/CMN_CAR_01_BLUE.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/CMN_CAR_02.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/CMN_CAR_02_DARK.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/CMN_CAR_03.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/CMN_CAR_03_GREY.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/CMN_CAR_04.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/MONOSPACE_01.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/MONOSPACE_01_BLACK.PSI",
+];
+
+const SNOW_PARKED_CAR_PSIS: &[&str] = &[
+    "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/CAR_01_SNOW.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/CAR_02_SNOW.PSI",
+    "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/CAR_03_SNOW.PSI",
+];
+
+fn car_public_graphic_bank_ids(scene: &PlmScene) -> BTreeSet<u32> {
+    scene
+        .components
+        .iter()
+        .filter(|comp| comp.class_name.ends_with("::PublicGraphicBankComponent"))
+        .filter(|comp| {
+            if comp.fields.get("MeshType").is_none_or(|v| v.trim() != "0") {
+                return false;
+            }
+            scene.node_by_id(comp.node_id).is_some_and(|node| {
+                let up = node.name.to_ascii_uppercase();
+                !is_wrcg_official_name(&node.name)
+                    && !up.contains("MAN_")
+                    && !up.contains("WOMAN_")
+                    && (up.contains("CAR") || up.contains("VEHICULE") || up.contains("VEHICLE"))
+            })
+        })
+        .map(|comp| comp.node_id)
+        .collect()
+}
+
+fn is_snow_stage_scene(scene: &PlmScene) -> bool {
+    scene.terrain_layers().iter().any(|layer| {
+        layer.name.to_ascii_uppercase().contains("SNOW")
+            || layer
+                .diffuse_map
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_uppercase().contains("SNOW"))
+    }) || scene.components.iter().any(|comp| {
+        comp.class_name.ends_with("::PublicGraphicBankComponent")
+            && scene
+                .node_by_id(comp.node_id)
+                .is_some_and(|n| n.name.to_ascii_uppercase().contains("WINTER"))
+    })
+}
+
+fn available_parked_car_psis(
+    fs: &WrcgFs,
+    pkgs: Option<&PkgCollection>,
+    snow_stage: bool,
+) -> Vec<&'static str> {
+    let mut present = BTreeSet::new();
+    for prefix in [
+        "WIN32/GRAPH/PROPS/VEHICLES/CAR/",
+        "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/",
+    ] {
+        for path in list_virtual_files(fs, pkgs, prefix, "psi") {
+            present.insert(path);
+        }
+    }
+    if snow_stage {
+        let snow: Vec<&'static str> = SNOW_PARKED_CAR_PSIS
+            .iter()
+            .copied()
+            .filter(|p| present.contains(*p))
+            .collect();
+        if !snow.is_empty() {
+            return snow;
+        }
+    }
+    SUMMER_PARKED_CAR_PSIS
+        .iter()
+        .copied()
+        .filter(|p| present.contains(*p))
+        .collect()
+}
+
+fn node_has_sound_ancestor(scene: &PlmScene, node: &crate::plm::PlmNode) -> bool {
+    let mut ancestors = Vec::new();
+    let mut cursor = node.parent_index;
+    while let Some(parent_idx) = cursor {
+        let parent = &scene.nodes[parent_idx];
+        ancestors.push(parent.name.as_str());
+        cursor = parent.parent_index;
+    }
+    has_sound_ancestor(&ancestors)
+}
+
+fn fnv1a_hash64(node_id: u32, node_name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in node_id.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for b in node_name.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Emit `PublicComponent` nodes referencing `MeshType == "0"` car graphic banks (e.g. `"Car 18"`)
+/// into `placements`, deterministically selecting grounded passenger-car `.PSI` assets so they
+/// flow through normal prop cooking, collision, and route clearance.
+///
+/// Verified against WRCG `.PLM` car rows (`FR_05`, `PT_04`, `EE`, `MC`) and `.P3D` `MRsc` boxes:
+/// both use local `+Y` as car length, local `+X` as width, and `z_min ~= 0.0` at wheel contact,
+/// so `scene.node_world_matrix(node.index)` is preserved verbatim with no yaw or Z offset.
+fn extract_public_parked_vehicles(
+    fs: &WrcgFs,
+    pkgs: Option<&PkgCollection>,
+    scene: &PlmScene,
+    stage_mask: Option<u32>,
+    placements: &mut Vec<RawPropPlacement>,
+) {
+    let car_gbank_ids = car_public_graphic_bank_ids(scene);
+    if car_gbank_ids.is_empty() {
+        return;
+    }
+    let car_pool = available_parked_car_psis(fs, pkgs, is_snow_stage_scene(scene));
+    if car_pool.is_empty() {
+        return;
+    }
+    let existing_node_ids: BTreeSet<u32> = placements
+        .iter()
+        .filter(|p| !p.is_static_baked)
+        .map(|p| p.node_id)
+        .collect();
+
+    for comp in &scene.components {
+        if !comp.class_name.ends_with("::PublicComponent") {
+            continue;
+        }
+        if comp.fields.get("Visible").is_some_and(|v| v.trim() == "0") {
+            continue;
+        }
+        let Some(gbank_id) = comp
+            .fields
+            .get("GraphicBank")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if !car_gbank_ids.contains(&gbank_id) || existing_node_ids.contains(&comp.node_id) {
+            continue;
+        }
+        let Some(node) = scene.node_by_id(comp.node_id) else {
+            continue;
+        };
+        if !selective_load_mask_matches(node.unk16, stage_mask)
+            || node_has_sound_ancestor(scene, node)
+        {
+            continue;
+        }
+        let world_transform = scene.node_world_matrix(node.index);
+        if world_transform.w_axis.truncate().length() < 1e-2 {
+            continue;
+        }
+        let slot = fnv1a_hash64(comp.node_id, &node.name) % (car_pool.len() as u64);
+        let psi_path = car_pool[usize::try_from(slot).unwrap_or(0)].to_string();
+        placements.push(RawPropPlacement {
+            node_id: comp.node_id,
+            node_name: node.name.clone(),
+            psi_path,
+            world_transform,
+            max_visible_distance: None,
+            is_static_baked: false,
+            custom_color: None,
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2825,9 +3017,9 @@ mod tests {
 
     fn assert_panzerplatte_prop_counts(props: &[PlacedPropInstance]) {
         // 363 visible dynamic node props - 45 unplaced `(0,0,0)` RailClone/vegetation template
-        // prototypes + 1,060 baked SoA static props = 1,378 (512 hidden `Visible == 0` spectator
-        // pool templates are also skipped).
-        assert_eq!(props.len(), 1378, "Expected 1,378 visible prop instances");
+        // prototypes + 1,060 baked SoA static props + 27 parked `Car 18` `PublicComponent`
+        // vehicles = 1,405 (512 hidden `Visible == 0` spectator pool templates are also skipped).
+        assert_eq!(props.len(), 1405, "Expected 1,405 visible prop instances");
         assert!(
             props
                 .iter()
@@ -4472,6 +4664,130 @@ mod tests {
         assert!(
             top_lamps >= 280,
             "TOP_LAMP mastheads must be preserved, got {top_lamps}"
+        );
+    }
+
+    fn build_parked_car_test_scene() -> PlmScene {
+        let pub_cls = "PlayAll::GameServices::PublicComponent";
+        let gb_cls = "PlayAll::GameServices::PublicGraphicBankComponent";
+        let p = |x, y, z| Vec3::new(x, y, z);
+        let nodes = vec![
+            test_plm_node(0, 10, None, "Car 18", Vec3::ZERO, Vec3::ZERO, -1),
+            test_plm_node(1, 11, None, "MAN_SUMMER_STAND", Vec3::ZERO, Vec3::ZERO, -1),
+            test_plm_node(2, 12, None, "Cow_Sit 24", Vec3::ZERO, Vec3::ZERO, -1),
+            test_plm_node(3, 13, None, "Sound", Vec3::ZERO, Vec3::ZERO, -1),
+            test_plm_node(
+                4,
+                101,
+                None,
+                "Car_06",
+                p(100.0, 200.0, 50.0),
+                p(0.0, 0.0, -20.6),
+                0x10,
+            ),
+            test_plm_node(
+                5,
+                102,
+                None,
+                "Vehicule_6",
+                p(105.0, 200.0, 50.0),
+                p(0.0, 0.0, -45.6),
+                0x3f,
+            ),
+            test_plm_node(
+                6,
+                103,
+                None,
+                "Car_WrongStage",
+                p(110.0, 200.0, 50.0),
+                Vec3::ZERO,
+                0x20,
+            ),
+            test_plm_node(
+                7,
+                104,
+                None,
+                "Spectator_1",
+                p(115.0, 200.0, 50.0),
+                Vec3::ZERO,
+                0x10,
+            ),
+            test_plm_node(
+                8,
+                105,
+                None,
+                "Cow_1",
+                p(120.0, 200.0, 50.0),
+                Vec3::ZERO,
+                0x10,
+            ),
+            test_plm_node(
+                9,
+                106,
+                Some((3, 13)),
+                "Car_InSound",
+                p(125.0, 200.0, 50.0),
+                Vec3::ZERO,
+                0x10,
+            ),
+            test_plm_node(10, 107, None, "Car_Origin", Vec3::ZERO, Vec3::ZERO, 0x10),
+        ];
+        let components = vec![
+            test_plm_comp(gb_cls, 10, &[("MeshType", "0")]),
+            test_plm_comp(gb_cls, 11, &[("MeshType", "2")]),
+            test_plm_comp(gb_cls, 12, &[("MeshType", "0")]),
+            test_plm_comp(pub_cls, 101, &[("GraphicBank", "10")]),
+            test_plm_comp(pub_cls, 102, &[("GraphicBank", "10")]),
+            test_plm_comp(pub_cls, 103, &[("GraphicBank", "10")]),
+            test_plm_comp(pub_cls, 104, &[("GraphicBank", "11")]),
+            test_plm_comp(pub_cls, 105, &[("GraphicBank", "12")]),
+            test_plm_comp(pub_cls, 106, &[("GraphicBank", "10")]),
+            test_plm_comp(pub_cls, 107, &[("GraphicBank", "10")]),
+        ];
+        PlmScene::from_parts_for_test(nodes, components)
+    }
+
+    #[test]
+    fn extract_placed_props_extracts_public_component_parked_cars() {
+        let root = std::env::temp_dir().join(format!(
+            "wrcg_parked_cars_test_{}",
+            stage_core::fs_ops::random_hex(6)
+        ));
+        let car_dir = root.join("WIN32/GRAPH/PROPS/VEHICLES/CAR");
+        let snow_dir = root.join("WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS");
+        fs::create_dir_all(&car_dir).unwrap();
+        fs::create_dir_all(&snow_dir).unwrap();
+        fs::write(car_dir.join("CAR_01.PSI"), []).unwrap();
+        fs::write(car_dir.join("CAR_03.PSI"), []).unwrap();
+        fs::write(snow_dir.join("CAR_01_SNOW.PSI"), []).unwrap();
+
+        let scene = build_parked_car_test_scene();
+        let test_fs = WrcgFs::new(root.clone(), PathBuf::from("__no_cache__"));
+        let (_, props) = extract_placed_props(&test_fs, None, &scene, Some(0x10));
+        let names: BTreeSet<&str> = props.iter().map(|p| p.node_name.as_str()).collect();
+        assert_eq!(names, BTreeSet::from(["Car_06", "Vehicule_6"]));
+        assert!(
+            props
+                .iter()
+                .all(|p| p.psi_path.contains("/VEHICLES/CAR/") && !p.is_static_baked)
+        );
+        let car6 = props.iter().find(|p| p.node_name == "Car_06").unwrap();
+        assert!(
+            (car6.world_transform.w_axis.truncate() - Vec3::new(100.0, 200.0, 50.0)).length()
+                < 1e-4
+        );
+
+        // Snow stage (`WINTER` graphic bank) prefers `*_SNOW.PSI`.
+        let mut snow_nodes = scene.nodes.clone();
+        snow_nodes[1].name = "MAN_WINTER_STAND".to_string();
+        let snow_scene = PlmScene::from_parts_for_test(snow_nodes, scene.components.clone());
+        let (_, snow_props) = extract_placed_props(&test_fs, None, &snow_scene, Some(0x10));
+        let _ = stage_core::fs_ops::remove_dir_retry(&root);
+        assert_eq!(snow_props.len(), 2);
+        assert!(
+            snow_props
+                .iter()
+                .all(|p| p.psi_path == "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/CAR_01_SNOW.PSI")
         );
     }
 }

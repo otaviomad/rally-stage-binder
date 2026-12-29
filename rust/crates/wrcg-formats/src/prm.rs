@@ -129,25 +129,63 @@ impl PrmMaterial {
         self.str_prop("MaterialIORWorldMap")
     }
 
+    /// True when `MaterialMap2` holds a masonry/paving road surface (e.g. `RS_COBBLESTONE_*` on
+    /// `PT2_SS4_ROAD_15/17/18`) while `MaterialMap1` is only a loose sand/dirt/gravel base and
+    /// `MaterialWorldMap` is absent or agrees with the paving surface.
+    #[must_use]
+    pub fn prefers_secondary_road_map(&self) -> bool {
+        let Some(m1) = self.str_prop("MaterialMap1") else {
+            return false;
+        };
+        let Some(m2) = self.str_prop("MaterialMap2") else {
+            return false;
+        };
+        if !is_paving_road_map(m2) || is_paved_or_hard_road_map(m1) || !is_loose_road_map(m1) {
+            return false;
+        }
+        match self.str_prop("MaterialWorldMap") {
+            None => true,
+            Some(world) => {
+                is_paving_road_map(world)
+                    || normalized_road_map_stem(world) == normalized_road_map_stem(m2)
+            }
+        }
+    }
+
     /// Road-space diffuse texture (`MaterialMap1` / `MaterialMap2`) used with `uv0` on procedural roads.
     #[must_use]
     pub fn road_space_diffuse_map(&self) -> Option<&str> {
-        self.str_prop("MaterialMap1")
-            .or_else(|| self.str_prop("MaterialMap2"))
+        if self.prefers_secondary_road_map() {
+            self.str_prop("MaterialMap2")
+                .or_else(|| self.str_prop("MaterialMap1"))
+        } else {
+            self.str_prop("MaterialMap1")
+                .or_else(|| self.str_prop("MaterialMap2"))
+        }
     }
 
     /// Road-space normal texture (`NormalMap1` / `NormalMap2`).
     #[must_use]
     pub fn road_space_normal_map(&self) -> Option<&str> {
-        self.str_prop("NormalMap1")
-            .or_else(|| self.str_prop("NormalMap2"))
+        if self.prefers_secondary_road_map() {
+            self.str_prop("NormalMap2")
+                .or_else(|| self.str_prop("NormalMap1"))
+        } else {
+            self.str_prop("NormalMap1")
+                .or_else(|| self.str_prop("NormalMap2"))
+        }
     }
 
     /// Road-space `_IOR` texture (`MaterialIORMap1` / `MaterialIORMap2`).
     #[must_use]
     pub fn road_space_ior_map(&self) -> Option<&str> {
-        self.str_prop("MaterialIORMap1")
-            .or_else(|| self.str_prop("MaterialIORMap2"))
+        if self.prefers_secondary_road_map() {
+            self.str_prop("MaterialIORMap2")
+                .or_else(|| self.str_prop("MaterialIORMap1"))
+        } else {
+            self.str_prop("MaterialIORMap1")
+                .or_else(|| self.str_prop("MaterialIORMap2"))
+        }
     }
 
     /// Optional tire-wear overlay diffuse texture (`MaterialTireMap`).
@@ -252,6 +290,44 @@ impl PrmMaterial {
             two_sided,
         }
     }
+}
+
+fn road_map_filename_upper(uri: &str) -> String {
+    let file = uri.rsplit(['/', '\\']).next().unwrap_or(uri);
+    file.to_ascii_uppercase()
+}
+
+fn is_paving_road_map(uri: &str) -> bool {
+    let name = road_map_filename_upper(uri);
+    !name.contains("UNPAVE")
+        && ["COBBLE", "PAVING", "PAVE", "BRICK"]
+            .iter()
+            .any(|tok| name.contains(tok))
+}
+
+fn is_loose_road_map(uri: &str) -> bool {
+    let name = road_map_filename_upper(uri);
+    ["SAND", "GRAVEL", "DIRT", "EARTH", "MUD"]
+        .iter()
+        .any(|tok| name.contains(tok))
+}
+
+fn is_paved_or_hard_road_map(uri: &str) -> bool {
+    let name = road_map_filename_upper(uri);
+    name.contains("ASPHALT") || name.contains("TARMAC") || is_paving_road_map(uri)
+}
+
+fn normalized_road_map_stem(uri: &str) -> String {
+    let name = road_map_filename_upper(uri);
+    let no_ext = name
+        .strip_suffix("_DIFF.PTX")
+        .or_else(|| name.strip_suffix(".PTX"))
+        .unwrap_or(&name);
+    no_ext
+        .strip_prefix("RS_")
+        .or_else(|| no_ext.strip_prefix("WS_"))
+        .unwrap_or(no_ext)
+        .to_string()
 }
 
 /// A single render submesh (`Geom` + `LIST/SGLi`) inside a `.PRM` LOD.
@@ -1190,5 +1266,105 @@ mod tests {
         let s_meta = snow.pbr_metadata();
         assert_eq!(s_meta.class, WrcgMaterialClass::RoadSnow);
         assert_eq!(s_meta.tint_rgba, [0.9, 0.95, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn pt06_cobblestone_secondary_road_map_beats_sand_primary_while_asphalt_keeps_primary() {
+        let cobble_diff = "DATA:/GRAPH/ROADS_PROCEDURAL/PAVEMENT/TEXTURES/RS_COBBLESTONE_SANDY_BROWN_01_01_DIFF.PTX";
+        let cobble_nrm = "DATA:/GRAPH/ROADS_PROCEDURAL/PAVEMENT/TEXTURES/RS_COBBLESTONE_SANDY_BROWN_01_01_NRM.PTX";
+        let cobble_ior = "DATA:/GRAPH/ROADS_PROCEDURAL/PAVEMENT/TEXTURES/RS_COBBLESTONE_SANDY_BROWN_01_01_IOR.PTX";
+        let cobble_world = "DATA:/GRAPH/ROADS_PROCEDURAL/PAVEMENT/TEXTURES/WS_COBBLESTONE_SANDY_BROWN_01_01_DIFF.PTX";
+        let sand_diff = "DATA:/GRAPH/ROADS_PROCEDURAL/GRAVEL/TEXTURES/SAND_B2_DIFF.PTX";
+        let sand_nrm = "DATA:/GRAPH/ROADS_PROCEDURAL/GRAVEL/TEXTURES/SAND_B2_NRM.PTX";
+        let sand_ior = "DATA:/GRAPH/ROADS_PROCEDURAL/GRAVEL/TEXTURES/SAND_B2_IOR.PTX";
+
+        let cobble = PrmMaterial {
+            shader: "DATA:/ENGINE/MATERIALS/PROCEDURALROAD.PMA".to_string(),
+            flags: 0,
+            properties: BTreeMap::from([
+                (
+                    "MaterialMap1".to_string(),
+                    PrmMatValue::Str(sand_diff.to_string()),
+                ),
+                (
+                    "NormalMap1".to_string(),
+                    PrmMatValue::Str(sand_nrm.to_string()),
+                ),
+                (
+                    "MaterialIORMap1".to_string(),
+                    PrmMatValue::Str(sand_ior.to_string()),
+                ),
+                (
+                    "MaterialMap2".to_string(),
+                    PrmMatValue::Str(cobble_diff.to_string()),
+                ),
+                (
+                    "NormalMap2".to_string(),
+                    PrmMatValue::Str(cobble_nrm.to_string()),
+                ),
+                (
+                    "MaterialIORMap2".to_string(),
+                    PrmMatValue::Str(cobble_ior.to_string()),
+                ),
+                (
+                    "MaterialWorldMap".to_string(),
+                    PrmMatValue::Str(cobble_world.to_string()),
+                ),
+            ]),
+        };
+        assert!(cobble.prefers_secondary_road_map());
+        assert_eq!(cobble.road_space_diffuse_map(), Some(cobble_diff));
+        assert_eq!(cobble.road_space_normal_map(), Some(cobble_nrm));
+        assert_eq!(cobble.road_space_ior_map(), Some(cobble_ior));
+
+        // Normal asphalt road with dirt wear overlay keeps MaterialMap1.
+        let asphalt_diff = "DATA:/GRAPH/ROADS_PROCEDURAL/ASPHALT/TEXTURES/RS_ASPHALT_01_DIFF.PTX";
+        let asphalt_nrm = "DATA:/GRAPH/ROADS_PROCEDURAL/ASPHALT/TEXTURES/RS_ASPHALT_01_NRM.PTX";
+        let asphalt = PrmMaterial {
+            shader: "DATA:/ENGINE/MATERIALS/PROCEDURALROAD.PMA".to_string(),
+            flags: 0,
+            properties: BTreeMap::from([
+                (
+                    "MaterialMap1".to_string(),
+                    PrmMatValue::Str(asphalt_diff.to_string()),
+                ),
+                (
+                    "NormalMap1".to_string(),
+                    PrmMatValue::Str(asphalt_nrm.to_string()),
+                ),
+                (
+                    "MaterialMap2".to_string(),
+                    PrmMatValue::Str(sand_diff.to_string()),
+                ),
+            ]),
+        };
+        assert!(!asphalt.prefers_secondary_road_map());
+        assert_eq!(asphalt.road_space_diffuse_map(), Some(asphalt_diff));
+        assert_eq!(asphalt.road_space_normal_map(), Some(asphalt_nrm));
+
+        // Asphalt primary with cobblestone secondary patch keeps MaterialMap1.
+        let asphalt_plus_cobble = PrmMaterial {
+            shader: "DATA:/ENGINE/MATERIALS/PROCEDURALROAD.PMA".to_string(),
+            flags: 0,
+            properties: BTreeMap::from([
+                (
+                    "MaterialMap1".to_string(),
+                    PrmMatValue::Str(asphalt_diff.to_string()),
+                ),
+                (
+                    "MaterialMap2".to_string(),
+                    PrmMatValue::Str(cobble_diff.to_string()),
+                ),
+                (
+                    "MaterialWorldMap".to_string(),
+                    PrmMatValue::Str(cobble_world.to_string()),
+                ),
+            ]),
+        };
+        assert!(!asphalt_plus_cobble.prefers_secondary_road_map());
+        assert_eq!(
+            asphalt_plus_cobble.road_space_diffuse_map(),
+            Some(asphalt_diff)
+        );
     }
 }

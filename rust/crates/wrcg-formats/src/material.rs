@@ -1,6 +1,8 @@
 //! Semantic PBR material classification and metadata extraction for WRC Generations
 //! `.PMA` (`.P3D` prop/decal/environment materials) and `.PRM` (`RMat` road/spline materials).
 
+use crate::p3d::PmaMaterial;
+
 /// Semantic surface/shader family for routing WRCG materials into ACR 0.7 master shaders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WrcgMaterialClass {
@@ -56,6 +58,55 @@ pub struct WrcgPbrMetadata<'a> {
     pub uv_tiling: [f32; 4],
     pub alpha_tested: bool,
     pub two_sided: bool,
+}
+
+/// Optional secondary snow overlay metadata extracted from `.PMA` materials such as `ROCK.PFX`
+/// when `Use Secondary Material` is enabled and `SecondaryDiffuseMap` references snow.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WrcgMaterialOverlaySummary {
+    pub secondary_snow_diffuse_map: Option<String>,
+    pub secondary_snow_normal_map: Option<String>,
+    pub mask_opacity: Option<f32>,
+    pub mask_sharpness: Option<f32>,
+}
+
+impl WrcgMaterialOverlaySummary {
+    /// Returns `true` when an enabled secondary snow overlay diffuse map was extracted.
+    #[must_use]
+    pub const fn has_secondary_snow_overlay(&self) -> bool {
+        self.secondary_snow_diffuse_map.is_some()
+    }
+}
+
+/// Extract secondary snow overlay metadata from a parsed `.PMA` material.
+///
+/// Populates `secondary_snow_diffuse_map` only when the `Use Secondary Material` switch is
+/// enabled (`!= 0`) and `SecondaryDiffuseMap` contains `"SNOW"` (case-insensitive).
+/// This matches `ROCK.PFX` snow boulders (`ROCK_02_SNOW.PMA`, `SEA_ROCK_SNOW.PMA`) while
+/// excluding dry secondary-rock blends (`ROCK_02.PMA`) and disabled switches (`TUNNEL_CLIFF_03.PMA`).
+#[must_use]
+pub fn extract_pma_snow_overlay(pma: &PmaMaterial) -> WrcgMaterialOverlaySummary {
+    let secondary_enabled = pma
+        .switches
+        .get("Use Secondary Material")
+        .copied()
+        .unwrap_or(0)
+        != 0;
+    if !secondary_enabled {
+        return WrcgMaterialOverlaySummary::default();
+    }
+    let Some(sec_diff) = pma.texture_param("SecondaryDiffuseMap") else {
+        return WrcgMaterialOverlaySummary::default();
+    };
+    if !sec_diff.to_ascii_uppercase().contains("SNOW") {
+        return WrcgMaterialOverlaySummary::default();
+    }
+    WrcgMaterialOverlaySummary {
+        secondary_snow_diffuse_map: Some(sec_diff.to_string()),
+        secondary_snow_normal_map: pma.texture_param("SecondaryNormalMap").map(str::to_string),
+        mask_opacity: pma.float_param("MaskOpacity").filter(|v| v.is_finite()),
+        mask_sharpness: pma.float_param("MaskSharpness").filter(|v| v.is_finite()),
+    }
 }
 
 pub(crate) struct MaterialClassificationInput<'a> {
@@ -195,6 +246,100 @@ mod tests {
                 class,
                 WrcgMaterialClass::Water,
                 "{shader} must classify as Water"
+            );
+        }
+    }
+
+    #[test]
+    fn pma_snow_overlay_extracts_rock_pfx_snow_and_rejects_dry_or_disabled() {
+        use crate::p3d::{PmaParam, read_pma};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let mk_rock_pma = |use_secondary: u32, sec_diff: &str| PmaMaterial {
+            version: 7,
+            name: "ROCK_TEST".to_string(),
+            effect: "DATA:/ENGINE/EFFECTS/SURFACES/PBR/ROCK.PFX".to_string(),
+            has_blend: false,
+            blend_bytes: [0; 5],
+            switches: BTreeMap::from([("Use Secondary Material".to_string(), use_secondary)]),
+            params: BTreeMap::from([
+                (
+                    "SecondaryDiffuseMap".to_string(),
+                    PmaParam::Texture(sec_diff.to_string()),
+                ),
+                (
+                    "SecondaryNormalMap".to_string(),
+                    PmaParam::Texture(
+                        "DATA:/GRAPH/TEXTURES/TERRAIN/SNOW/TE_SNOW_SMOOTH_BLUE_01_NRMIOR.PTX"
+                            .to_string(),
+                    ),
+                ),
+                ("MaskOpacity".to_string(), PmaParam::Float(1.0)),
+                ("MaskSharpness".to_string(), PmaParam::Float(8.49)),
+            ]),
+        };
+
+        let snow_diff = "DATA:/GRAPH/TEXTURES/TERRAIN/SNOW/TE_SNOW_SMOOTH_BLUE_01_DIFFHM.PTX";
+        let snow = extract_pma_snow_overlay(&mk_rock_pma(1, snow_diff));
+        assert!(snow.has_secondary_snow_overlay());
+        assert_eq!(snow.secondary_snow_diffuse_map.as_deref(), Some(snow_diff));
+        assert_eq!(
+            snow.secondary_snow_normal_map.as_deref(),
+            Some("DATA:/GRAPH/TEXTURES/TERRAIN/SNOW/TE_SNOW_SMOOTH_BLUE_01_NRMIOR.PTX")
+        );
+        assert_eq!(snow.mask_opacity, Some(1.0));
+        assert_eq!(snow.mask_sharpness, Some(8.49));
+
+        let dry = extract_pma_snow_overlay(&mk_rock_pma(
+            1,
+            "DATA:/GRAPH/PROPS/ROCKS/STONES/TEXTURES/ROCK_CLIFF_ULUJFANGA_DIFF.PTX",
+        ));
+        assert!(!dry.has_secondary_snow_overlay());
+        assert!(dry.secondary_snow_diffuse_map.is_none());
+
+        let disabled = extract_pma_snow_overlay(&mk_rock_pma(0, snow_diff));
+        assert!(!disabled.has_secondary_snow_overlay());
+        assert!(disabled.secondary_snow_diffuse_map.is_none());
+
+        // Real WRCG PKG oracle (skipped cleanly when game install is absent).
+        let install_root = PathBuf::from(
+            r"D:\SteamLibrary\steamapps\common\WRC Generations - The FIA WRC Official Game",
+        );
+        if !install_root.join("WIN32").join("PKG").is_dir() {
+            return;
+        }
+        let fs = crate::gamefs::WrcgFs::new(
+            install_root,
+            PathBuf::from("__nonexistent_cache_for_snow_overlay_test__"),
+        );
+        let pkgs = fs.open_pkg_collection().expect("open PKG");
+        for path in [
+            "WIN32/GRAPH/PROPS/ROCKS/STONES/PMA/ROCK_02_SNOW.PMA",
+            "WIN32/GRAPH/PROPS/ROCKS/SEA/PMA/SEA_ROCK_SNOW.PMA",
+        ] {
+            let pma = read_pma(&fs.read_bytes_with_pkg(path, Some(&pkgs)).expect(path))
+                .expect("parse snow rock PMA");
+            let overlay = extract_pma_snow_overlay(&pma);
+            assert!(
+                overlay.has_secondary_snow_overlay(),
+                "{path} must detect secondary snow overlay"
+            );
+            assert_eq!(
+                overlay.secondary_snow_diffuse_map.as_deref(),
+                Some(snow_diff)
+            );
+        }
+        for path in [
+            "WIN32/GRAPH/PROPS/ROCKS/STONES/PMA/ROCK_02.PMA",
+            "WIN32/GRAPH/PROPS/ROCKS/WINTER_ROCKS/PMA/TUNNEL_CLIFF_03.PMA",
+        ] {
+            let pma = read_pma(&fs.read_bytes_with_pkg(path, Some(&pkgs)).expect(path))
+                .expect("parse non-snow rock PMA");
+            let overlay = extract_pma_snow_overlay(&pma);
+            assert!(
+                !overlay.has_secondary_snow_overlay(),
+                "{path} must not report secondary snow overlay"
             );
         }
     }

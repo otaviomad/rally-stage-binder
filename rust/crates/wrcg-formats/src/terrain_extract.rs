@@ -307,7 +307,9 @@ pub struct DecodedTerrainLayerTexture {
     pub rgba: Vec<u8>,
     /// Mean RGB color (`0.0..=1.0`) for high-pass detail modulation against `.PWS` macro albedo.
     pub mean_rgb: [f32; 3],
-    /// Optional per-layer tint RGB (`0.0..=1.0`).
+    /// Retained per-layer `.PLM` `TerrainLayerComponent::Color` swatch RGB (`0.0..=1.0`).
+    /// KT Engine stores an absolute preview/swatch color here rather than a `0.502`-centered
+    /// multiplier, so it is not multiplied into sampled `.PTX` diffuse colors.
     pub tint_rgb: [f32; 3],
     /// Box-filtered mip pyramid (`mips[0] == rgba`, each level halves dimensions down to `1x1`).
     mips: Vec<Vec<u8>>,
@@ -616,10 +618,10 @@ impl ExtractedTerrain {
         // Composite overlapping `.PWS` macro `color_bc1` tiles into a native 256x256 RGB patch.
         let (macro_rgb, macro_valid, macro_level) =
             composite_macro_rgb_patch(&self.macro_color_tiles, bounds_m);
-        let splat_patch = if layer_textures.is_empty() {
-            Vec::new()
+        let splat_field = if layer_textures.is_empty() {
+            SplatField::empty()
         } else {
-            composite_splat_patch(&self.splat_tiles, bounds_m)
+            SplatField::build(&self.splat_tiles, bounds_m)
         };
 
         let mut out = vec![255u8; dim_usize * dim_usize * 4];
@@ -634,14 +636,10 @@ impl ExtractedTerrain {
 
                 let macro_sample =
                     sample_patch_rgb_bilinear(&macro_rgb, &macro_valid, &macro_level, u, v);
-                let detail_sample = if splat_patch.is_empty() {
-                    None
-                } else {
-                    sample_splat_detail(
-                        &splat_patch,
+                let detail_sample = splat_field.sample_taps(u, v, wx, wy).and_then(|taps| {
+                    sample_splat_detail_taps(
+                        taps,
                         layer_textures,
-                        u,
-                        v,
                         &DetailSample {
                             wx,
                             wy,
@@ -649,7 +647,7 @@ impl ExtractedTerrain {
                             px_per_m,
                         },
                     )
-                };
+                });
 
                 let rgb = blend_macro_and_detail(macro_sample, detail_sample);
                 let base = (py * dim_usize + px) * 4;
@@ -689,7 +687,7 @@ impl ExtractedTerrain {
             roughness_by_layer[idx] = layer.roughness.clamp(0.50, 0.99);
         }
 
-        let splat_patch = composite_splat_patch(&self.splat_tiles, bounds_m);
+        let splat_field = SplatField::build(&self.splat_tiles, bounds_m);
         let mut normal_rgba = vec![255u8; dim_usize * dim_usize * 4];
         let mut orm_rgba = vec![255u8; dim_usize * dim_usize * 4];
         let inv_dim = 1.0 / dim_usize as f32;
@@ -702,28 +700,27 @@ impl ExtractedTerrain {
                 let u = (px as f32 + 0.5) * inv_dim;
                 let wx = min_x_m + u * size_m;
 
-                let sx = ((u * PWS_COLOR_DIM as f32).floor() as usize).min(PWS_COLOR_DIM - 1);
-                let sy = ((v * PWS_COLOR_DIM as f32).floor() as usize).min(PWS_COLOR_DIM - 1);
-                let [raw_l0, raw_l1, raw_w0] = splat_patch[sy * PWS_COLOR_DIM + sx];
-                let l0 = raw_l0 & 0x7F;
-                let l1 = if raw_l1 == 0xFF { l0 } else { raw_l1 & 0x7F };
-                let w0 = f32::from(raw_w0) / 255.0;
-                let w1 = 1.0 - w0;
-
-                let (nx, ny, nz) = sample_splat_normal(
-                    layer_normals,
-                    l0,
-                    l1,
-                    w0,
-                    &DetailSample {
-                        wx,
-                        wy,
-                        repeat_m,
-                        px_per_m,
-                    },
-                );
-                let base_rough =
-                    roughness_by_layer[l0 as usize] * w0 + roughness_by_layer[l1 as usize] * w1;
+                let (nx, ny, nz, base_rough) =
+                    if let Some(taps) = splat_field.sample_taps(u, v, wx, wy) {
+                        let (nx, ny, nz) = sample_splat_normal_taps(
+                            taps,
+                            layer_normals,
+                            &DetailSample {
+                                wx,
+                                wy,
+                                repeat_m,
+                                px_per_m,
+                            },
+                        );
+                        let base_rough = taps.iter().fold(0.0f32, |acc, t| {
+                            let r0 = roughness_by_layer[t.l0 as usize];
+                            let r1 = roughness_by_layer[t.l1 as usize];
+                            acc + t.corner_w * (r0 * t.w0 + r1 * (1.0 - t.w0))
+                        });
+                        (nx, ny, nz, base_rough)
+                    } else {
+                        (0.0, 0.0, 1.0, 0.92)
+                    };
                 // Subtle micro-AO & roughness modulation from normal steepness (1.0 - nz).
                 let micro_relief = (1.0 - nz).clamp(0.0, 0.35);
                 let ao = (0.94 - micro_relief * 0.65).clamp(0.65, 1.0);
@@ -1498,49 +1495,178 @@ fn composite_macro_rgb_patch(
     (rgb, valid, level)
 }
 
-fn composite_splat_patch(splat_tiles: &[PwsSplatTile], bounds_m: [f32; 3]) -> Vec<[u8; 3]> {
-    let [x0, y0, size] = bounds_m;
-    let mut out = vec![[0u8, 0u8, 255u8]; PWS_COLOR_DIM * PWS_COLOR_DIM];
-    let inv_patch = size / PWS_COLOR_DIM as f32;
+#[derive(Clone, Copy)]
+struct SplatTap {
+    l0: u8,
+    l1: u8,
+    w0: f32,
+    corner_w: f32,
+}
 
-    for tile in splat_tiles {
-        let n = tile.node;
-        if n.x0_m >= x0 + size
-            || n.x0_m + n.size_m <= x0
-            || n.y0_m >= y0 + size
-            || n.y0_m + n.size_m <= y0
-        {
-            continue;
-        }
-        let inv_tile = 1.0 / n.size_m;
-        let px_start = (((n.x0_m - x0) / inv_patch).floor().max(0.0) as usize).min(PWS_COLOR_DIM);
-        let px_end =
-            (((n.x0_m + n.size_m - x0) / inv_patch).ceil().max(0.0) as usize).min(PWS_COLOR_DIM);
-        let py_start = (((n.y0_m - y0) / inv_patch).floor().max(0.0) as usize).min(PWS_COLOR_DIM);
-        let py_end =
-            (((n.y0_m + n.size_m - y0) / inv_patch).ceil().max(0.0) as usize).min(PWS_COLOR_DIM);
+struct SplatField<'a> {
+    tiles: Vec<&'a PwsSplatTile>,
+    tile_idx: Vec<u16>,
+}
 
-        for py in py_start..py_end {
-            let wy = y0 + (py as f32 + 0.5) * inv_patch;
-            if wy < n.y0_m || wy > n.y0_m + n.size_m {
-                continue;
-            }
-            let ty = ((wy - n.y0_m) * inv_tile).clamp(0.0, 1.0);
-            // `68 x 68` splat has a 2-texel border around inner `64 x 64` (row 2 = top = `y0 + size`).
-            let sy = (2 + ((1.0 - ty) * 63.0).round() as usize).min(PWS_SPLAT_DIM - 1);
-
-            for px in px_start..px_end {
-                let wx = x0 + (px as f32 + 0.5) * inv_patch;
-                if wx < n.x0_m || wx > n.x0_m + n.size_m {
-                    continue;
-                }
-                let tx = ((wx - n.x0_m) * inv_tile).clamp(0.0, 1.0);
-                let sx = (2 + (tx * 63.0).round() as usize).min(PWS_SPLAT_DIM - 1);
-                out[py * PWS_COLOR_DIM + px] = tile.splat[sy * PWS_SPLAT_DIM + sx];
-            }
+impl<'a> SplatField<'a> {
+    fn empty() -> Self {
+        Self {
+            tiles: Vec::new(),
+            tile_idx: Vec::new(),
         }
     }
-    out
+
+    fn build(splat_tiles: &'a [PwsSplatTile], bounds_m: [f32; 3]) -> Self {
+        let [x0, y0, size] = bounds_m;
+        let mut tiles = Vec::new();
+        for tile in splat_tiles {
+            if tile.splat.len() < PWS_SPLAT_DIM * PWS_SPLAT_DIM {
+                continue;
+            }
+            let n = tile.node;
+            if n.x0_m >= x0 + size
+                || n.x0_m + n.size_m <= x0
+                || n.y0_m >= y0 + size
+                || n.y0_m + n.size_m <= y0
+            {
+                continue;
+            }
+            tiles.push(tile);
+        }
+        if tiles.is_empty() {
+            return Self::empty();
+        }
+        // Sort coarse-to-fine so finer quadtree leaves always overwrite coarser parents.
+        tiles.sort_by_key(|t| (t.node.level, t.node.index));
+        let mut tile_idx = vec![u16::MAX; PWS_COLOR_DIM * PWS_COLOR_DIM];
+        let inv_patch = size / PWS_COLOR_DIM as f32;
+
+        for (idx, tile) in tiles.iter().enumerate() {
+            let Ok(slot) = u16::try_from(idx) else {
+                break;
+            };
+            let n = tile.node;
+            let px_start =
+                (((n.x0_m - x0) / inv_patch).floor().max(0.0) as usize).min(PWS_COLOR_DIM);
+            let px_end = (((n.x0_m + n.size_m - x0) / inv_patch).ceil().max(0.0) as usize)
+                .min(PWS_COLOR_DIM);
+            let py_start =
+                (((n.y0_m - y0) / inv_patch).floor().max(0.0) as usize).min(PWS_COLOR_DIM);
+            let py_end = (((n.y0_m + n.size_m - y0) / inv_patch).ceil().max(0.0) as usize)
+                .min(PWS_COLOR_DIM);
+
+            for py in py_start..py_end {
+                let wy = y0 + (py as f32 + 0.5) * inv_patch;
+                if wy < n.y0_m || wy > n.y0_m + n.size_m {
+                    continue;
+                }
+                for px in px_start..px_end {
+                    let wx = x0 + (px as f32 + 0.5) * inv_patch;
+                    if wx < n.x0_m || wx > n.x0_m + n.size_m {
+                        continue;
+                    }
+                    tile_idx[py * PWS_COLOR_DIM + px] = slot;
+                }
+            }
+        }
+        Self { tiles, tile_idx }
+    }
+
+    fn sample_taps(&self, u: f32, v: f32, wx: f32, wy: f32) -> Option<[SplatTap; 4]> {
+        if self.tile_idx.is_empty() {
+            return None;
+        }
+        let sx = ((u * PWS_COLOR_DIM as f32).floor() as usize).min(PWS_COLOR_DIM - 1);
+        let sy = ((v * PWS_COLOR_DIM as f32).floor() as usize).min(PWS_COLOR_DIM - 1);
+        let idx = self.tile_idx[sy * PWS_COLOR_DIM + sx];
+        if idx == u16::MAX {
+            return None;
+        }
+        Some(splat_taps_from_tile(self.tiles[idx as usize], wx, wy))
+    }
+}
+
+fn decode_splat_tap(raw: [u8; 3], corner_w: f32) -> SplatTap {
+    let [raw_l0, raw_l1, raw_w0] = raw;
+    let l0 = raw_l0 & 0x7F;
+    let l1 = if raw_l1 == 0xFF { l0 } else { raw_l1 & 0x7F };
+    let w0 = f32::from(raw_w0) / 255.0;
+    SplatTap {
+        l0,
+        l1,
+        w0,
+        corner_w,
+    }
+}
+
+fn bilinear_splat_taps(grid: &[[u8; 3]], dim: usize, gx: f32, gy: f32) -> [SplatTap; 4] {
+    let max_g = (dim - 1) as f32;
+    let cx = gx.clamp(0.0, max_g);
+    let cy = gy.clamp(0.0, max_g);
+    let ix0 = (cx.floor() as usize).min(dim - 2);
+    let iy0 = (cy.floor() as usize).min(dim - 2);
+    let ix1 = ix0 + 1;
+    let iy1 = iy0 + 1;
+    let fx = cx - ix0 as f32;
+    let fy = cy - iy0 as f32;
+    let inv_fx = 1.0 - fx;
+    let inv_fy = 1.0 - fy;
+    [
+        decode_splat_tap(grid[iy0 * dim + ix0], inv_fx * inv_fy),
+        decode_splat_tap(grid[iy0 * dim + ix1], fx * inv_fy),
+        decode_splat_tap(grid[iy1 * dim + ix0], inv_fx * fy),
+        decode_splat_tap(grid[iy1 * dim + ix1], fx * fy),
+    ]
+}
+
+fn splat_taps_from_tile(tile: &PwsSplatTile, wx: f32, wy: f32) -> [SplatTap; 4] {
+    let n = tile.node;
+    let inv_tile = 1.0 / n.size_m.max(1e-4);
+    let tx = ((wx - n.x0_m) * inv_tile).clamp(0.0, 1.0);
+    let ty = ((wy - n.y0_m) * inv_tile).clamp(0.0, 1.0);
+    // Inner 64x64 texels occupy indices [2..=65] inside the 68x68 splat array with exact neighbor
+    // borders (col 1 == west col 65, col 66 == east col 2, row 1 == north row 65, row 66 == south
+    // row 2). Cell-centered `1.5 + t * 64.0` evaluates `0.5 * inner + 0.5 * border` identically on
+    // both sides of every tile edge for zero-seam C0 continuity.
+    let gx = 1.5 + tx * 64.0;
+    let gy = 1.5 + (1.0 - ty) * 64.0;
+    bilinear_splat_taps(&tile.splat, PWS_SPLAT_DIM, gx, gy)
+}
+
+#[cfg(test)]
+fn splat_taps_from_patch(splat_patch: &[[u8; 3]], u: f32, v: f32) -> [SplatTap; 4] {
+    let gx = u * PWS_COLOR_DIM as f32 - 0.5;
+    let gy = v * PWS_COLOR_DIM as f32 - 0.5;
+    bilinear_splat_taps(splat_patch, PWS_COLOR_DIM, gx, gy)
+}
+
+fn accumulate_splat_weights(taps: [SplatTap; 4]) -> ([(u8, f32); 8], usize) {
+    let mut weights = [(0u8, 0.0f32); 8];
+    let mut count = 0usize;
+    let mut add = |layer: u8, w: f32| {
+        if w <= 1e-5 {
+            return;
+        }
+        for slot in &mut weights[..count] {
+            if slot.0 == layer {
+                slot.1 += w;
+                return;
+            }
+        }
+        if count < weights.len() {
+            weights[count] = (layer, w);
+            count += 1;
+        }
+    };
+    for tap in taps {
+        if tap.l1 == tap.l0 {
+            add(tap.l0, tap.corner_w);
+        } else {
+            add(tap.l0, tap.corner_w * tap.w0);
+            add(tap.l1, tap.corner_w * (1.0 - tap.w0));
+        }
+    }
+    (weights, count)
 }
 
 fn bilinear_rgba8_rgb(
@@ -1617,13 +1743,64 @@ struct DetailSample {
     px_per_m: f32,
 }
 
+/// Max-channel linear chromaticity delta where coarse `lvl 5` macro color still agrees with the
+/// raw `.PTX` splat layer vs. diverging into cross-layer bleed.
+const MACRO_CHROMA_AGREE_END: f32 = 0.035;
+const MACRO_CHROMA_BLEED_START: f32 = 0.10;
+const MACRO_CHROMA_PULL: f32 = 0.25;
+const MACRO_LUMA_RATIO_MIN: f32 = 0.72;
+const MACRO_LUMA_RATIO_MAX: f32 = 1.25;
+
 #[derive(Clone, Copy)]
 struct DetailBlendSample {
+    /// Raw bilinearly splat-blended `.PTX` sRGB detail sample (`0.0..=1.0`).
     rgb: [f32; 3],
+    /// Raw bilinearly splat-blended `.PTX` sRGB mean color of the active layers (`0.0..=1.0`).
     mean_rgb: [f32; 3],
     hard_surface_weight: f32,
 }
 
+fn srgb_to_linear(c: f32) -> f32 {
+    let v = c.clamp(0.0, 1.0);
+    if v <= 0.040_45 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let v = c.clamp(0.0, 1.0);
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn srgb_to_linear_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    rgb.map(srgb_to_linear)
+}
+
+fn linear_to_srgb_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    rgb.map(linear_to_srgb)
+}
+
+fn linear_luma(lin: [f32; 3]) -> f32 {
+    0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+}
+
+fn linear_chroma(lin: [f32; 3]) -> [f32; 3] {
+    let sum = (lin[0] + lin[1] + lin[2]).max(1e-4);
+    [lin[0] / sum, lin[1] / sum, lin[2] / sum]
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
 fn sample_splat_detail(
     splat_patch: &[[u8; 3]],
     layer_textures: &BTreeMap<u8, DecodedTerrainLayerTexture>,
@@ -1631,49 +1808,52 @@ fn sample_splat_detail(
     v: f32,
     sample: &DetailSample,
 ) -> Option<DetailBlendSample> {
-    let sx = ((u * PWS_COLOR_DIM as f32).floor() as usize).min(PWS_COLOR_DIM - 1);
-    let sy = ((v * PWS_COLOR_DIM as f32).floor() as usize).min(PWS_COLOR_DIM - 1);
-    let [raw_l0, raw_l1, raw_w0] = splat_patch[sy * PWS_COLOR_DIM + sx];
-    let l0 = raw_l0 & 0x7F;
-    let l1 = if raw_l1 == 0xFF { l0 } else { raw_l1 & 0x7F };
-    let w0 = f32::from(raw_w0) / 255.0;
-    let w1 = 1.0 - w0;
+    let taps = splat_taps_from_patch(splat_patch, u, v);
+    sample_splat_detail_taps(taps, layer_textures, sample)
+}
+
+fn sample_splat_detail_taps(
+    taps: [SplatTap; 4],
+    layer_textures: &BTreeMap<u8, DecodedTerrainLayerTexture>,
+    sample: &DetailSample,
+) -> Option<DetailBlendSample> {
+    let (weights, count) = accumulate_splat_weights(taps);
+    if count == 0 {
+        return None;
+    }
 
     let du = (sample.wx / sample.repeat_m).rem_euclid(1.0);
     let dv = (sample.wy / sample.repeat_m).rem_euclid(1.0);
 
-    let s0 = layer_textures.get(&l0).map(|t| DetailBlendSample {
-        rgb: sample_wrapped_texture(t, du, dv, sample.px_per_m, sample.repeat_m),
-        mean_rgb: t.mean_rgb,
-        hard_surface_weight: if t.is_hard_surface { 1.0 } else { 0.0 },
-    });
-    let s1 = if l1 == l0 || w1 <= 1e-4 {
-        None
-    } else {
-        layer_textures.get(&l1).map(|t| DetailBlendSample {
-            rgb: sample_wrapped_texture(t, du, dv, sample.px_per_m, sample.repeat_m),
-            mean_rgb: t.mean_rgb,
-            hard_surface_weight: if t.is_hard_surface { 1.0 } else { 0.0 },
-        })
-    };
-
-    match (s0, s1) {
-        (Some(a), Some(b)) => Some(DetailBlendSample {
-            rgb: [
-                a.rgb[0] * w0 + b.rgb[0] * w1,
-                a.rgb[1] * w0 + b.rgb[1] * w1,
-                a.rgb[2] * w0 + b.rgb[2] * w1,
-            ],
-            mean_rgb: [
-                a.mean_rgb[0] * w0 + b.mean_rgb[0] * w1,
-                a.mean_rgb[1] * w0 + b.mean_rgb[1] * w1,
-                a.mean_rgb[2] * w0 + b.mean_rgb[2] * w1,
-            ],
-            hard_surface_weight: a.hard_surface_weight * w0 + b.hard_surface_weight * w1,
-        }),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
+    let mut rgb_sum = [0.0f32; 3];
+    let mut mean_sum = [0.0f32; 3];
+    let mut hard_sum = 0.0f32;
+    let mut w_sum = 0.0f32;
+    for &(layer, w) in &weights[..count] {
+        let Some(tex) = layer_textures.get(&layer) else {
+            continue;
+        };
+        let raw_srgb = sample_wrapped_texture(tex, du, dv, sample.px_per_m, sample.repeat_m);
+        let raw_lin = srgb_to_linear_rgb(raw_srgb);
+        let mean_lin = srgb_to_linear_rgb(tex.mean_rgb);
+        for c in 0..3 {
+            rgb_sum[c] += raw_lin[c] * w;
+            mean_sum[c] += mean_lin[c] * w;
+        }
+        if tex.is_hard_surface {
+            hard_sum += w;
+        }
+        w_sum += w;
     }
+    if w_sum <= 1e-5 {
+        return None;
+    }
+    let inv = 1.0 / w_sum;
+    Some(DetailBlendSample {
+        rgb: linear_to_srgb_rgb(rgb_sum.map(|c| (c * inv).clamp(0.0, 1.0))),
+        mean_rgb: linear_to_srgb_rgb(mean_sum.map(|c| (c * inv).clamp(0.0, 1.0))),
+        hard_surface_weight: (hard_sum * inv).clamp(0.0, 1.0),
+    })
 }
 
 fn sample_wrapped_texture(
@@ -1712,39 +1892,35 @@ fn sample_wrapped_texture(
     })
 }
 
-fn sample_splat_normal(
+fn sample_splat_normal_taps(
+    taps: [SplatTap; 4],
     layer_normals: &BTreeMap<u8, DecodedTerrainLayerTexture>,
-    l0: u8,
-    l1: u8,
-    w0: f32,
     sample: &DetailSample,
 ) -> (f32, f32, f32) {
+    let (weights, count) = accumulate_splat_weights(taps);
     let du = (sample.wx / sample.repeat_m).rem_euclid(1.0);
     let dv = (sample.wy / sample.repeat_m).rem_euclid(1.0);
-    let decode_xy = |tex: &DecodedTerrainLayerTexture| -> (f32, f32) {
+    let mut sum_x = 0.0f32;
+    let mut sum_y = 0.0f32;
+    let mut w_sum = 0.0f32;
+    for &(layer, w) in &weights[..count] {
+        let Some(tex) = layer_normals.get(&layer) else {
+            continue;
+        };
         let rgb = sample_wrapped_texture(tex, du, dv, sample.px_per_m, sample.repeat_m);
-        (
-            (rgb[0] * 2.0 - 1.0).clamp(-0.95, 0.95),
-            (rgb[1] * 2.0 - 1.0).clamp(-0.95, 0.95),
-        )
-    };
-
-    let w1 = 1.0 - w0;
-    let n0 = layer_normals.get(&l0).map(decode_xy);
-    let n1 = if l1 == l0 || w1 <= 1e-4 {
-        None
+        sum_x += (rgb[0] * 2.0 - 1.0).clamp(-0.95, 0.95) * w;
+        sum_y += (rgb[1] * 2.0 - 1.0).clamp(-0.95, 0.95) * w;
+        w_sum += w;
+    }
+    let (mut nx, mut ny) = if w_sum > 1e-5 {
+        (sum_x / w_sum, sum_y / w_sum)
     } else {
-        layer_normals.get(&l1).map(decode_xy)
+        (0.0, 0.0)
     };
-    let (mut nx, mut ny) = match (n0, n1) {
-        (Some((x0, y0)), Some((x1, y1))) => (x0 * w0 + x1 * w1, y0 * w0 + y1 * w1),
-        (Some(a), None) | (None, Some(a)) => a,
-        (None, None) => (0.0, 0.0),
-    };
-    // Damp extreme micro-blade slopes slightly so baked tile normals stay smooth & alias-free,
+    // Gently damp extreme 1-pixel normal spikes while preserving crisp off-track bump relief,
     // guaranteeing upward-facing unit tangent normals (`nz >= 0.5`).
-    nx *= 0.75;
-    ny *= 0.75;
+    nx *= 0.92;
+    ny *= 0.92;
     let len_sq = nx * nx + ny * ny;
     let (nx, ny, nz) = if len_sq > 0.75 {
         let inv = (0.75f32 / len_sq).sqrt();
@@ -1760,30 +1936,64 @@ fn blend_macro_and_detail(
     detail_sample: Option<DetailBlendSample>,
 ) -> [f32; 3] {
     match (macro_sample, detail_sample) {
-        (Some((m, macro_level)), Some(detail)) => {
-            let d = detail.rgb;
-            let d_mean = detail.mean_rgb;
-            // Legacy `DETAIL_STRENGTH = 0.8` high-pass modulation: multiply the `.PWS` macro
-            // colour by the detail deviation around its mean (unit gain), preserving macro
-            // transitions & road shoulders without injecting aliased detail colour.
-            let organic: [f32; 3] = std::array::from_fn(|c| {
-                let ratio = (d[c] / d_mean[c].max(0.08)).clamp(0.35, 2.10);
-                (m[c] * (0.2 + 0.8 * ratio)).clamp(0.0, 1.0)
-            });
-            // Fade hard-surface override smoothly across coarse-to-fine macro level `5 -> 6`
-            // so `level 5 <-> 6` tile borders stay seamless and organic layers always retain
-            // their painted `.PWS` macro color.
+        (Some((macro_srgb, macro_level)), Some(detail)) => {
+            let macro_lin = srgb_to_linear_rgb(macro_srgb);
+            let detail_lin = srgb_to_linear_rgb(detail.rgb);
+            let mean_lin = srgb_to_linear_rgb(detail.mean_rgb);
+
+            // Real WRCG `.PWS` stages have `color_bc1` only at coarse `lvl 5` (0.5 m/px), where
+            // adjacent layers smear into each other (e.g. olive grass bleeding onto grey gravel,
+            // grey road bleeding onto green grass). Suppress macro chroma bleed whenever coarse
+            // macro chromaticity diverges from the raw `lvl 7` splat `.PTX` layer.
+            let macro_chroma = linear_chroma(macro_lin);
+            let detail_chroma = linear_chroma(mean_lin);
+            let chroma_delta = (macro_chroma[0] - detail_chroma[0])
+                .abs()
+                .max((macro_chroma[1] - detail_chroma[1]).abs())
+                .max((macro_chroma[2] - detail_chroma[2]).abs());
+            let agree = 1.0
+                - smoothstep(
+                    MACRO_CHROMA_AGREE_END,
+                    MACRO_CHROMA_BLEED_START,
+                    chroma_delta,
+                );
             let coarse_fade = (6.0 - macro_level).clamp(0.0, 1.0);
-            let blend_w = (detail.hard_surface_weight * coarse_fade * 0.85).clamp(0.0, 0.85);
-            if blend_w <= 1e-4 {
-                return organic;
+            let effective_agree = agree * (1.0 - detail.hard_surface_weight * coarse_fade);
+
+            let macro_luma = linear_luma(macro_lin);
+            let mean_luma = linear_luma(mean_lin).max(1e-3);
+            let detail_luma = linear_luma(detail_lin);
+            let luma_ratio =
+                (macro_luma / mean_luma).clamp(MACRO_LUMA_RATIO_MIN, MACRO_LUMA_RATIO_MAX);
+            let detail_rel_luma = (detail_luma / mean_luma).clamp(0.35, 2.10);
+            let detail_mod_gain = 0.2 + 0.8 * detail_rel_luma;
+
+            let coarse_lin: [f32; 3] = std::array::from_fn(|c| {
+                let d_luma_mod = detail_lin[c] * luma_ratio;
+                let m_clamped = if macro_luma > 1e-4 {
+                    macro_lin[c] * (luma_ratio * mean_luma / macro_luma)
+                } else {
+                    d_luma_mod
+                };
+                let agreed = d_luma_mod * (1.0 - MACRO_CHROMA_PULL)
+                    + (m_clamped * detail_mod_gain) * MACRO_CHROMA_PULL;
+                (detail_lin[c] * (1.0 - effective_agree) + agreed * effective_agree).clamp(0.0, 1.0)
+            });
+
+            if coarse_fade >= 1.0 - 1e-4 {
+                return linear_to_srgb_rgb(coarse_lin);
             }
-            let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-            let luma_ratio = (luma(m) / luma(d_mean).max(0.05)).clamp(0.75, 1.25);
-            std::array::from_fn(|c| {
-                let true_detail = (d[c] * luma_ratio).clamp(0.0, 1.0);
-                (organic[c] * (1.0 - blend_w) + true_detail * blend_w).clamp(0.0, 1.0)
-            })
+
+            // If a fine `lvl >= 6` macro tile is present, fade smoothly from coarse raw `.PTX`
+            // protection back to high-pass macro modulation so tile borders stay seamless.
+            let fine_lin: [f32; 3] = std::array::from_fn(|c| {
+                let ratio = (detail_lin[c] / mean_lin[c].max(0.0073)).clamp(0.35, 2.10);
+                (macro_lin[c] * (0.2 + 0.8 * ratio)).clamp(0.0, 1.0)
+            });
+            let out_lin: [f32; 3] = std::array::from_fn(|c| {
+                (coarse_lin[c] * coarse_fade + fine_lin[c] * (1.0 - coarse_fade)).clamp(0.0, 1.0)
+            });
+            linear_to_srgb_rgb(out_lin)
         }
         (Some((m, _)), None) => m,
         (None, Some(detail)) => detail.rgb,
@@ -2346,27 +2556,241 @@ mod tests {
     }
 
     #[test]
-    fn organic_contrasting_layer_and_level_5_to_6_fade() {
-        // Contrasting grey organic layer (e.g. Gravel without hard_surface flag) keeps coarse
-        // macro color instead of being overridden by chroma divergence.
-        let organic_grey = DetailBlendSample {
-            rgb: [0.4, 0.4, 0.4],
-            mean_rgb: [0.4, 0.4, 0.4],
+    fn nz09_grey_gravel_under_green_coarse_macro_stays_neutral_grey() {
+        let gravel_raw = [103, 100, 94];
+        let green_macro = [66.0 / 255.0, 69.0 / 255.0, 33.0 / 255.0];
+        let tex = DecodedTerrainLayerTexture::from_rgba(
+            2,
+            2,
+            [gravel_raw[0], gravel_raw[1], gravel_raw[2], 255].repeat(4),
+            [0.502, 0.502, 0.502],
+        );
+        let splat_patch = vec![[15u8, 15u8, 255u8]; PWS_COLOR_DIM * PWS_COLOR_DIM];
+        let layers = BTreeMap::from([(15, tex)]);
+        let detail = sample_splat_detail(
+            &splat_patch,
+            &layers,
+            0.5,
+            0.5,
+            &DetailSample {
+                wx: 1.0,
+                wy: 1.0,
+                repeat_m: 8.0,
+                px_per_m: 4.0,
+            },
+        )
+        .expect("gravel detail sample");
+        let out = blend_macro_and_detail(Some((green_macro, 5.0)), Some(detail));
+        let rgb: [u8; 3] = out.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+        assert!(
+            rgb[0].abs_diff(gravel_raw[0]) <= 3
+                && rgb[1].abs_diff(gravel_raw[1]) <= 3
+                && rgb[2].abs_diff(gravel_raw[2]) <= 3,
+            "nz_09 L15 Gravel must stay neutral warm-grey, got {rgb:?}"
+        );
+        assert!(
+            rgb[0] >= rgb[1] && rgb[1].abs_diff(rgb[2]) <= 10,
+            "nz_09 L15 Gravel must not turn olive green, got {rgb:?}"
+        );
+    }
+
+    #[test]
+    fn ar10_raw_grass_under_grey_coarse_macro_stays_olive_green() {
+        let grass_raw = [91, 88, 51];
+        let stale_plm_swatch = [0.263, 0.314, 0.180];
+        let grey_macro = [99.0 / 255.0, 97.0 / 255.0, 99.0 / 255.0];
+        let tex = DecodedTerrainLayerTexture::from_rgba(
+            2,
+            2,
+            [grass_raw[0], grass_raw[1], grass_raw[2], 255].repeat(4),
+            stale_plm_swatch,
+        );
+        let splat_patch = vec![[0u8, 0u8, 255u8]; PWS_COLOR_DIM * PWS_COLOR_DIM];
+        let layers = BTreeMap::from([(0, tex)]);
+        let detail = sample_splat_detail(
+            &splat_patch,
+            &layers,
+            0.5,
+            0.5,
+            &DetailSample {
+                wx: 1.0,
+                wy: 1.0,
+                repeat_m: 8.0,
+                px_per_m: 4.0,
+            },
+        )
+        .expect("grass detail sample");
+        let out = blend_macro_and_detail(Some((grey_macro, 5.0)), Some(detail));
+        let rgb: [u8; 3] = out.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+        assert!(
+            rgb[0].abs_diff(grass_raw[0]) <= 3
+                && rgb[1].abs_diff(grass_raw[1]) <= 3
+                && rgb[2].abs_diff(grass_raw[2]) <= 3,
+            "ar_10 L0 Grass must preserve raw .PTX olive-green without swatch tinting or grey bleed, got {rgb:?}"
+        );
+        assert!(
+            f32::from(rgb[1]) > f32::from(rgb[2]) * 1.4,
+            "ar_10 L0 Grass must stay distinctly green-olive under grey road bleed, got {rgb:?}"
+        );
+    }
+
+    #[test]
+    fn ee08_golden_wheat_not_darkened_by_stale_plm_swatch() {
+        let wheat_raw = [111u8, 96, 61];
+        let stale_dark_swatch = [0.286, 0.224, 0.212];
+        let tex = DecodedTerrainLayerTexture::from_rgba(
+            2,
+            2,
+            [wheat_raw[0], wheat_raw[1], wheat_raw[2], 255].repeat(4),
+            stale_dark_swatch,
+        );
+        let splat_patch = vec![[1u8, 1u8, 255u8]; PWS_COLOR_DIM * PWS_COLOR_DIM];
+        let layers = BTreeMap::from([(1, tex)]);
+        let detail = sample_splat_detail(
+            &splat_patch,
+            &layers,
+            0.5,
+            0.5,
+            &DetailSample {
+                wx: 1.0,
+                wy: 1.0,
+                repeat_m: 8.0,
+                px_per_m: 4.0,
+            },
+        )
+        .expect("wheat detail sample");
+        let rgb: [u8; 3] = detail
+            .rgb
+            .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+        assert!(
+            rgb[0].abs_diff(wheat_raw[0]) <= 2
+                && rgb[1].abs_diff(wheat_raw[1]) <= 2
+                && rgb[2].abs_diff(wheat_raw[2]) <= 2,
+            "ee_08 L01 Wheat must stay golden raw .PTX (not darkened by stale .PLM swatch), got {rgb:?}"
+        );
+        assert!(rgb[0] > rgb[1] && rgb[1] > rgb[2]);
+    }
+
+    #[test]
+    fn bilinear_splat_sampling_eliminates_hard_checkerboard_step() {
+        let green = [40u8, 160, 40];
+        let tan = [200u8, 170, 110];
+        let layers = BTreeMap::from([
+            (
+                0,
+                DecodedTerrainLayerTexture::from_rgba(
+                    2,
+                    2,
+                    [green[0], green[1], green[2], 255].repeat(4),
+                    [1.0; 3],
+                ),
+            ),
+            (
+                1,
+                DecodedTerrainLayerTexture::from_rgba(
+                    2,
+                    2,
+                    [tan[0], tan[1], tan[2], 255].repeat(4),
+                    [1.0; 3],
+                ),
+            ),
+        ]);
+        let mut splat_patch = vec![[1u8, 1u8, 255u8]; PWS_COLOR_DIM * PWS_COLOR_DIM];
+        for row in 0..PWS_COLOR_DIM {
+            splat_patch[row * PWS_COLOR_DIM + 10] = [0, 0, 255];
+        }
+        let sample = DetailSample {
+            wx: 1.0,
+            wy: 1.0,
+            repeat_m: 8.0,
+            px_per_m: 4.0,
+        };
+        let green_lin = srgb_to_linear_rgb(green.map(|c| f32::from(c) / 255.0));
+        let tan_lin = srgb_to_linear_rgb(tan.map(|c| f32::from(c) / 255.0));
+        for frac in [0.25f32, 0.50, 0.75] {
+            let u = (10.5 + frac) / PWS_COLOR_DIM as f32;
+            let v = 10.5 / PWS_COLOR_DIM as f32;
+            let got = sample_splat_detail(&splat_patch, &layers, u, v, &sample)
+                .expect("interpolated splat sample");
+            let got_lin = srgb_to_linear_rgb(got.rgb);
+            for c in 0..3 {
+                let expected = green_lin[c] * (1.0 - frac) + tan_lin[c] * frac;
+                assert!(
+                    (got_lin[c] - expected).abs() < 0.015,
+                    "frac={frac} channel {c}: expected linear {expected:.4}, got {:.4}",
+                    got_lin[c]
+                );
+            }
+        }
+
+        // Adjacent 68x68 splat tiles with matching 2-texel borders must blend seamlessly across x=32.
+        let mut splat_west = vec![[0u8, 0u8, 255u8]; PWS_SPLAT_DIM * PWS_SPLAT_DIM];
+        let mut splat_east = vec![[1u8, 1u8, 255u8]; PWS_SPLAT_DIM * PWS_SPLAT_DIM];
+        for r in 0..PWS_SPLAT_DIM {
+            splat_west[r * PWS_SPLAT_DIM + 66] = [1, 1, 255];
+            splat_west[r * PWS_SPLAT_DIM + 67] = [1, 1, 255];
+            splat_east[r * PWS_SPLAT_DIM] = [0, 0, 255];
+            splat_east[r * PWS_SPLAT_DIM + 1] = [0, 0, 255];
+        }
+        let mk_tile = |index, x0_m, splat| PwsSplatTile {
+            node: PwsNode {
+                index,
+                level: 7,
+                x0_m,
+                y0_m: 0.0,
+                size_m: 32.0,
+                offset: 0,
+                compressed_size: 1,
+            },
+            splat,
+        };
+        let field_tiles = [mk_tile(1, 0.0, splat_west), mk_tile(2, 32.0, splat_east)];
+        let field = SplatField::build(&field_tiles, [0.0, 0.0, 64.0]);
+        let west_edge = sample_splat_detail_taps(
+            field.sample_taps(0.499, 0.25, 31.99, 16.0).expect("west"),
+            &layers,
+            &sample,
+        )
+        .expect("west detail");
+        let east_edge = sample_splat_detail_taps(
+            field.sample_taps(0.501, 0.25, 32.01, 16.0).expect("east"),
+            &layers,
+            &sample,
+        )
+        .expect("east detail");
+        for c in 0..3 {
+            let expected = f32::midpoint(green_lin[c], tan_lin[c]);
+            assert!(
+                (srgb_to_linear(west_edge.rgb[c]) - expected).abs() < 0.03
+                    && (srgb_to_linear(east_edge.rgb[c]) - expected).abs() < 0.03
+                    && (west_edge.rgb[c] - east_edge.rgb[c]).abs() < 0.03,
+                "tile-edge seam at x=32 channel {c}: west={} east={}",
+                west_edge.rgb[c],
+                east_edge.rgb[c]
+            );
+        }
+    }
+
+    #[test]
+    fn macro_agreement_modulates_luma_and_fades_smoothly_across_levels_5_to_6() {
+        // Matching-chroma grass shadow darkens smoothly via low-frequency macro AO.
+        let grass_detail = DetailBlendSample {
+            rgb: [90.0 / 255.0, 95.0 / 255.0, 55.0 / 255.0],
+            mean_rgb: [90.0 / 255.0, 95.0 / 255.0, 55.0 / 255.0],
             hard_surface_weight: 0.0,
         };
-        let gravel_out =
-            blend_macro_and_detail(Some(([0.26, 0.24, 0.13], 5.0)), Some(organic_grey));
+        let shadow_macro = [55.0 / 255.0, 58.0 / 255.0, 34.0 / 255.0];
+        let shaded = blend_macro_and_detail(Some((shadow_macro, 5.0)), Some(grass_detail));
         assert!(
-            (gravel_out[0] - 0.26).abs() < 1e-4
-                && (gravel_out[1] - 0.24).abs() < 1e-4
-                && (gravel_out[2] - 0.13).abs() < 1e-4,
-            "Organic contrasting layer must keep coarse macro color, got {gravel_out:?}"
+            shaded[1] < grass_detail.rgb[1] && shaded[1] > shadow_macro[1],
+            "Matching-chroma shadow macro should gently modulate luma, got {shaded:?}"
         );
 
         // Smooth fade between level 5 and level 6 avoids hard seams across tile borders.
         let hard_grey = DetailBlendSample {
+            rgb: [0.4, 0.4, 0.4],
+            mean_rgb: [0.4, 0.4, 0.4],
             hard_surface_weight: 1.0,
-            ..organic_grey
         };
         let macro_green = [0.26, 0.24, 0.13];
         let at_5 = blend_macro_and_detail(Some((macro_green, 5.0)), Some(hard_grey));

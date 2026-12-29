@@ -238,7 +238,7 @@ pub struct DmBiomeLightingPreset {
 /// shadows on low-albedo stages (JP/DE/KE) while leaving bright desert (MX) and snow (SE) intact.
 const fn shadow_bounce_floor_rgb(biome: DmBiome) -> [f32; 3] {
     match biome {
-        DmBiome::Temperate => [0.32, 0.34, 0.24],
+        DmBiome::Temperate => [0.35, 0.37, 0.27],
         DmBiome::MediterraneanDry => [0.24, 0.21, 0.14],
         DmBiome::NordicSnow => [0.22, 0.23, 0.25],
         DmBiome::Alpine => [0.28, 0.28, 0.22],
@@ -254,20 +254,20 @@ impl DmBiomeLightingPreset {
                 biome,
                 latitude_deg: 52.45,
                 day_of_year: 305.0,
-                sun_day_time: 1_522.0,
+                sun_day_time: 1_315.0,
                 sun_time_range: [735.0, 1_649.0],
-                dm_occlusion_pow: 1.475,
-                dm_sky_bounce: 0.65,
-                dm_sun_bounce: 0.55,
-                skylight_intensity: 1.5,
-                skylight_lower_hemisphere_color: [0.58, 0.58, 0.54],
+                dm_occlusion_pow: 1.12,
+                dm_sky_bounce: 0.70,
+                dm_sun_bounce: 0.58,
+                skylight_intensity: 1.55,
+                skylight_lower_hemisphere_color: [0.68, 0.65, 0.58],
                 ground_bounce_scale: 1.05,
                 default_ground_albedo: [0.14, 0.15, 0.08],
-                cloud_coverage: 0.75,
-                fog_amount: 1.20,
-                auto_exposure_bias: 0.65,
-                mie_scattering_scale: 0.0090,
-                height_fog_contribution: 3.4,
+                cloud_coverage: 1.05,
+                fog_amount: 1.40,
+                auto_exposure_bias: 1.05,
+                mie_scattering_scale: 0.011,
+                height_fog_contribution: 3.2,
             },
             DmBiome::MediterraneanDry => Self {
                 biome,
@@ -2624,7 +2624,7 @@ mod tests {
     #[test]
     fn biome_presets_balance_exposure_sky_haze_and_shadow_bounce() {
         let expected = [
-            (DmBiome::Temperate, 0.65_f32, 0.0090_f32, 3.4_f32),
+            (DmBiome::Temperate, 1.05_f32, 0.011_f32, 3.2_f32),
             (DmBiome::TropicalSavanna, 0.60, 0.0072, 3.011),
             (DmBiome::MediterraneanDry, 0.50, 0.0058, 2.60),
             (DmBiome::Alpine, 0.60, 0.0085, 3.3),
@@ -2652,15 +2652,29 @@ mod tests {
                 "{biome:?} haze must stay below overcast Wales donor"
             );
         }
+        let temperate = DmBiomeLightingPreset::for_biome(DmBiome::Temperate);
         assert_eq!(
-            DmBiomeLightingPreset::for_biome(DmBiome::Temperate).skylight_lower_hemisphere_color,
-            [0.58, 0.58, 0.54]
+            temperate.skylight_lower_hemisphere_color,
+            [0.68, 0.65, 0.58]
+        );
+        assert_eq!(
+            (
+                temperate.cloud_coverage,
+                temperate.fog_amount,
+                temperate.sun_day_time,
+                temperate.dm_occlusion_pow,
+                temperate.skylight_intensity,
+            ),
+            (1.05, 1.40, 1_315.0, 1.12, 1.55)
         );
         assert_eq!(
             DmBiomeLightingPreset::for_biome(DmBiome::Alpine).skylight_lower_hemisphere_color,
             [0.54, 0.54, 0.52]
         );
+        assert_biome_shadow_bounce_probes();
+    }
 
+    fn assert_biome_shadow_bounce_probes() {
         let nx = 29;
         let ny = 29;
         let heights = flat_plane_grid(nx, ny, 0.0);

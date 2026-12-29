@@ -274,6 +274,10 @@ pub struct StageAtmospherePatchSpec {
     pub global_gloominess: Option<f32>,
     /// Optional `BC_WeatherActor_C.weather_data.global_fogginess` (`0.0..=1.0`).
     pub global_fogginess: Option<f32>,
+    /// Optional time of day in UDS `0.0..=2400.0` format (e.g. `1200.0` midday).
+    /// Patches both `BC_DMSky_Candidate_C."Time Of Day"` (`Double`) and
+    /// `BC_WeatherActor_C.weather_data.global_day_time` (`Float`).
+    pub time_of_day: Option<f32>,
 }
 
 impl Default for StageAtmospherePatchSpec {
@@ -304,6 +308,7 @@ impl Default for StageAtmospherePatchSpec {
             exposure_brightness_range: None,
             global_gloominess: None,
             global_fogginess: None,
+            time_of_day: None,
         }
     }
 }
@@ -515,12 +520,12 @@ pub struct CrowdAdditionalMeshSpec {
     pub customizations: Vec<(String, i32)>,
 }
 
-/// Verified ACR 0.7 `CrowdSystemAttributes.AttributesMap["PropType"]` add-mesh kind.
+/// Verified ACR 0.7 crowd add-mesh prop kind (`AdditionalMeshes`).
 ///
 /// The `FName` values match the keys of `DA_CrowdStandardAddMeshGroup.AdditionalMeshes`
 /// (`CameraA1`, `Chair`, `Flag`, `FlagBigLongPole`, `FlagLongPole`, `Phone`, `Smoke`), with
-/// `None` as the disabled default authored on official ACR spawn elements. Serialization is
-/// preserved as a clean enum; the emitter maps each variant to its exact `FName` string.
+/// `None` as the disabled default. Stock ACR 0.7 cells always emit `"None"` for
+/// `AttributesMap["PropType"]` while props live exclusively in `AdditionalMeshes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CrowdPropType {
     #[default]
@@ -585,10 +590,11 @@ pub struct CrowdElementSpec {
     /// Optional ground slope in degrees (`SlopeDegrees`). Omitted when `None` (matches
     /// `CrowdSetup`); emitted when `Some` (matches `HighResCrowdSetup`).
     pub slope_degrees: Option<f32>,
-    /// Whether this spectator looks at the passing car/stage: emits `AttributesMap`
-    /// `LookAtTrack = "True"` and (for `CrowdSetup`) `LookAtStage = "True"`; otherwise `"None"`.
+    /// Retained for upstream metadata; `AttributesMap` always emits `"None"` for `LookAtTrack`
+    /// and `LookAtStage` to match stock ACR 0.7 cells and working legacy exports.
     pub look_at_track: bool,
-    /// Verified `PropType` `AttributesMap` value (`"None"`, `"Chair"`, `"Smoke"`, ...).
+    /// Retained for upstream metadata and prop classification; `AttributesMap` always emits
+    /// `"None"` for `PropType` while props live exclusively in `AdditionalMeshes`.
     pub prop_type: CrowdPropType,
 }
 
@@ -1380,12 +1386,7 @@ impl UmapBuilder {
         {
             patched += 1;
         }
-        if self.patch_weather_data(
-            spec.global_wetness,
-            spec.global_gloominess,
-            spec.global_fogginess,
-            usmap,
-        )? {
+        if self.patch_weather_data(spec, usmap)? {
             patched += 1;
         }
         if self.patch_dm_sky_post_process(spec.auto_exposure_bias, usmap)? {
@@ -1494,16 +1495,18 @@ impl UmapBuilder {
         Ok(true)
     }
 
-    /// Patch `BC_WeatherActor_C.weather_data.global_wetness` (and optionally `global_gloominess`
-    /// and `global_fogginess`) while preserving every other `WeatherData` field and the export tail
-    /// byte-for-byte. Returns `true` if patched.
+    /// Patch `BC_WeatherActor_C.weather_data.global_wetness` (and optionally `global_gloominess`,
+    /// `global_fogginess`, and `global_day_time`) while preserving every other `WeatherData` field
+    /// and the export tail byte-for-byte. Returns `true` if patched.
     fn patch_weather_data(
         &mut self,
-        wetness: f32,
-        gloominess: Option<f32>,
-        fogginess: Option<f32>,
+        spec: &StageAtmospherePatchSpec,
         usmap: &Usmap,
     ) -> Result<bool> {
+        let wetness = spec.global_wetness;
+        let gloominess = spec.global_gloominess;
+        let fogginess = spec.global_fogginess;
+        let day_time = spec.time_of_day;
         for (label, opt) in [
             ("global_gloominess", gloominess),
             ("global_fogginess", fogginess),
@@ -1513,6 +1516,11 @@ impl UmapBuilder {
             {
                 bail!("WeatherData.{label} must be finite within 0.0..=1.0, got {v}");
             }
+        }
+        if let Some(t) = day_time
+            && (!t.is_finite() || !(0.0..=2400.0).contains(&t))
+        {
+            bail!("WeatherData.global_day_time must be finite within 0.0..=2400.0, got {t}");
         }
         let Some((idx, weather_cls)) = self.header.exports.iter().enumerate().find_map(|(i, e)| {
             let cls = resolve_import_name(&self.header, e.class_index)?;
@@ -1548,6 +1556,9 @@ impl UmapBuilder {
         if let Some(f) = fogginess {
             fields.insert("global_fogginess".to_string(), PropertyValue::Float(f));
         }
+        if let Some(t) = day_time {
+            fields.insert("global_day_time".to_string(), PropertyValue::Float(t));
+        }
 
         let mut new_payload = Vec::with_capacity(payload.len() + 32);
         write_unversioned_properties(&mut new_payload, usmap, &weather_cls, &props)?;
@@ -1579,7 +1590,13 @@ impl UmapBuilder {
                 Some(PropertyValue::Float(v)) if (*v - f).abs() < 1e-6
             )
         });
-        if check_pos != prop_end || !wetness_ok || !gloom_ok || !fog_ok {
+        let day_time_ok = day_time.is_none_or(|t| {
+            matches!(
+                check_fields.get("global_day_time"),
+                Some(PropertyValue::Float(v)) if (*v - t).abs() < 1e-4
+            )
+        });
+        if check_pos != prop_end || !wetness_ok || !gloom_ok || !fog_ok || !day_time_ok {
             bail!("{weather_cls} round-trip verification failed after weather_data patch");
         }
         self.exports_data[idx] = new_payload;
@@ -2780,7 +2797,6 @@ impl UmapBuilder {
             look_at_track: self.ensure_name("LookAtTrack"),
             look_at_stage: include_look_at_stage.then(|| self.ensure_name("LookAtStage")),
             none: self.ensure_name("None"),
-            enabled: self.ensure_name("True"),
         };
 
         let mut out = Vec::with_capacity(elements.len());
@@ -2863,10 +2879,9 @@ impl UmapBuilder {
             PropertyValue::Int32(el.animation_bucket_id),
         );
         elem_fields.insert("CustomizationsIds".to_string(), elem_customizations);
-        let prop_type_name = self.ensure_name(el.prop_type.attribute_value());
         elem_fields.insert(
             "Attributes".to_string(),
-            build_crowd_attributes_prop(attr_names, el.look_at_track, prop_type_name),
+            build_crowd_attributes_prop(attr_names),
         );
         if let Some(slope) = el.slope_degrees {
             elem_fields.insert(
@@ -5612,6 +5627,7 @@ fn apply_uds_color_cache_slot(
 /// NOTE: `"Weather Fog  Range"` has an intentional double space in Ultra Dynamic Sky.
 const UDS_PROP_OVERALL_INTENSITY: &str = "Overall Intensity";
 const UDS_PROP_OVERALL_INTENSITY_INTERNAL: &str = "Overall Intensity Internal";
+const UDS_PROP_TIME_OF_DAY: &str = "Time Of Day";
 const UDS_PROP_SKY_LIGHT_COLOR_MULTIPLIER: &str = "Sky Light Color Multiplier";
 const UDS_PROP_LOWER_HEMISPHERE_TINT: &str = "Sky Light Lower Hemisphere Tint (Capture Based)";
 const UDS_PROP_RAYLEIGH_SCATTERING_SCALE: &str = "Rayleigh Scattering Scale";
@@ -5646,6 +5662,17 @@ fn apply_uds_intensity_and_color_inputs(
     spec: &StageAtmospherePatchSpec,
     sky_cls: &str,
 ) -> Result<()> {
+    if let Some(time_of_day) = spec.time_of_day {
+        if !time_of_day.is_finite() || !(0.0..=2400.0).contains(&time_of_day) {
+            bail!(
+                "{sky_cls}::{UDS_PROP_TIME_OF_DAY} must be finite within 0.0..=2400.0, got {time_of_day}"
+            );
+        }
+        props.insert(
+            UDS_PROP_TIME_OF_DAY.to_string(),
+            PropertyValue::Double(f64::from(time_of_day)),
+        );
+    }
     if let Some(internal) = spec.overall_intensity_internal {
         if !internal.is_finite() || internal < 0.0 {
             bail!(
@@ -6003,6 +6030,15 @@ fn verify_uds_intensity_and_color_inputs(
     spec: &StageAtmospherePatchSpec,
     sky_cls: &str,
 ) -> Result<()> {
+    if let Some(time_of_day) = spec.time_of_day {
+        let expected = f64::from(time_of_day);
+        match props.get(UDS_PROP_TIME_OF_DAY) {
+            Some(PropertyValue::Double(v)) if (*v - expected).abs() <= 1e-4 => {}
+            other => bail!(
+                "{sky_cls}::{UDS_PROP_TIME_OF_DAY} round-trip mismatch: got {other:?}, expected {expected}"
+            ),
+        }
+    }
     if let Some(internal) = spec.overall_intensity_internal {
         match props.get(UDS_PROP_OVERALL_INTENSITY_INTERNAL) {
             Some(PropertyValue::Double(v)) if (*v - internal).abs() <= 1e-6 => {}
@@ -6207,7 +6243,6 @@ struct CrowdAttrNames {
     look_at_track: i32,
     look_at_stage: Option<i32>,
     none: i32,
-    enabled: i32,
 }
 
 fn build_crowd_actor_properties(
@@ -6356,16 +6391,10 @@ fn build_crowd_transform_prop(location_cm: [f64; 3], yaw_deg: f64, scale: f64) -
     }
 }
 
-fn build_crowd_attributes_prop(
-    names: CrowdAttrNames,
-    look_at_track: bool,
-    prop_type_name_idx: i32,
-) -> PropertyValue {
-    let look_value = if look_at_track {
-        names.enabled
-    } else {
-        names.none
-    };
+fn build_crowd_attributes_prop(names: CrowdAttrNames) -> PropertyValue {
+    // Stock ACR 0.7 cells (Wales/Greece) and working legacy exports emit "None" for
+    // PropType, LookAtTrack, and LookAtStage (zero "True" entries); props such as Chair
+    // and Smoke are carried solely in AdditionalMeshes.
     let mut pairs = vec![
         (
             PropertyValue::Name {
@@ -6373,7 +6402,7 @@ fn build_crowd_attributes_prop(
                 number: 0,
             },
             PropertyValue::Name {
-                index: prop_type_name_idx,
+                index: names.none,
                 number: 0,
             },
         ),
@@ -6383,7 +6412,7 @@ fn build_crowd_attributes_prop(
                 number: 0,
             },
             PropertyValue::Name {
-                index: look_value,
+                index: names.none,
                 number: 0,
             },
         ),
@@ -6395,7 +6424,7 @@ fn build_crowd_attributes_prop(
                 number: 0,
             },
             PropertyValue::Name {
-                index: look_value,
+                index: names.none,
                 number: 0,
             },
         ));
@@ -8381,9 +8410,9 @@ mod tests {
             assert_eq!(
                 decode_name_name_map(umap, attrs.get("AttributesMap")),
                 vec![
-                    ("PropType".to_string(), expected_prop.to_string()),
-                    ("LookAtTrack".to_string(), "True".to_string()),
-                    ("LookAtStage".to_string(), "True".to_string()),
+                    ("PropType".to_string(), "None".to_string()),
+                    ("LookAtTrack".to_string(), "None".to_string()),
+                    ("LookAtStage".to_string(), "None".to_string()),
                 ]
             );
         }
@@ -10017,7 +10046,7 @@ mod tests {
                 sunset: 1.3,
                 night: 1.3,
             }),
-            overall_intensity_internal: Some(1.5),
+            overall_intensity_internal: Some(2.0),
             sky_light_color_multiplier: Some(DayPhaseWeatherLinearColorSpec {
                 foggy_additive: [0.0; 4],
                 cloudy_additive: [0.0; 4],
@@ -10028,8 +10057,9 @@ mod tests {
             }),
             lower_hemisphere_tint: Some([0.62, 0.50, 0.36, 1.0]),
             exposure_brightness_range: Some([-8.0, 3.8]),
-            global_gloominess: Some(0.0),
-            global_fogginess: Some(0.0),
+            global_gloominess: Some(0.45),
+            global_fogginess: Some(0.22),
+            time_of_day: Some(1200.0),
         }
     }
 
@@ -10057,11 +10087,15 @@ mod tests {
         );
         assert_eq!(
             fields.get("global_gloominess"),
-            Some(&PropertyValue::Float(0.0))
+            Some(&PropertyValue::Float(0.45))
         );
         assert_eq!(
             fields.get("global_fogginess"),
-            Some(&PropertyValue::Float(0.0))
+            Some(&PropertyValue::Float(0.22))
+        );
+        assert_eq!(
+            fields.get("global_day_time"),
+            Some(&PropertyValue::Float(1200.0))
         );
         let PropertyValue::Struct {
             fields: orig_fields,
@@ -10073,7 +10107,7 @@ mod tests {
         for (key, orig_val) in orig_fields {
             if !matches!(
                 key.as_str(),
-                "global_wetness" | "global_gloominess" | "global_fogginess"
+                "global_wetness" | "global_gloominess" | "global_fogginess" | "global_day_time"
             ) {
                 assert_eq!(
                     fields.get(key),
@@ -10151,13 +10185,16 @@ mod tests {
         let mut bad_aniso = spec.clone();
         bad_aniso.mie_anisotropy = Some(1.0);
         assert!(builder.patch_stage_atmosphere(&bad_aniso, &usmap).is_err());
-        let mut bad_internal = spec;
+        let mut bad_internal = spec.clone();
         bad_internal.overall_intensity_internal = Some(-0.5);
         assert!(
             builder
                 .patch_stage_atmosphere(&bad_internal, &usmap)
                 .is_err()
         );
+        let mut bad_tod = spec;
+        bad_tod.time_of_day = Some(2500.0);
+        assert!(builder.patch_stage_atmosphere(&bad_tod, &usmap).is_err());
         let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
     }
 
@@ -10184,7 +10221,11 @@ mod tests {
         );
         assert_eq!(
             sky_props.get("Overall Intensity Internal"),
-            Some(&PropertyValue::Double(1.5))
+            Some(&PropertyValue::Double(2.0))
+        );
+        assert_eq!(
+            sky_props.get("Time Of Day"),
+            Some(&PropertyValue::Double(1200.0))
         );
         assert_eq!(
             sky_props.get("Sky Light Lower Hemisphere Tint (Capture Based)"),
