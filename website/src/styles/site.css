@@ -1,0 +1,112 @@
+@font-face{font-family:Display;src:url('/fonts/display.woff2') format('woff2');font-display:swap}
+@font-face{font-family:DIN;src:url('/fonts/din.woff2') format('woff2');font-display:swap}
+@font-face{font-family:DIN;src:url('/fonts/din-semibold.woff2') format('woff2');font-weight:600 900;font-display:swap}
+@font-face{font-family:Plex;src:url('/fonts/mono.woff2') format('woff2');font-display:swap}
+:root {
+  color-scheme:light dark;
+  --ink:#181a1c; --paper:#f5f2ea;
+  --surface:light-dark(var(--paper),#202326); --well:light-dark(#e6e1d5,#16181a);
+  --text:light-dark(var(--ink),#eceae2); --muted:light-dark(#545557,#a3a9ae);
+  --yellow:light-dark(#f4bd18,#ebb91e); --red:light-dark(#c43126,#f06354);
+  --rule:2px solid light-dark(var(--ink),#393f46); --shadow:light-dark(var(--ink),#090a0b);
+  --display:Display, Impact, 'Arial Narrow', sans-serif;
+  --mono:Plex, monospace;
+  --width:1180px; --gutter:clamp(20px,5vw,86px);
+  font:18px/1.45 DIN, Arial, sans-serif;
+  background:var(--surface); color:var(--text);
+}
+:root[data-theme=light] { color-scheme:light }
+:root[data-theme=dark] { color-scheme:dark }
+* { box-sizing:border-box }
+body,h1,h2,h3,p,figure,ol { margin:0 }
+button,a { color:inherit; font:inherit; cursor:pointer; touch-action:manipulation }
+button { display:inline-flex; align-items:center; justify-content:center; padding:0; border:0; border-radius:0; background:none }
+a { text-underline-offset:3px }
+img,svg { display:block; flex:none }
+img { max-width:100%; height:auto }
+button:focus-visible,a:focus-visible { outline:3px solid #337adc; outline-offset:4px }
+::selection { color:var(--ink); background:var(--yellow) }
+.wrap { width:min(var(--width),100% - var(--gutter)*2); margin-inline:auto }
+header,footer { background:light-dark(var(--ink),#111315); color:var(--paper) }
+nav,nav a,footer a,footer .wrap { display:flex; align-items:center }
+nav { height:74px; gap:clamp(20px,3vw,46px) }
+nav a,footer a { text-decoration:none; text-transform:uppercase; font:19px/1 var(--display); letter-spacing:.025em; gap:10px }
+nav a:hover,footer a:hover { color:var(--yellow) }
+.brand { margin-right:auto; font-size:26px; letter-spacing:0 }
+.github { border-left:1px solid #696968; padding-left:clamp(20px,3vw,46px); height:28px }
+.github svg:first-child { width:21px }
+.github svg:last-child { width:15px; color:var(--yellow); margin-left:-5px }
+#headlight { flex:none; width:48px; height:40px; border:2px solid #61666a; color:light-dark(var(--paper),var(--yellow)); background:#111315; box-shadow:2px 2px #090a0b }
+#headlight:hover { border-color:currentColor }
+#headlight:active { transform:translate(2px,2px); box-shadow:none }
+#headlight .beams { transform-origin:12px 12px; transform:skewY(-18deg) translateY(-2px) }
+#headlight[aria-checked=true] .beams { transform:none }
+.tape { height:15px; border-block:2px solid var(--ink); background:repeating-linear-gradient(-45deg,var(--ink) 0 11px,var(--yellow) 11px 22px) }
+section:not(.hero) { padding-block:clamp(38px,4.2vw,66px); scroll-margin-top:10px }
+h1,h2,h3 { font:normal 1em/1 var(--display); text-transform:uppercase }
+h2 { font-size:clamp(34px,3.3vw,50px); display:flex; align-items:center; gap:15px; letter-spacing:-.012em }
+h2 svg { background:var(--yellow); color:var(--ink); border:2px solid var(--ink); width:.94em; height:.94em; padding:.15em; box-shadow:2px 2px var(--shadow) }
+h3 { font-size:clamp(24px,2vw,29px); margin:16px 0 9px }
+.band { border-block:var(--rule); background:var(--well) }
+.feature-list { display:grid; grid-template-columns:repeat(4,1fr); margin-top:38px; gap:0 28px }
+article { border-top:var(--rule); padding-top:22px }
+article svg { width:33px; height:33px; color:var(--red) }
+article p,.setup p,.setup li { max-width:54ch }
+.setup { display:grid; grid-template-columns: .95fr 1.15fr; align-items:center; gap:6% }
+.setup h2 { margin-bottom:22px }
+.setup ol { list-style:none; padding:0; counter-reset:step; margin:22px 0 }
+.setup li { counter-increment:step; display:block; position:relative; padding-left:44px; margin-block:13px }
+.setup li::before { content:counter(step,decimal-leading-zero); font:14px var(--mono); background:var(--text); color:var(--surface); position:absolute; left:0; top:1px; padding:3px 6px }
+.tip { color:var(--muted); font-size:16px }
+.setup figure { border:var(--rule); box-shadow:5px 5px var(--shadow); background:var(--ink) }
+:root[data-theme=dark] .setup img { content:url('/shots/app-dark.webp') }
+@media (prefers-color-scheme:dark) {
+  :root:not([data-theme]) .setup img { content:url('/shots/app-dark.webp') }
+}
+.setup figcaption { display:flex; justify-content:space-between; color:var(--paper); padding:10px 13px 6px; font:13px var(--mono); text-transform:uppercase }
+.setup figcaption span { color:var(--yellow) }
+footer .wrap { padding-block:32px; gap:20px; font-size:16px }
+footer p+p { color:#bdbdb7; margin-top:2px; font-size:14px }
+footer a { margin-left:auto; white-space:nowrap; font-size:17px }
+footer a svg { width:17px }
+@media (max-width:980px) {
+  .feature-list { grid-template-columns:repeat(2,1fr);row-gap:25px }
+  .setup { grid-template-columns:1fr; gap:28px }
+  .setup p,.setup li { max-width:none }
+  .setup figure { max-width:720px }
+  .github span,.github svg:last-child { display:none }
+}
+@media (max-width:720px) {
+  nav { height:62px; gap:18px }
+  nav a { font-size:16px }
+  .brand { font-size:21px; gap:6px }
+  .brand img { width:36px }
+  .github { padding-left:0; border:0 }
+  nav a[href='#features'] { display:none }
+  footer .wrap { flex-wrap:wrap }
+  footer div div { order:3 }
+}
+@media (max-width:540px) {
+  :root { font-size:17px }
+  nav a[href='#setup'] { display:none }
+  .feature-list { grid-template-columns:1fr; gap:20px; margin-top:25px }
+  article { padding-top:15px }
+  article svg { width:24px; height:24px; float:left; margin-right:12px }
+  article h3 { margin-top:0 }
+  .setup figcaption { font-size:11px }
+}
+@media (max-width:450px) {
+  nav { gap:12px }
+  .brand { font-size:18px }
+  .brand img { width:31px }
+  #headlight { width:42px; height:36px }
+  #headlight svg { width:28px }
+}
+@media (max-width:350px) {
+  nav { gap:9px }
+  .brand { font-size:17px }
+}
+@media (prefers-reduced-motion:no-preference) {
+  #headlight .beams { transition:transform .14s ease-out }
+}
+@media (prefers-reduced-motion:no-preference) { html { scroll-behavior:smooth } }

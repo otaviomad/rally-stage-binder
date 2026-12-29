@@ -26,6 +26,20 @@ impl DataTableRow {
     }
 }
 
+/// Typed row specification for an official ACR 0.7 `PacenoteSplineEntry` `UDataTable`
+/// (`DT_Pacenote<Stage>`): `SplineDistanceM`, `LengthM`, `TokenList.Tokens`, `LinkToNext`,
+/// `Description`, and optional `SavedLocation`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PacenoteEntry {
+    pub row_name: String,
+    pub spline_distance_m: f32,
+    pub length_m: f32,
+    pub tokens: Vec<String>,
+    pub link_to_next: bool,
+    pub description: String,
+    pub saved_location_cm: Option<[f64; 3]>,
+}
+
 /// Pure-Rust binary UE 5.6 `UDataTable` `.uasset`/`.uexp` reader & writer.
 /// Supports all 7 ACR menu `DataTable`s (`DT_Levels`, `DT_Tracks`, `DT_TracksVariants`,
 /// `DT_TracksLocations`, `DT_TracksLocationsLogos`, `DT_TracksLocationsBackgrounds`,
@@ -195,6 +209,59 @@ impl DataTableAsset {
         self.rows.len() != before
     }
 
+    /// Replace all rows in a `PacenoteSplineEntry` `DataTableAsset` with typed [`PacenoteEntry`]
+    /// rows, registering every row name and pacenote token `FName` in `NameMap` safely.
+    pub fn replace_pacenote_rows(&mut self, entries: &[PacenoteEntry]) {
+        self.rows.clear();
+        for entry in entries {
+            let _ = self.ensure_name(&entry.row_name);
+            let mut token_names = Vec::with_capacity(entry.tokens.len());
+            for tok in &entry.tokens {
+                let idx = self.ensure_name(tok);
+                token_names.push(PropertyValue::Name {
+                    index: idx,
+                    number: 0,
+                });
+            }
+            let mut token_list_fields = BTreeMap::new();
+            token_list_fields.insert("Tokens".to_string(), PropertyValue::Array(token_names));
+
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "SplineDistanceM".to_string(),
+                PropertyValue::Float(entry.spline_distance_m),
+            );
+            fields.insert("LengthM".to_string(), PropertyValue::Float(entry.length_m));
+            fields.insert(
+                "TokenList".to_string(),
+                PropertyValue::Struct {
+                    struct_type: "PacenoteTokenList".to_string(),
+                    fields: token_list_fields,
+                },
+            );
+            fields.insert(
+                "LinkToNext".to_string(),
+                if entry.link_to_next {
+                    PropertyValue::Bool(true)
+                } else {
+                    PropertyValue::Zero
+                },
+            );
+            fields.insert(
+                "Description".to_string(),
+                PropertyValue::Str(entry.description.clone()),
+            );
+            fields.insert(
+                "SavedLocation".to_string(),
+                match entry.saved_location_cm {
+                    Some(loc) => PropertyValue::Vector3(loc),
+                    None => PropertyValue::Zero,
+                },
+            );
+            self.rows.push(DataTableRow::new(&entry.row_name, fields));
+        }
+    }
+
     /// Serialize this `DataTableAsset` back to UE 5.6 cooked `.uasset` + `.uexp` bytes.
     pub fn to_bytes(&self, usmap: &Usmap) -> Result<(Vec<u8>, Vec<u8>)> {
         let mut header = self.header.clone();
@@ -360,6 +427,80 @@ mod tests {
         let reloaded = DataTableAsset::read_from_files(&dst, &usmap).unwrap();
         assert_eq!(reloaded.rows.len(), orig_count + 1);
         assert!(reloaded.row("WrcgCustomTestStage").is_some());
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+    }
+
+    #[test]
+    fn oracle_pacenote_datatable_byte_exact_roundtrip_and_synthesis() {
+        let root = workspace_root();
+        let usmap_path = root.join("bin/acr_stage.usmap");
+        if !usmap_path.is_file() {
+            return;
+        }
+        let usmap = Usmap::open(&usmap_path).unwrap();
+
+        let official_path = root.join(
+            "work/acr/native-compat/3522ae7b55456b98c3e858fcce36f9bb85b3c1517c6842c848b28afd9ca56bbc/legacy/acr/Content/Data/Pacenote/Tables/DT_PacenoteHafrenSouthForward.uasset",
+        );
+        if !official_path.is_file() {
+            return;
+        }
+        let orig_uexp = fs::read(official_path.with_extension("uexp")).unwrap();
+        let mut dt = DataTableAsset::read_from_files(&official_path, &usmap).unwrap();
+        assert_eq!(dt.row_struct_name, "PacenoteSplineEntry");
+        assert_eq!(dt.rows.len(), 84);
+        let (_rt_uasset, rt_uexp) = dt.to_bytes(&usmap).unwrap();
+        assert_eq!(
+            rt_uexp, orig_uexp,
+            "DT_PacenoteHafrenSouthForward must round-trip byte-for-byte"
+        );
+
+        // Synthesize new WRCG-translated pacenote rows & verify round-trip + package identity
+        dt.header.folder_name = "/Game/Data/Pacenote/Tables/DT_PacenoteSyntheticStage".to_string();
+        let obj_idx = dt.ensure_name("DT_PacenoteSyntheticStage");
+        dt.header.exports[0].object_name = (obj_idx, 0);
+        dt.replace_pacenote_rows(&[
+            PacenoteEntry {
+                row_name: "R0000".to_string(),
+                spline_distance_m: 60.0,
+                length_m: 35.0,
+                tokens: vec!["Right".to_string(), "Four".to_string()],
+                link_to_next: true,
+                description: "60 right 4 into".to_string(),
+                saved_location_cm: None,
+            },
+            PacenoteEntry {
+                row_name: "R0001".to_string(),
+                spline_distance_m: 120.0,
+                length_m: 50.0,
+                tokens: vec![
+                    "Left".to_string(),
+                    "Three".to_string(),
+                    "Tightens".to_string(),
+                ],
+                link_to_next: false,
+                description: "left 3 tightens".to_string(),
+                saved_location_cm: Some([12_000.0, -450.0, 220.0]),
+            },
+        ]);
+
+        let tmp = std::env::temp_dir().join("ue_asset_pacenote_test");
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+        let dst = tmp.join("acr/Content/Data/Pacenote/Tables/DT_PacenoteSyntheticStage.uasset");
+        dt.write_to_files(&dst, &usmap).unwrap();
+        verify_package_identity(&tmp, &dst).unwrap();
+
+        let reloaded = DataTableAsset::read_from_files(&dst, &usmap).unwrap();
+        assert_eq!(reloaded.row_struct_name, "PacenoteSplineEntry");
+        assert_eq!(reloaded.rows.len(), 2);
+        assert_eq!(
+            reloaded.rows[0].fields.get("SplineDistanceM"),
+            Some(&PropertyValue::Float(60.0))
+        );
+        assert_eq!(
+            reloaded.rows[1].fields.get("SavedLocation"),
+            Some(&PropertyValue::Vector3([12_000.0, -450.0, 220.0]))
+        );
         let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
     }
 }

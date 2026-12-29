@@ -304,9 +304,7 @@ impl IoStoreToc {
                 Ok(out)
             }
             "Oodle" => {
-                let decoder = oodle.ok_or_else(|| {
-                    anyhow::anyhow!("Block {index} is Oodle-compressed; supply OodleDecoder")
-                })?;
+                let decoder = oodle.copied().unwrap_or_default();
                 decoder.decompress(&buf, blk.uncompressed_size as usize)
             }
             other => bail!("Unsupported IoStore compression method '{other}' on block {index}"),

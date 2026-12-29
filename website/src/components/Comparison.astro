@@ -1,0 +1,145 @@
+---
+import Icon from './Icon.astro';
+const views = [
+  {id:'start', name:'Start', description:'the road past the yellow ADAC barriers at the start'},
+  {id:'junction', name:'Junction', description:'the turn marked with red and white chevrons'},
+];
+const sources = [
+  {id:'legacy', name:'Legacy', label:'Sando'},
+  {id:'binder', name:'Rally Stage Binder', label:'ACR'},
+  {id:'wrcg', name:'WRC Generations', label:'Native'},
+];
+---
+<section class="wrap" id="compare" aria-labelledby="compare-title">
+  <div class="section-bar">
+    <h2 id="compare-title"><Icon name="compare" />Stage comparison</h2>
+    <div class="locations" role="group" aria-label="Camera location">
+      <span class="stage"><i></i>Arena Panzerplatte</span>
+      <div class="switch">
+        {views.map(({name}, i) => <button aria-pressed={i===0}>{name}</button>)}
+      </div>
+    </div>
+  </div>
+  <div class="triptych">
+    {sources.map(({id,name,label}) => (
+      <button class:list={['source', id]} aria-label={`Enlarge ${name} (${label})`}>
+        <span class="bar">{name} <small>{label}</small></span>
+        {views.map(view => (
+          <img width="1380" height="920" hidden={view!==views[0]} fetchpriority={view===views[0]?'auto':'low'}
+            src={`./shots/${view.id}-${id}.webp`} alt={`${name}: ${view.description}, Arena Panzerplatte`} />
+        ))}
+        <span class="expand"><Icon name="expand" /></span>
+      </button>
+    ))}
+  </div>
+  <p>Same stage, different camera angles. Select a photo to take a closer look.</p>
+  <dialog aria-label="Compare photos of Arena Panzerplatte">
+    <div class="viewer">
+      <div class="viewer-head"><span>Arena Panzerplatte</span><button aria-label="Close photo"><Icon name="close" /></button></div>
+      <div class="photo" aria-live="polite"></div>
+      <div class="switch" role="group" aria-label="Choose a version">
+        {sources.map(({name}) => <button>{name}</button>)}
+      </div>
+    </div>
+  </dialog>
+</section>
+<script>
+  const dialog = document.querySelector<HTMLDialogElement>('#compare dialog')!;
+  const sources = [...document.querySelectorAll<HTMLButtonElement>('.source')];
+  const tabs = dialog.querySelectorAll<HTMLButtonElement>('.switch button');
+  const locations = document.querySelectorAll<HTMLButtonElement>('.locations button');
+  let location = 0;
+  let selected = 1;
+  locations.forEach((button, i) => button.addEventListener('click', () => {
+    location = i;
+    locations.forEach((b, j) => b.setAttribute('aria-pressed',String(i===j)));
+    sources.forEach(source => source.querySelectorAll('img').forEach((photo, j) => photo.hidden = i!==j));
+  }));
+  function showSource(index: number) {
+    selected = (index + sources.length) % sources.length;
+    const image = sources[selected].querySelectorAll('img')[location];
+    const enlarged = new Image(image.naturalWidth, image.naturalHeight);
+    enlarged.src = image.src;
+    enlarged.alt = image.alt;
+    enlarged.decoding = 'sync';
+    dialog.querySelector('.photo')!.replaceChildren(enlarged);
+    tabs.forEach((tab, i) => tab.setAttribute('aria-pressed',String(i===selected)));
+  }
+  sources.forEach((button, i) => button.addEventListener('click', () => {
+    showSource(i);
+    dialog.showModal();
+    tabs[i].focus();
+  }));
+  tabs.forEach((button, i) => button.addEventListener('click', () => showSource(i)));
+  dialog.querySelector('.viewer-head button')!.addEventListener('click', () => dialog.close());
+  dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener('keydown', event => {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault();
+      showSource(selected + (event.key === 'ArrowLeft' ? -1 : 1));
+      tabs[selected].focus();
+    }
+  });
+</script>
+<style>
+  .section-bar,.locations,.stage,.switch,.bar,.viewer-head { display:flex; align-items:center }
+  .section-bar,.viewer-head,.bar { justify-content:space-between }
+  .section-bar { margin-bottom:25px; gap:18px; flex-wrap:wrap }
+  .locations { gap:20px }
+  .stage { gap:10px; font:14px var(--mono); text-transform:uppercase }
+  .stage i { width:24px; height:16px; background:linear-gradient(black 33.3%,#d43626 33.3% 66.6%,#f4bd18 66.6%) }
+  .switch { border:var(--rule) }
+  .switch button { padding:9px 16px; text-transform:uppercase; font:18px/1.1 var(--display); letter-spacing:.015em; flex:1; white-space:nowrap; align-self:stretch }
+  .switch button+button { border-left:var(--rule) }
+  .switch button:hover { background:var(--well) }
+  .switch button[aria-pressed=true] { color:var(--surface); background:var(--text) }
+  .switch button:focus-visible { z-index:1 }
+  .triptych { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); border:var(--rule); box-shadow:4px 4px var(--shadow) }
+  .source { position:relative; display:block; background:var(--ink); color:var(--paper); min-width:0; cursor:zoom-in }
+  .source+.source { border-left:var(--rule) }
+  .source:focus-visible { z-index:1 }
+  .bar { padding:11px 16px; text-transform:uppercase; font:22px/1 var(--display); border-bottom:var(--rule) }
+  .bar small { font:12px var(--mono); letter-spacing:.06em }
+  .binder .bar { color:var(--ink); background:var(--yellow) }
+  .source img { width:100%; object-fit:cover; aspect-ratio:1.45 }
+  .source img[hidden] { display:none }
+  .expand { position:absolute; right:10px; bottom:10px; background:var(--ink); color:var(--paper); padding:6px }
+  .expand svg { width:19px;height:19px }
+  .source:hover .expand { background:var(--yellow); color:var(--ink) }
+  p { color:var(--muted); font-size:16px; margin-top:19px }
+  dialog { padding:0; border:var(--rule); color:var(--text); background:var(--surface); width:min(1200px,94vw,116dvh) }
+  dialog::backdrop { background:#101214ed }
+  .viewer-head { background:var(--ink); color:var(--paper); font:20px var(--display); text-transform:uppercase; padding-left:16px }
+  .viewer-head button { width:44px; height:44px }
+  .viewer-head button:hover { color:var(--yellow) }
+  .photo :global(img) { width:100%; height:auto; aspect-ratio:1.5; max-height:calc(95dvh - 106px); object-fit:contain; background:var(--ink) }
+  dialog .switch { border:0 }
+  dialog .switch button { padding:14px 4px }
+  dialog .switch button[aria-pressed=true] { color:var(--ink); background:var(--yellow) }
+  dialog button:focus-visible { outline-offset:-4px }
+  @media (max-width:980px) {
+    .bar { font-size:19px; padding:10px }
+    .locations { gap:14px }
+    .stage { font-size:12px }
+    .stage i { width:19px; height:13px }
+    .source img { aspect-ratio:1.1 }
+    .switch button { padding-inline:11px }
+  }
+  @media(max-width:810px) {
+    .locations { width:100%; justify-content:space-between }
+    .bar { flex-direction:column; gap:5px; align-items:start }
+    .bar small { font-size:11px }
+    .source img { aspect-ratio:.86 }
+    .expand { padding:4px; bottom:6px; right:6px }
+  }
+  @media(max-width:560px) {
+    .stage { font-size:11px; gap:6px }
+    .locations { gap:5px }
+    .switch button { font-size:16px; padding:10px 8px }
+    .triptych { grid-template-columns:1fr }
+    .bar { flex-direction:row; align-items:center; padding-inline:12px; font-size:20px }
+    .source+.source { border-left:0; border-top:var(--rule) }
+    .source img { aspect-ratio:2.2 }
+    dialog .switch button { padding:10px 3px; white-space:normal }
+  }
+</style>

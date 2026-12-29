@@ -306,7 +306,7 @@ const PLACES: &[(&[&str], PlaceInfo)] = &[
             dst: true,
             month: 2,
             day: 15,
-            weather_row: "Livigno",
+            weather_row: "Sweden",
         },
     ),
     (
@@ -318,7 +318,7 @@ const PLACES: &[(&[&str], PlaceInfo)] = &[
             dst: true,
             month: 2,
             day: 15,
-            weather_row: "Livigno",
+            weather_row: "Sweden",
         },
     ),
     (
@@ -330,7 +330,7 @@ const PLACES: &[(&[&str], PlaceInfo)] = &[
             dst: true,
             month: 2,
             day: 20,
-            weather_row: "Livigno",
+            weather_row: "Sweden",
         },
     ),
     (
@@ -376,6 +376,36 @@ pub fn place_for_location(location_folder: &str) -> PlaceInfo {
         .iter()
         .find(|(keys, _)| keys.contains(&location_folder))
         .map_or(DEFAULT_PLACE, |(_, info)| *info)
+}
+
+/// Canonical English country name for a WRCG location folder (e.g. `"SSS_DE_PANZERPLATTE"` ->
+/// `"Germany"`, `"GB_WALESGB"` -> `"United Kingdom"`). Returns `""` for unknown folders.
+#[must_use]
+pub fn country_for_location(location_folder: &str) -> &'static str {
+    match location_folder {
+        "ES2_SPAIN" | "ES_SPAIN" | "SSS_ES_MONTJUIC" => "Spain",
+        "MC_MONTECARLO" => "Monaco",
+        "HR_CROATIA" => "Croatia",
+        "JP_JAPAN" => "Japan",
+        "BE_YPRES" => "Belgium",
+        "DE_DEUTSCHLAND" | "SSS_DE_PANZERPLATTE" => "Germany",
+        "FR_FRANCECORSE" => "France",
+        "IT_SANREMO" | "IT_ITALIASARDEGNA" | "SSS_IT_ITTIRI" => "Italy",
+        "GB_WALESGB" => "United Kingdom",
+        "SSS_TK_MARMARIS" | "TK_TURKEY" => "Turkey",
+        "GR_ACROPOLIS" => "Greece",
+        "MX_MEXICO" | "SSS_MX_AUTODROMO_LEON" => "Mexico",
+        "PT2_PORTUGAL" | "SSS_PT_LOUSADA" => "Portugal",
+        "EE_ESTONIA" | "SSS_EE_TARTU" => "Estonia",
+        "KE_KENYA" | "SSS_KE_KASARANI" => "Kenya",
+        "FI_FINLAND" | "FI2_FINLAND" | "SSS_FI_HARJU" => "Finland",
+        "SE_SWEDEN" | "SE2_SWEDEN" => "Sweden",
+        "NO_NORWAY" => "Norway",
+        "CL_CHILE" => "Chile",
+        "AR_ARGENTINA" | "SSS_AR_FERNET_BRANCA" => "Argentina",
+        "NZ_NEWZEALAND" | "NZ_NEW_ZEALAND" => "New Zealand",
+        _ => "",
+    }
 }
 
 pub fn utc_offset(location_folder: &str, month: u32) -> i32 {

@@ -1,0 +1,163 @@
+---
+import Icon from './Icon.astro';
+interface Props { repo: string }
+const { repo } = Astro.props;
+const photos = [
+  { id: 'mexico', stage: 'Media Luna', code: 'MEX', country: 'Mexico', alt: 'A white rally car taking a gravel bend between the cliffs in Mexico' },
+  { id: 'japan', stage: 'Okazaki', code: 'JPN', country: 'Japan', alt: 'A rally car on a narrow village road beside a stone wall in Japan' },
+  { id: 'germany', stage: 'Arena Panzerplatte', code: 'DEU', country: 'Germany', alt: 'A rally car passing the spectator tents at Arena Panzerplatte' },
+];
+---
+<section class="hero" aria-label="Rally Stage Binder">
+  <div class="map" aria-hidden="true">
+    <svg viewBox="0 0 760 540" preserveAspectRatio="xMidYMid slice" fill="none" stroke="currentColor">
+      {Array.from({ length: 42 }, (_, i) => <path stroke-width={i % 5 === 0 ? 1.6 : 0.8} transform={`translate(${i*15-410} ${i*5-120})`} d="M480 -180 C480 20 318 32 358 114 S563 137 531 247 S392 319 427 403 S653 425 598 586 S406 651 455 788" />)}
+    </svg>
+  </div>
+  <div class="wrap">
+    <div class="intro">
+      <div class="plate" aria-hidden="true">WRCG <Icon name="right" /> ACR</div>
+      <h1>Rally Stage<br/>Binder<span class="livery" aria-hidden="true"></span></h1>
+      <p>Drive your favourite <strong>WRC Generations</strong> stages in <strong>Assetto Corsa Rally</strong>.</p>
+      <div class="download-block">
+        <a id="download" href={`https://github.com/${repo}/releases`} data-repo={repo} aria-describedby="availability">
+          <Icon name="download" /> Download for Windows
+        </a>
+        <small id="availability" aria-live="polite">Windows x64 &nbsp;/&nbsp; GitHub releases</small>
+      </div>
+    </div>
+  </div>
+  <div class="slideshow" role="group" aria-label="Converted stages in Assetto Corsa Rally">
+    <div class="photos" aria-live="polite">
+      {photos.map(({id, stage, code, country, alt}, i) => (
+        <figure hidden={i !== 0}>
+          <img width="1652" height="931" src={`./shots/${id}.webp`} fetchpriority={i === 0 ? 'high' : 'low'} alt={alt} />
+          <figcaption><span class={`flag ${id}`} aria-label={country}></span>{code}<span class="location">{stage}</span></figcaption>
+        </figure>
+      ))}
+    </div>
+    <div class="arrows">
+      <button aria-label="Previous stage photo"><Icon name="left" /></button>
+      <button aria-label="Next stage photo"><Icon name="right" /></button>
+    </div>
+  </div>
+</section>
+<dialog id="release-info" aria-labelledby="release-title">
+  <form method="dialog"><button aria-label="Close"><Icon name="close" /></button></form>
+  <h3 id="release-title">The first ZIP isn’t out yet.</h3>
+  <p>When it’s ready, this button will download the Windows build straight from GitHub.</p>
+</dialog>
+<script>
+  const slides = document.querySelectorAll<HTMLElement>('.photos figure');
+  let current = 0;
+  document.querySelectorAll('.arrows button').forEach((button, index) => {
+    button.addEventListener('click', () => {
+      slides[current].hidden = true;
+      current = (current + (index ? 1 : -1) + slides.length) % slides.length;
+      slides[current].hidden = false;
+    });
+  });
+
+  const link = document.querySelector<HTMLAnchorElement>('#download')!;
+  const status = document.querySelector<HTMLElement>('#availability')!;
+  const info = document.querySelector<HTMLDialogElement>('#release-info')!;
+  type Asset = { name: string; browser_download_url: string; state: string };
+  async function latestZip(repo: string) {
+    const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {signal: AbortSignal.timeout(6000)});
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error(`GitHub returned ${response.status}`);
+    const release: { tag_name: string; assets: Asset[] } = await response.json();
+    const archives = release.assets.filter(file => file.state === 'uploaded' && /\.zip$/i.test(file.name)
+      && !/(symbols|debug|source|linux|macos|arm64)/i.test(file.name));
+    const zip = archives.find(file => /win|x64|amd64/i.test(file.name)) ?? archives[0];
+    return zip && {url: zip.browser_download_url, version: release.tag_name};
+  }
+  const ready = latestZip(link.dataset.repo!).then(release => {
+    if (release) {
+      status.textContent = `Windows x64  /  ZIP  /  ${release.version}`;
+      link.href = release.url;
+    } else {
+      status.textContent = 'Windows x64  /  First ZIP coming soon';
+      link.href = '#release-info';
+      link.setAttribute('aria-haspopup','dialog');
+    }
+  }).catch(() => {
+    // The releases page remains usable if the API is offline or rate-limited.
+    status.textContent = 'Windows x64  /  See releases on GitHub';
+  });
+  link.addEventListener('click', async event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    await ready;
+    if (link.hash === '#release-info') info.showModal();
+    else location.assign(link.href);
+  });
+</script>
+<style>
+  .hero { position:relative; isolation:isolate; overflow:hidden; background:var(--surface) }
+  .map { position:absolute; inset:0 40% 0 0; color:light-dark(#b6ad97,#555d62); opacity:.34; z-index:-1; mask-image:linear-gradient(100deg,#000,transparent 30%,transparent 53%,#000 85%) }
+  .map svg { width:100%; height:100% }
+  .intro { padding-block:clamp(38px,3.8vw,60px); width:43% }
+  .plate { font:18px/1 var(--display); padding:4px 20px 4px 9px; display:inline-flex; align-items:center; gap:9px; color:var(--paper); background:linear-gradient(90deg,var(--ink) calc(100% - 10px),transparent 0),linear-gradient(var(--yellow) 50%,var(--red) 50%); border:var(--rule); vertical-align:top }
+  .plate svg { width:19px; height:18px; color:var(--yellow) }
+  h1 { width:max-content; transform:skewX(-6deg); margin:19px 0 20px 4px; font-size:min(7.85vw,104px); line-height:.89; letter-spacing:-.025em }
+  .livery { display:inline-block; transform:skewX(-17deg); height:.71em; width:.6em; margin-left:.26em; background:linear-gradient(to right,var(--red) 0 29%,transparent 29% 42%,var(--red) 42% 71%,transparent 71% 84%,var(--red) 84%) }
+  .intro p { max-width:32ch; font-size:clamp(20px,1.66vw,24px); line-height:1.28; text-wrap:pretty }
+  .download-block { margin-top:27px; width:fit-content }
+  #download { display:flex; color:var(--ink); background:var(--yellow); gap:17px; align-items:center; justify-content:center; padding:16px 25px; font:27px/1 var(--display); text-decoration:none; text-transform:uppercase; border:2px solid var(--ink); box-shadow:4px 4px var(--shadow) }
+  #download svg { width:25px; height:25px; stroke-width:2.4 }
+  #download:hover { background:#ffce30; box-shadow:6px 6px var(--shadow); transform:translate(-2px,-2px) }
+  #download:active { transform:translate(3px,3px); box-shadow:1px 1px var(--shadow) }
+  small { display:block; font:12px/1.3 var(--mono); color:var(--muted); margin-top:15px; white-space:pre-wrap }
+  .slideshow { --angle:clamp(74px,8vw,138px); --edge:max(var(--gutter), (100vw - var(--width))/2); position:absolute; inset:0 0 0 max(42%, 50% - 115px); clip-path:polygon(var(--angle) 0,100% 0,100% 100%,0 100%); background:var(--ink) }
+  .photos { position:absolute; inset:0 0 0 14px; clip-path:inherit }
+  .slideshow::before { content:''; position:absolute; inset:0 0 0 3px; background:var(--yellow); clip-path:inherit }
+  figure img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; object-position:45% 50% }
+  figcaption,.arrows { position:absolute; display:flex; bottom:26px; align-items:center; height:40px }
+  figcaption { right:calc(var(--edge) + 88px); color:var(--paper); background:var(--ink); padding:0 14px; gap:10px; text-transform:uppercase; font:14px var(--mono) }
+  .location { padding-left:12px; border-left:1px solid #777; font:18px/1 var(--display); letter-spacing:.025em }
+  .flag { width:23px; height:15px; display:inline-block }
+  .mexico { background:radial-gradient(circle,#9c7537 1.5px,transparent 2px),linear-gradient(90deg,#159862 33.3%,white 33.3% 66.6%,#da3930 66.6%) }
+  .japan { background:radial-gradient(circle,#c43126 4px,white 4.5px) }
+  .germany { background:linear-gradient(black 33.3%,#de3629 33.3% 66.6%,#f4bd18 66.6%) }
+  .arrows { right:var(--edge); gap:4px }
+  .arrows button { background:var(--ink); color:var(--paper); width:40px; height:40px }
+  .arrows button:hover { color:var(--ink); background:var(--yellow) }
+  #release-info { max-width:min(420px,90vw); color:var(--text); background:var(--surface); padding:26px; border:var(--rule); box-shadow:5px 5px var(--shadow); border-top:10px solid var(--yellow) }
+  #release-info h3 { margin:0 30px 12px 0 }
+  #release-info button { position:absolute; top:15px; right:15px; padding:5px }
+  #release-info::backdrop { background:#111315ba }
+  @media(min-width:1900px) {
+    figure img { object-position:45% 59% }
+    .arrows { right:var(--gutter) }
+    figcaption { right:calc(var(--gutter) + 88px) }
+  }
+  @media(max-width:980px) {
+    .slideshow { left:45% }
+    .intro { width:48% }
+    h1 { font-size:8.7vw }
+    #download { font-size:23px; padding:14px 19px }
+    small { font-size:11px }
+    .intro p { max-width:28ch }
+  }
+  @media(max-width:720px) {
+    .hero { display:flex; flex-direction:column }
+    .map { inset:0; mask-image:linear-gradient(90deg,transparent 10%,#000) }
+    .intro { width:100%; padding-block:31px 28px }
+    h1 { font-size:clamp(59px,16.9vw,88px); margin-block:14px 16px }
+    .plate { font-size:16px; padding-block:2px }
+    .intro p { max-width:32ch; font-size:19px }
+    .download-block { margin-top:21px }
+    #download { font-size:23px; padding:13px 18px }
+    small { margin-top:12px }
+    .slideshow { position:relative; inset:auto; clip-path:none; aspect-ratio:1.86; border-top:var(--rule); --edge:15px }
+    .photos { inset:0 }
+    figcaption,.arrows { bottom:14px }
+    figcaption { font-size:12px; padding:0 9px; gap:6px }
+    .location { font-size:16px; padding-left:8px }
+  }
+  @media(max-width:350px) {
+    #download { font-size:21px; gap:12px; padding-inline:14px }
+    small { font-size:10px }
+  }
+</style>

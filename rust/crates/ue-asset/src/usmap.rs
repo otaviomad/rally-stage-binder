@@ -164,6 +164,16 @@ impl Usmap {
         self.enum_index.get(name).map(|&i| &self.enums[i])
     }
 
+    /// Look up the integer value of a UE enum entry by either its full name
+    /// (e.g. `"EComponentMobility::Movable"`) or bare variant name (`"Movable"`).
+    pub fn enum_value(&self, enum_name: &str, entry_name: &str) -> Option<i64> {
+        let e = self.get_enum(enum_name)?;
+        e.entries.iter().find_map(|(val, name)| {
+            let bare = name.rsplit("::").next().unwrap_or(name.as_str());
+            (name == entry_name || bare == entry_name).then_some(*val)
+        })
+    }
+
     /// Flatten inheritance chain from root super down to `schema_name`, expanding static arrays
     /// (`array_dim > 1`), returning the exact ordered property list indexed by UE5 `FUnversionedHeader`.
     pub fn flattened_properties(&self, schema_name: &str) -> Vec<(String, u8, UsmapPropType)> {
@@ -182,8 +192,8 @@ impl Usmap {
                 break;
             }
         }
-        chain.reverse();
-
+        // UE 5.6 FUnversionedStructSchema walks Struct -> GetSuperStruct() (derived-first order),
+        // so slot 0 starts at the most-derived class and base-class properties follow.
         let mut out = Vec::new();
         for schema in chain {
             // Each schema contributes `prop_count` slots (including any array_dim expansions)

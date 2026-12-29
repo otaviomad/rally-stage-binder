@@ -13,6 +13,31 @@ pub const ACR_DIR_NAME: &str = "Assetto Corsa Rally";
 pub const STAGE_PREFIX: &str = "pakchunk99-WrcgZZStage";
 pub const MENU_STEM: &str = "pakchunk99-WrcgZZStageMenu_P";
 
+/// Default baked road-tile albedo resolution (`4096x4096` BC1 over a 128 m tile = 32 px/m).
+pub const DEFAULT_ROAD_TILE_RESOLUTION: u32 = 4096;
+pub const MIN_ROAD_TILE_RESOLUTION: u32 = 512;
+pub const MAX_ROAD_TILE_RESOLUTION: u32 = 4096;
+
+/// Normalize a requested road-tile albedo resolution to a power of two in `512..=4096`.
+#[must_use]
+pub fn normalize_road_tile_resolution(requested: u32) -> u32 {
+    if requested == 0 {
+        return DEFAULT_ROAD_TILE_RESOLUTION;
+    }
+    let clamped = requested.clamp(MIN_ROAD_TILE_RESOLUTION, MAX_ROAD_TILE_RESOLUTION);
+    if clamped.is_power_of_two() {
+        clamped
+    } else {
+        clamped.next_power_of_two().min(MAX_ROAD_TILE_RESOLUTION)
+    }
+}
+
+/// Resolve the effective road-tile resolution with CLI override precedence over stage config.
+#[must_use]
+pub fn resolve_road_tile_resolution(cli_override: Option<u32>, config_value: Option<u32>) -> u32 {
+    normalize_road_tile_resolution(cli_override.or(config_value).unwrap_or(0))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallsConfig {
     pub wrcg: PathBuf,
@@ -84,31 +109,6 @@ impl InstallsConfig {
             bail!("workers must be between 1 and 64 (got {})", self.workers);
         }
         Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PackConfig {
-    #[serde(rename = "_comment", skip_serializing_if = "Option::is_none")]
-    pub comment: Option<String>,
-    #[serde(default)]
-    pub stages: Vec<String>,
-}
-
-impl PackConfig {
-    pub fn load(root: &Path) -> Result<Self> {
-        let path = root.join("custom").join("pack.json");
-        if !path.is_file() {
-            return Ok(Self::default());
-        }
-        let text = fs::read_to_string(&path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        serde_json::from_str(&text).with_context(|| format!("Invalid JSON in {}", path.display()))
-    }
-
-    pub fn save(&self, root: &Path) -> Result<()> {
-        let path = root.join("custom").join("pack.json");
-        atomic_write_json(&path, self)
     }
 }
 
@@ -194,6 +194,9 @@ pub struct StageBuildConfig {
     pub road_roughness: Option<u32>,
     #[serde(default)]
     pub road_albedo: Option<f64>,
+    /// Baked road-tile albedo resolution (`512..=4096` power of two; default `4096`).
+    #[serde(default)]
+    pub road_tile_resolution: Option<u32>,
     #[serde(default)]
     pub pre_start_m: Option<f64>,
     #[serde(default)]
@@ -278,6 +281,11 @@ impl StageBuildConfig {
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("snow"))
     }
+
+    /// Effective baked road-tile albedo resolution (default `4096`, normalized to power of two).
+    pub fn resolved_road_tile_resolution(&self) -> u32 {
+        resolve_road_tile_resolution(None, self.road_tile_resolution)
+    }
 }
 
 /// Deep-merge JSON objects (mirroring `wr.py:_merge`).
@@ -327,5 +335,44 @@ impl StageStatus {
             Self::NotSupported => "Not supported",
             Self::NotExportedHere => "Not exported here",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_cfg(extra: &str) -> StageBuildConfig {
+        let json = format!(r#"{{"slug":"test","name":"Test","wrcg_level":"SSS_TEST"{extra}}}"#);
+        serde_json::from_str(&json).expect("valid stage config")
+    }
+
+    #[test]
+    fn road_tile_resolution_defaults_to_4096_and_reads_json_override() {
+        assert_eq!(
+            parse_cfg("").resolved_road_tile_resolution(),
+            4096,
+            "missing road_tile_resolution must default to 4096"
+        );
+        assert_eq!(
+            parse_cfg(r#","road_tile_resolution":2048"#).resolved_road_tile_resolution(),
+            2048
+        );
+        assert_eq!(
+            parse_cfg(r#","road_tile_resolution":1024"#).resolved_road_tile_resolution(),
+            1024
+        );
+    }
+
+    #[test]
+    fn road_tile_resolution_cli_override_takes_precedence_and_normalizes() {
+        assert_eq!(resolve_road_tile_resolution(Some(2048), Some(4096)), 2048);
+        assert_eq!(resolve_road_tile_resolution(Some(1024), None), 1024);
+        assert_eq!(resolve_road_tile_resolution(None, Some(2048)), 2048);
+        assert_eq!(resolve_road_tile_resolution(None, None), 4096);
+        assert_eq!(normalize_road_tile_resolution(256), 512);
+        assert_eq!(normalize_road_tile_resolution(8192), 4096);
+        assert_eq!(normalize_road_tile_resolution(0), 4096);
+        assert_eq!(normalize_road_tile_resolution(3000), 4096);
     }
 }

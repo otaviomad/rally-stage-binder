@@ -1,0 +1,124 @@
+---
+import { siGithub } from 'simple-icons';
+import Hero from '../components/Hero.astro';
+import Comparison from '../components/Comparison.astro';
+import Icon from '../components/Icon.astro';
+import '../styles/site.css';
+
+const repo = 'otaviomad/rally-stage-binder';
+const github = `https://github.com/${repo}`;
+const features = [
+  { icon: 'road', title: 'Road edges', text: 'Look where the tarmac meets the grass. Binder shapes the verge to fit the road and matches up the surfaces where two roads meet.' },
+  { icon: 'flag', title: 'A clear run to the start', text: 'Binder checks the run-up and the route for parked cars and crowd barriers in your way. If it removes one, the collision goes with it.' },
+  { icon: 'swap', title: 'Run it backwards', text: 'If a stage has a reverse route, you get both directions by default. Each has its own start, finish and run-up. You can pick just one in the queue.' },
+  { icon: 'layers', title: 'One stage at a time', text: 'Sando’s original tool put your picks in one pack. Binder gives each stage its own files. Add another rally without rebuilding the ones you already drive.' },
+] as const;
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Rally Stage Binder | WRC Generations to Assetto Corsa Rally</title>
+    <meta name="description" content="Convert stages from your own copy of WRC Generations for offline driving in Assetto Corsa Rally. Compare the roads and get the Windows tool." />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#181a1c" />
+    <script is:inline>
+      // Apply a saved override before the browser paints the page.
+      try {
+        const theme = localStorage.getItem('rsb-theme');
+        if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+      } catch {
+        // With storage disabled the page starts in the device theme.
+      }
+    </script>
+    <link rel="icon" href="./binder.svg" type="image/svg+xml" />
+    <link rel="preload" href="./fonts/display.woff2" as="font" type="font/woff2" crossorigin />
+  </head>
+  <body>
+    <header id="top">
+      <nav class="wrap" aria-label="Main">
+        <a href="#top" class="brand"><img src="./binder.svg" alt="" width="48" height="48" />Rally Stage Binder</a>
+        <a href="#compare">Compare</a>
+        <a href="#features">Features</a>
+        <a href="#setup">Setup</a>
+        <a class="github" href={github} aria-label="GitHub repository"><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d={siGithub.path} /></svg><span>GitHub</span><Icon name="external" /></a>
+        <button id="headlight" type="button" aria-label="Dark mode" role="switch">
+          <svg aria-hidden="true" width="32" height="24" viewBox="0 0 32 24" fill="none" stroke="currentColor" stroke-width="2.3">
+            <path d="M17 3Q13 12 17 21C24 21 30 18 30 12S24 3 17 3Z" />
+            <path class="beams" d="M2 4.5H12M2 9.5H11M2 14.5H11M2 19.5H12" />
+          </svg>
+        </button>
+      </nav>
+    </header>
+    <main>
+      <Hero repo={repo} />
+      <div class="tape" aria-hidden="true"></div>
+      <Comparison />
+      <section id="features" class="band">
+        <div class="wrap">
+          <h2><Icon name="spanner" />What’s different?</h2>
+          <div class="feature-list">
+            {features.map(({icon,title,text}) => (
+              <article>
+                <Icon name={icon} />
+                <h3>{title}</h3>
+                <p>{text}</p>
+              </article>
+            ))}
+          </div>
+        </div>
+      </section>
+      <section class="wrap setup" id="setup">
+        <div>
+          <h2><Icon name="start" />First run</h2>
+          <p>You’ll need Windows x64 and your own Steam copies of both games. Binder converts the stages on your PC. There are no game files in the ZIP.</p>
+          <ol>
+            <li>Extract the ZIP and open <strong>Start.cmd</strong>. If Binder can’t find a game, point it to the folder in Settings.</li>
+            <li>Pick a stage and hit <strong>Convert</strong>, or use the plus buttons to queue a few. Check the directions before you export.</li>
+            <li>Close Assetto Corsa Rally for installation. Next time you open it, pick your stage from the menu and drive offline.</li>
+          </ol>
+          <p class="tip">Just testing a build? Untick installation in the export window. Your game stays as it is.</p>
+        </div>
+        <figure>
+          <img width="1200" height="750" loading="lazy" src="./shots/app.webp" alt="Rally Stage Binder with two Spanish stages in the queue and both directions selected" />
+          <figcaption>Riudecanyes &amp; Savallà <span>02 in queue</span></figcaption>
+        </figure>
+      </section>
+    </main>
+    <footer>
+      <div class="wrap">
+        <img src="./binder.svg" width="48" height="48" alt="" />
+        <div>
+          <p>Credit to Sando for the original Rally Stage Export Tool and to Albert Palahi for Stage Studio. Binder builds on their work.</p>
+          <p>Unofficial community project. Not affiliated with KT Racing, Kunos Simulazioni or the WRC.</p>
+        </div>
+        <a href="#top">Back to top <Icon name="up" /></a>
+      </div>
+    </footer>
+    <script>
+      const root = document.documentElement;
+      const system = matchMedia('(prefers-color-scheme: dark)');
+      const headlight = document.querySelector<HTMLButtonElement>('#headlight')!;
+      function updateHeadlight() {
+        const dark = root.dataset.theme ? root.dataset.theme === 'dark' : system.matches;
+        headlight.setAttribute('aria-checked', String(dark));
+        headlight.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
+      }
+      headlight.addEventListener('click', () => {
+        const dark = headlight.getAttribute('aria-checked') !== 'true';
+        if (dark === system.matches) delete root.dataset.theme;
+        else root.dataset.theme = dark ? 'dark' : 'light';
+        updateHeadlight();
+        try {
+          if (root.dataset.theme) localStorage.setItem('rsb-theme', root.dataset.theme);
+          else localStorage.removeItem('rsb-theme');
+        } catch {
+          // The switch still works for this page when storage is blocked.
+        }
+      });
+      system.addEventListener('change', updateHeadlight);
+      updateHeadlight();
+    </script>
+  </body>
+</html>

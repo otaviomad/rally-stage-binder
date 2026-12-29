@@ -1,3 +1,4 @@
+use crate::queue::Outcome;
 use crate::state::now_hms;
 use acr_builder::{
     ExportOptions, MaintenanceReport, check_installed, repair_installed, rollback_repair,
@@ -11,12 +12,12 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
-pub enum JobRequest {
-    ExportStage {
-        slug: String,
-        display_name: String,
+pub(crate) enum JobRequest {
+    Export {
+        items: Vec<(String, String)>,
         workers: usize,
         install: bool,
+        keep_wrcg: bool,
     },
     CheckInstalled {
         acr: PathBuf,
@@ -37,46 +38,52 @@ pub enum JobRequest {
 }
 
 impl JobRequest {
-    pub fn initial_phase(&self) -> String {
+    pub(crate) fn initial_phase(&self) -> String {
         match self {
-            Self::ExportStage { display_name, .. } => {
-                format!("Exporting {display_name}…")
-            }
-            Self::CheckInstalled { .. } => "Checking installed maps…".into(),
-            Self::PreviewRepairs { .. } => "Previewing available repairs…".into(),
-            Self::RepairInstalled { .. } => "Repairing installed maps…".into(),
-            Self::RollbackRepair { repair_id, .. } => {
-                format!("Rolling back {repair_id}…")
-            }
+            Self::Export { .. } => "Preparing export".into(),
+            Self::CheckInstalled { .. } => "Checking installed maps".into(),
+            Self::PreviewRepairs { .. } => "Previewing available repairs".into(),
+            Self::RepairInstalled { .. } => "Repairing installed maps".into(),
+            Self::RollbackRepair { repair_id, .. } => format!("Rolling back {repair_id}"),
         }
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum JobEvent {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobOutcome {
+    Succeeded,
+    NeedsAttention,
+    Failed,
+}
+
+#[derive(Debug)]
+pub(crate) enum JobEvent {
     Log(String),
     Phase(String),
+    Variant {
+        slug: String,
+        outcome: Outcome,
+    },
     Report(MaintenanceReport),
     Finished {
-        ok: bool,
-        attention: bool,
+        outcome: JobOutcome,
         message: String,
     },
 }
 
-pub struct RunningJob {
-    pub rx: Receiver<JobEvent>,
-    pub log_file: Option<PathBuf>,
+pub(crate) struct RunningJob {
+    pub(crate) rx: Receiver<JobEvent>,
+    pub(crate) log_file: Option<PathBuf>,
 }
 
-pub fn spawn_job(root: PathBuf, req: JobRequest) -> RunningJob {
+pub(crate) fn spawn_job(root: PathBuf, req: JobRequest) -> RunningJob {
     let (tx, rx) = mpsc::channel();
     let log_file = create_log_file(&root);
     let log_file_thread = log_file.clone();
 
     thread::spawn(move || {
         let log = |line: &str| {
-            let stamped = format!("[{}] {}", now_hms(), line);
+            let stamped = format!("[{}] {line}", now_hms());
             if let Some(ref p) = log_file_thread
                 && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p)
             {
@@ -96,163 +103,188 @@ fn create_log_file(root: &Path) -> Option<PathBuf> {
     fs::create_dir_all(&logs).ok()?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     Some(logs.join(format!("stagestudio_rust_{stamp}.log")))
 }
 
-fn run_job_body(
-    root: &Path,
-    req: &JobRequest,
-    tx: &Sender<JobEvent>,
-    log: &impl Fn(&str),
-) {
+fn run_job_body(root: &Path, req: &JobRequest, tx: &Sender<JobEvent>, log: &impl Fn(&str)) {
     match req {
-        JobRequest::ExportStage {
-            slug,
-            display_name,
+        JobRequest::Export {
+            items,
             workers,
             install,
+            keep_wrcg,
         } => {
-            log(&format!(
-                "Starting pure-Rust export for '{display_name}' (slug={slug}, workers={workers}, install={install})"
-            ));
-            let _ = tx.send(JobEvent::Phase(format!(
-                "Exporting {display_name} ({workers} workers)…"
-            )));
-            let opts = ExportOptions {
-                slug: slug.clone(),
-                workers: *workers,
-                install: *install,
-                keep_wrcg: false,
-            };
-            match run_stage_export(root, &opts) {
-                Ok(summary) => {
-                    if let Ok(pretty) = serde_json::to_string_pretty(&summary) {
-                        for line in pretty.lines() {
-                            log(line);
-                        }
-                    }
-                    let msg = if *install {
-                        format!("Export completed and installed: {display_name}.")
-                    } else {
-                        format!("Export completed (not installed): {display_name}.")
-                    };
-                    log(&msg);
-                    let _ = tx.send(JobEvent::Finished {
-                        ok: true,
-                        attention: false,
-                        message: msg,
-                    });
-                }
-                Err(e) => {
-                    let msg = format!("Export failed for {display_name}: {e:#}");
-                    log(&format!("ERROR: {msg}"));
-                    let _ = tx.send(JobEvent::Finished {
-                        ok: false,
-                        attention: false,
-                        message: msg,
-                    });
-                }
-            }
+            run_export_job(root, items, *workers, *install, *keep_wrcg, tx, log);
         }
-
-        JobRequest::CheckInstalled { acr, profile } => {
-            log(&format!(
-                "Checking installed maps in {} against ACR {}",
-                profile.display(),
-                acr.display()
-            ));
-            match check_installed(root, acr, profile) {
-                Ok(report) => emit_report("Installed map check", report, tx, log),
-                Err(e) => {
-                    let msg = format!("Installed map check failed: {e:#}");
-                    log(&format!("ERROR: {msg}"));
-                    let _ = tx.send(JobEvent::Finished {
-                        ok: false,
-                        attention: false,
-                        message: msg,
-                    });
-                }
-            }
-        }
-
+        JobRequest::CheckInstalled { acr, profile } => run_check_job(root, acr, profile, tx, log),
         JobRequest::PreviewRepairs { acr, profile } => {
-            log(&format!(
-                "Previewing repairs (dry-run) in {}",
-                profile.display()
-            ));
-            match repair_installed(root, acr, profile, false) {
-                Ok(report) => emit_report("Repair preview", report, tx, log),
-                Err(e) => {
-                    let msg = format!("Repair preview failed: {e:#}");
-                    log(&format!("ERROR: {msg}"));
-                    let _ = tx.send(JobEvent::Finished {
-                        ok: false,
-                        attention: false,
-                        message: msg,
-                    });
-                }
-            }
+            run_repair_job(root, acr, profile, false, tx, log);
         }
-
         JobRequest::RepairInstalled { acr, profile } => {
-            log(&format!(
-                "Applying lossless journaled repairs in {}",
-                profile.display()
-            ));
-            let _ = tx.send(JobEvent::Phase(
-                "Applying journaled repairs (waiting if ACR is running)…".into(),
-            ));
-            match repair_installed(root, acr, profile, true) {
-                Ok(report) => emit_report("Installed map repair", report, tx, log),
-                Err(e) => {
-                    let msg = format!("Installed map repair failed: {e:#}");
-                    log(&format!("ERROR: {msg}"));
-                    let _ = tx.send(JobEvent::Finished {
-                        ok: false,
-                        attention: false,
-                        message: msg,
-                    });
-                }
-            }
+            run_repair_job(root, acr, profile, true, tx, log);
         }
-
         JobRequest::RollbackRepair { profile, repair_id } => {
-            log(&format!(
-                "Rolling back repair journal {repair_id} in {}",
-                profile.display()
-            ));
-            match rollback_repair(profile, repair_id) {
-                Ok(()) => {
-                    let msg = format!("Successfully rolled back {repair_id}.");
-                    log(&msg);
-                    let _ = tx.send(JobEvent::Finished {
-                        ok: true,
-                        attention: false,
-                        message: msg,
-                    });
-                }
-                Err(e) => {
-                    let msg = format!("Rollback failed for {repair_id}: {e:#}");
-                    log(&format!("ERROR: {msg}"));
-                    let _ = tx.send(JobEvent::Finished {
-                        ok: false,
-                        attention: false,
-                        message: msg,
-                    });
-                }
-            }
+            run_rollback_job(profile, repair_id, tx, log);
         }
     }
 }
 
-fn emit_report(
-    title: &str,
-    report: MaintenanceReport,
+fn run_export_job(
+    root: &Path,
+    items: &[(String, String)],
+    workers: usize,
+    install: bool,
+    keep_wrcg: bool,
     tx: &Sender<JobEvent>,
     log: &impl Fn(&str),
 ) {
+    let mut failed = 0;
+    for (i, (slug, name)) in items.iter().enumerate() {
+        let phase = format!("Converting {name} | {} of {}", i + 1, items.len());
+        log(&phase);
+        let _ = tx.send(JobEvent::Phase(phase));
+        let _ = tx.send(JobEvent::Variant {
+            slug: slug.clone(),
+            outcome: Outcome::Running,
+        });
+        let options = ExportOptions {
+            slug: slug.clone(),
+            workers,
+            install,
+            keep_wrcg,
+            road_tile_resolution: None,
+        };
+        let outcome = match run_stage_export(root, &options) {
+            Ok(s) => {
+                let metrics = format!(
+                    "{:.1} s | {} terrain tiles | {} cells | {} textures | {} mips | {} reflections | {} colliders | {} grass groups | {} crowds | {} chunks",
+                    s.elapsed_secs,
+                    s.terrain_tiles,
+                    s.wp_cells,
+                    s.pbr_orm_textures,
+                    s.svt_mips,
+                    s.reflection_captures,
+                    s.simple_colliders,
+                    s.grass_containers,
+                    s.crowd_spawners,
+                    s.iostore_chunks
+                );
+                log(&format!("{name}: {metrics}"));
+                Outcome::Success(metrics)
+            }
+            Err(error) => {
+                failed += 1;
+                log(&format!("ERROR: {name}: {error:#}"));
+                Outcome::Failed(format!("{error:#}"))
+            }
+        };
+        let _ = tx.send(JobEvent::Variant {
+            slug: slug.clone(),
+            outcome,
+        });
+    }
+    let outcome = if failed == 0 {
+        JobOutcome::Succeeded
+    } else if failed == items.len() {
+        JobOutcome::Failed
+    } else {
+        JobOutcome::NeedsAttention
+    };
+    let verb = if install { "installed" } else { "built" };
+    let message = format!("{} {verb} | {failed} failed", items.len() - failed);
+    log(&message);
+    let _ = tx.send(JobEvent::Finished { outcome, message });
+}
+
+fn run_check_job(
+    root: &Path,
+    acr: &Path,
+    profile: &Path,
+    tx: &Sender<JobEvent>,
+    log: &impl Fn(&str),
+) {
+    log(&format!(
+        "Checking installed maps in {} against ACR {}",
+        profile.display(),
+        acr.display()
+    ));
+    match check_installed(root, acr, profile) {
+        Ok(report) => emit_report("Installed map check", report, tx, log),
+        Err(e) => {
+            let msg = format!("Installed map check failed: {e:#}");
+            log(&format!("ERROR: {msg}"));
+            let _ = tx.send(JobEvent::Finished {
+                outcome: JobOutcome::Failed,
+                message: msg,
+            });
+        }
+    }
+}
+
+fn run_repair_job(
+    root: &Path,
+    acr: &Path,
+    profile: &Path,
+    apply: bool,
+    tx: &Sender<JobEvent>,
+    log: &impl Fn(&str),
+) {
+    let title = if apply {
+        log(&format!(
+            "Applying lossless journaled repairs in {}",
+            profile.display()
+        ));
+        let _ = tx.send(JobEvent::Phase(
+            "Applying journaled repairs (waiting if ACR is running)".into(),
+        ));
+        "Installed map repair"
+    } else {
+        log(&format!(
+            "Previewing repairs (dry-run) in {}",
+            profile.display()
+        ));
+        "Repair preview"
+    };
+    match repair_installed(root, acr, profile, apply) {
+        Ok(report) => emit_report(title, report, tx, log),
+        Err(e) => {
+            let msg = format!("{title} failed: {e:#}");
+            log(&format!("ERROR: {msg}"));
+            let _ = tx.send(JobEvent::Finished {
+                outcome: JobOutcome::Failed,
+                message: msg,
+            });
+        }
+    }
+}
+
+fn run_rollback_job(profile: &Path, repair_id: &str, tx: &Sender<JobEvent>, log: &impl Fn(&str)) {
+    log(&format!(
+        "Rolling back repair journal {repair_id} in {}",
+        profile.display()
+    ));
+    match rollback_repair(profile, repair_id) {
+        Ok(()) => {
+            let msg = format!("Successfully rolled back {repair_id}.");
+            log(&msg);
+            let _ = tx.send(JobEvent::Finished {
+                outcome: JobOutcome::Succeeded,
+                message: msg,
+            });
+        }
+        Err(e) => {
+            let msg = format!("Rollback failed for {repair_id}: {e:#}");
+            log(&format!("ERROR: {msg}"));
+            let _ = tx.send(JobEvent::Finished {
+                outcome: JobOutcome::Failed,
+                message: msg,
+            });
+        }
+    }
+}
+
+fn emit_report(title: &str, report: MaintenanceReport, tx: &Sender<JobEvent>, log: &impl Fn(&str)) {
     if let Ok(pretty) = serde_json::to_string_pretty(&report) {
         for line in pretty.lines() {
             log(line);
@@ -268,8 +300,11 @@ fn emit_report(
     );
     let _ = tx.send(JobEvent::Report(report));
     let _ = tx.send(JobEvent::Finished {
-        ok: true,
-        attention: exit_code != 0,
+        outcome: if exit_code == 0 {
+            JobOutcome::Succeeded
+        } else {
+            JobOutcome::NeedsAttention
+        },
         message: msg,
     });
 }

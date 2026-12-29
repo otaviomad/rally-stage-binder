@@ -12,6 +12,40 @@ pub struct ReplayCamera {
     pub focal_length_mm: f64,
 }
 
+/// Stamp tree trunk/canopy and large prop world AABBs (`(min_m, max_m)`) into a 2 m occlusion
+/// heightfield so [`plan_replay_cameras`] avoids placing cameras inside roadside trees or
+/// behind buildings/barriers.
+pub fn stamp_obstacles_into_occlusion_grid(
+    occlusion_grid: &mut [f32],
+    grid_w: usize,
+    grid_h: usize,
+    origin_xy: [f64; 2],
+    cell_m: f64,
+    obstacles_aabb_m: &[([f64; 3], [f64; 3])],
+) {
+    if cell_m <= 0.0 || occlusion_grid.len() < grid_w * grid_h {
+        return;
+    }
+    for &(min_m, max_m) in obstacles_aabb_m {
+        if !min_m[2].is_finite() || !max_m[2].is_finite() || max_m[2] <= min_m[2] {
+            continue;
+        }
+        let gx0 = ((min_m[0] - origin_xy[0]) / cell_m).floor() as isize;
+        let gx1 = ((max_m[0] - origin_xy[0]) / cell_m).ceil() as isize;
+        let gy0 = ((min_m[1] - origin_xy[1]) / cell_m).floor() as isize;
+        let gy1 = ((max_m[1] - origin_xy[1]) / cell_m).ceil() as isize;
+        let z_top = max_m[2] as f32;
+        for gy in gy0.max(0)..=gy1.min(grid_h as isize - 1) {
+            for gx in gx0.max(0)..=gx1.min(grid_w as isize - 1) {
+                let idx = (gy as usize) * grid_w + (gx as usize);
+                if z_top > occlusion_grid[idx] {
+                    occlusion_grid[idx] = z_top;
+                }
+            }
+        }
+    }
+}
+
 /// Fast pure-Rust replay TV camera planner (port of `wr_cameras.py`):
 /// Evaluates line-of-sight runs (20..110 m) against an occlusion heightfield in parallel with Rayon.
 pub fn plan_replay_cameras(
@@ -57,10 +91,15 @@ pub fn plan_replay_cameras(
             let dir = (next - prev).truncate().normalize_or(glam::DVec2::X);
             let right = glam::DVec2::new(dir.y, -dir.x);
             let base = route[i].pos;
-            [-1.0f64, 1.0f64].into_iter().map(move |side| {
+            [-1.0f64, 1.0f64].into_iter().filter_map(move |side| {
                 let xy = base.truncate() + right * (side * 6.5);
-                let z = sample_occ(xy.x, xy.y).max(base.z) + 2.8;
-                (i, DVec3::new(xy.x, xy.y, z))
+                let occ = sample_occ(xy.x, xy.y);
+                // Reject candidate sites sitting inside tall stamped tree canopies or buildings.
+                if occ > base.z + 3.2 {
+                    return None;
+                }
+                let z = occ.max(base.z) + 2.8;
+                Some((i, DVec3::new(xy.x, xy.y, z)))
             })
         })
         .collect();
@@ -117,4 +156,37 @@ pub fn plan_replay_cameras(
         cursor = next_end;
     }
     cameras
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamped_tree_obstacle_blocks_camera_side_and_keeps_clear_sightline() {
+        let route: Vec<RoutePoint> = (0..=40)
+            .map(|i| RoutePoint {
+                s_m: f64::from(i) * 2.0,
+                pos: DVec3::new(f64::from(i) * 2.0, 0.0, 0.0),
+            })
+            .collect();
+        let (w, h) = (64usize, 64usize);
+        let origin = [-20.0, -64.0];
+        let mut grid = vec![0.0f32; w * h];
+        // Stamp a dense 10 m tree wall along the right side (`y = -10..-4 m`) so cameras pick the clear left side (`y > 0`).
+        stamp_obstacles_into_occlusion_grid(
+            &mut grid,
+            w,
+            h,
+            origin,
+            2.0,
+            &[([-4.0, -10.0, 0.0], [90.0, -4.0, 10.0])],
+        );
+        let cams = plan_replay_cameras(&route, &grid, w, h, origin, 2.0);
+        assert!(!cams.is_empty());
+        assert!(
+            cams.iter().all(|c| c.pos_m[1] > 0.0),
+            "all cameras must avoid the stamped right-side tree wall: {cams:?}"
+        );
+    }
 }

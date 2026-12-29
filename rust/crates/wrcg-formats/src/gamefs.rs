@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::PathBuf;
 
+use crate::pkg::PkgCollection;
 use crate::values::resolve_data_uri;
 
 /// Virtual filesystem abstraction over WRC Generations install (`WIN32/PKG/CHUNK_*`, loose files)
@@ -70,6 +71,35 @@ impl WrcgFs {
         }
         pkgs.sort();
         Ok(pkgs)
+    }
+
+    /// Open a [`PkgCollection`] over `<install_root>/WIN32/PKG` when the WRCG install is present.
+    pub fn open_pkg_collection(&self) -> Result<PkgCollection> {
+        let pkg_root = self.install_root.join("WIN32").join("PKG");
+        if !pkg_root.is_dir() {
+            bail!("WRCG PKG directory not found: {}", pkg_root.display());
+        }
+        PkgCollection::open_dir(pkg_root)
+    }
+
+    /// Read bytes from local cache or loose install first, falling back seamlessly to `pkgs`.
+    pub fn read_bytes_with_pkg(
+        &self,
+        uri_or_rel: &str,
+        pkgs: Option<&PkgCollection>,
+    ) -> Result<Vec<u8>> {
+        if let Some(path) = self.resolve(uri_or_rel) {
+            return fs::read(&path).with_context(|| format!("Failed to read {}", path.display()));
+        }
+        if let Some(collection) = pkgs {
+            return collection.extract(uri_or_rel);
+        }
+        bail!(
+            "WRCG asset '{}' not found in cache ({}) or install ({})",
+            uri_or_rel,
+            self.cache_root.display(),
+            self.install_root.display()
+        )
     }
 
     /// Validate that a level's required extracted payloads (`.PLM`/`.PRM`/`.PRO`/`.GIS`) are non-empty.

@@ -103,6 +103,59 @@ impl PrmMaterial {
         self.structure_map()
     }
 
+    /// True when this `.PRM` material uses the multi-layer `PROCEDURALROAD.PMA` shader, where
+    /// `Tiling` (`0.10`) is a world-space scale for `MaterialWorldMap` while `uv0` is road-space.
+    #[must_use]
+    pub fn is_procedural_road(&self) -> bool {
+        self.shader.to_ascii_uppercase().contains("PROCEDURALROAD")
+    }
+
+    /// World-space diffuse texture (`MaterialWorldMap`) used as the macro/base asphalt or gravel
+    /// layer on `PROCEDURALROAD.PMA` materials.
+    #[must_use]
+    pub fn world_diffuse_map(&self) -> Option<&str> {
+        self.str_prop("MaterialWorldMap")
+    }
+
+    /// World-space normal texture (`NormalWorldMap`).
+    #[must_use]
+    pub fn world_normal_map(&self) -> Option<&str> {
+        self.str_prop("NormalWorldMap")
+    }
+
+    /// World-space `_IOR` texture (`MaterialIORWorldMap`).
+    #[must_use]
+    pub fn world_ior_map(&self) -> Option<&str> {
+        self.str_prop("MaterialIORWorldMap")
+    }
+
+    /// Road-space diffuse texture (`MaterialMap1` / `MaterialMap2`) used with `uv0` on procedural roads.
+    #[must_use]
+    pub fn road_space_diffuse_map(&self) -> Option<&str> {
+        self.str_prop("MaterialMap1")
+            .or_else(|| self.str_prop("MaterialMap2"))
+    }
+
+    /// Road-space normal texture (`NormalMap1` / `NormalMap2`).
+    #[must_use]
+    pub fn road_space_normal_map(&self) -> Option<&str> {
+        self.str_prop("NormalMap1")
+            .or_else(|| self.str_prop("NormalMap2"))
+    }
+
+    /// Road-space `_IOR` texture (`MaterialIORMap1` / `MaterialIORMap2`).
+    #[must_use]
+    pub fn road_space_ior_map(&self) -> Option<&str> {
+        self.str_prop("MaterialIORMap1")
+            .or_else(|| self.str_prop("MaterialIORMap2"))
+    }
+
+    /// Optional tire-wear overlay diffuse texture (`MaterialTireMap`).
+    #[must_use]
+    pub fn tire_marks_map(&self) -> Option<&str> {
+        self.str_prop("MaterialTireMap")
+    }
+
     /// Optional emissive / self-illumination map (`_EMI`).
     #[must_use]
     pub fn emissive_map(&self) -> Option<&str> {
@@ -241,6 +294,16 @@ impl PrmSubmesh {
             })
             .collect()
     }
+
+    /// Return per-vertex colors as `[B, G, R, A]` bytes ready for UE 5.6 `FColorVertexBuffer`
+    /// (empty when this submesh has no `vcol` stream).
+    #[must_use]
+    pub fn colors_bgra(&self) -> Vec<[u8; 4]> {
+        self.colors_raw
+            .iter()
+            .map(|&[r, g, b, a]| [b, g, r, a])
+            .collect()
+    }
 }
 
 /// One LOD level (`LIST/LOD_`) inside a `.PRM` mesh section.
@@ -289,6 +352,17 @@ pub struct PrmFile {
     pub materials: Vec<PrmMaterial>,
     pub sections: Vec<PrmSection>,
     pub phys_meshes: Vec<PrmPhysMesh>,
+}
+
+impl PrmFile {
+    /// Resolve the [`PrmMaterial`] bound to a [`PrmSubmesh`] by `sub.material_index`, falling
+    /// back to `materials[0]` only if an index is out of range.
+    #[must_use]
+    pub fn material_for_submesh(&self, sub: &PrmSubmesh) -> Option<&PrmMaterial> {
+        self.materials
+            .get(sub.material_index as usize)
+            .or_else(|| self.materials.first())
+    }
 }
 
 /// Parse a KT Engine `.PRM` RIFF container (`RIFF`/`PA__`, `Head`, `RMat`, `LIST/MeLi`, `Phys`).
@@ -781,25 +855,29 @@ fn parse_prm_phys(pb: &[u8]) -> Result<Vec<PrmPhysMesh>> {
         return Ok(Vec::new());
     }
     let mut pos = 0usize;
-    let n_meshes = LittleEndian::read_u32(&pb[pos..pos + 4]) as usize;
+    let n_groups = LittleEndian::read_u32(&pb[pos..pos + 4]) as usize;
     pos += 4;
 
-    let mut out = Vec::with_capacity(n_meshes);
-    for _ in 0..n_meshes {
-        if pos + 8 > pb.len() {
-            bail!("Truncated PRM Phys entry header at {pos}");
+    let mut out = Vec::with_capacity(n_groups);
+    for _ in 0..n_groups {
+        if pos + 4 > pb.len() {
+            bail!("Truncated PRM Phys group header at {pos}");
         }
-        let n_pmc = LittleEndian::read_u32(&pb[pos..pos + 4]) as usize;
-        let msz = LittleEndian::read_u32(&pb[pos + 4..pos + 8]) as usize;
-        pos += 8;
-        if pos + msz > pb.len() {
-            bail!("Truncated PRM Phys NXS payload at {pos}");
-        }
-        let (positions, triangles, tri_materials) = parse_physx_nxs_mesh(&pb[pos..pos + msz])?;
-        pos += msz;
+        let n_parts = LittleEndian::read_u32(&pb[pos..pos + 4]) as usize;
+        pos += 4;
 
-        let mut pmc_paths = Vec::with_capacity(n_pmc);
-        for _ in 0..n_pmc {
+        for _ in 0..n_parts {
+            if pos + 4 > pb.len() {
+                bail!("Truncated PRM Phys NXS size at {pos}");
+            }
+            let msz = LittleEndian::read_u32(&pb[pos..pos + 4]) as usize;
+            pos += 4;
+            if pos + msz > pb.len() {
+                bail!("Truncated PRM Phys NXS payload at {pos}");
+            }
+            let (positions, triangles, tri_materials) = parse_physx_nxs_mesh(&pb[pos..pos + msz])?;
+            pos += msz;
+
             if pos + 4 > pb.len() {
                 bail!("Truncated PRM Phys PMC length at {pos}");
             }
@@ -808,25 +886,25 @@ fn parse_prm_phys(pb: &[u8]) -> Result<Vec<PrmPhysMesh>> {
             if pos + slen > pb.len() {
                 bail!("Truncated PRM Phys PMC string at {pos}");
             }
-            pmc_paths.push(String::from_utf8_lossy(&pb[pos..pos + slen]).into_owned());
+            let pmc = String::from_utf8_lossy(&pb[pos..pos + slen]).into_owned();
             pos += slen;
+
+            let slot_flags = if pos + 4 <= pb.len() {
+                let f = LittleEndian::read_u32(&pb[pos..pos + 4]);
+                pos += 4;
+                f
+            } else {
+                0
+            };
+
+            out.push(PrmPhysMesh {
+                positions,
+                triangles,
+                tri_materials,
+                pmc_paths: vec![pmc],
+                slot_flags,
+            });
         }
-
-        let slot_flags = if pos + 4 <= pb.len() {
-            let f = LittleEndian::read_u32(&pb[pos..pos + 4]);
-            pos += 4;
-            f
-        } else {
-            0
-        };
-
-        out.push(PrmPhysMesh {
-            positions,
-            triangles,
-            tri_materials,
-            pmc_paths,
-            slot_flags,
-        });
     }
     Ok(out)
 }
@@ -894,38 +972,8 @@ mod tests {
         }
 
         // 1. Parse all 57 PRM files under SSS_DE_PANZERPLATTE/ (48 ROADBUILDSTEP + 9 SPLINESPAWNERBUILDSTEP)
-        let prm_files = collect_prm_files(prm_dir.parent().unwrap());
-        let mut road_phys_tris = 0usize;
-        let mut total_phys_tris = 0usize;
-        let mut total_pmc_tokens = 0usize;
-        for p in &prm_files {
-            let raw = fs::read(p).unwrap();
-            let prm =
-                read_prm(&raw).unwrap_or_else(|e| panic!("Failed to parse {}: {e}", p.display()));
-            let is_road = p
-                .parent()
-                .and_then(|d| d.file_name())
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("ROADBUILDSTEP"));
-            if is_road {
-                assert!(!prm.materials.is_empty(), "{}: empty RMat", p.display());
-                assert!(!prm.sections.is_empty(), "{}: empty MeLi", p.display());
-            } else {
-                assert!(
-                    !prm.sections.is_empty() || !prm.phys_meshes.is_empty(),
-                    "{}: expected render or collision geometry",
-                    p.display()
-                );
-            }
-            for pm in &prm.phys_meshes {
-                total_phys_tris += pm.triangles.len();
-                if is_road {
-                    road_phys_tris += pm.triangles.len();
-                }
-                total_pmc_tokens += pm.surface_tokens().len();
-            }
-        }
-        assert_eq!(prm_files.len(), 57);
+        let (road_phys_tris, total_phys_tris, total_pmc_tokens) =
+            scan_and_verify_panzerplatte_prms(prm_dir.parent().unwrap());
         assert!(
             total_phys_tris > 100_000,
             "Expected >100k phys tris, got {total_phys_tris}"
@@ -974,6 +1022,55 @@ mod tests {
             road_phys_tris, oracle_tris,
             "ROADBUILDSTEP phys tris ({road_phys_tris}) must match collision_all_prm.npz ({oracle_tris})"
         );
+    }
+
+    fn scan_and_verify_panzerplatte_prms(level_dir: &std::path::Path) -> (usize, usize, usize) {
+        let prm_files = collect_prm_files(level_dir);
+        assert_eq!(prm_files.len(), 57);
+        let mut road_phys_tris = 0usize;
+        let mut total_phys_tris = 0usize;
+        let mut total_pmc_tokens = 0usize;
+        for p in &prm_files {
+            let prm = read_prm(&fs::read(p).unwrap())
+                .unwrap_or_else(|e| panic!("Failed to parse {}: {e}", p.display()));
+            let is_road = p
+                .parent()
+                .and_then(|d| d.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("ROADBUILDSTEP"));
+            if is_road {
+                assert!(!prm.materials.is_empty(), "{}: empty RMat", p.display());
+                assert!(!prm.sections.is_empty(), "{}: empty MeLi", p.display());
+                for sec in &prm.sections {
+                    if let Some(lod0) = sec.lods.first() {
+                        for sub in &lod0.submeshes {
+                            assert!(
+                                (sub.material_index as usize) < prm.materials.len(),
+                                "{}: LOD0 submesh material_index {} >= materials.len() {}",
+                                p.display(),
+                                sub.material_index,
+                                prm.materials.len()
+                            );
+                            assert!(prm.material_for_submesh(sub).is_some());
+                        }
+                    }
+                }
+            } else {
+                assert!(
+                    !prm.sections.is_empty() || !prm.phys_meshes.is_empty(),
+                    "{}: expected render or collision geometry",
+                    p.display()
+                );
+            }
+            for pm in &prm.phys_meshes {
+                total_phys_tris += pm.triangles.len();
+                if is_road {
+                    road_phys_tris += pm.triangles.len();
+                }
+                total_pmc_tokens += pm.surface_tokens().len();
+            }
+        }
+        (road_phys_tris, total_phys_tris, total_pmc_tokens)
     }
 
     #[test]

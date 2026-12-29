@@ -24,8 +24,9 @@ pub use container::{
     inspect_baked_uasset,
 };
 pub use materials::{
-    ACR07_CATALOG_LEN, ACR07_REGIONAL_MATERIALS, AcrRegion, PHYSICS_ORDER, WALL_VERTICAL_THRESHOLD,
-    acr07_phys_material_index, catalog_package_path, classify_wall_material, phys_material_index,
+    ACR07_CATALOG_LEN, ACR07_REGIONAL_MATERIALS, ACR07_STOCK_PHYS_MATERIALS, AcrRegion,
+    PHYSICS_ORDER, WALL_VERTICAL_THRESHOLD, acr07_phys_material_index, catalog_package_path,
+    classify_wall_material, is_verified_acr07_stock_physmat, phys_material_index,
     phys_material_package_path, wrcg_surface_to_physmat, wrcg_surface_to_regional_physmat,
 };
 pub use simple::{
@@ -156,7 +157,11 @@ mod tests {
         );
         assert_eq!(
             wrcg_surface_to_regional_physmat("snow_wall", AcrRegion::Sweden),
-            "PM_WallSnow"
+            "PM_SurfaceSnowBankSweden"
+        );
+        assert_eq!(
+            wrcg_surface_to_regional_physmat("wall_snow", AcrRegion::Generic),
+            "PM_SurfaceSnowBankSweden"
         );
         assert_eq!(
             wrcg_surface_to_regional_physmat("tree_trunk", AcrRegion::Wales),
@@ -205,8 +210,45 @@ mod tests {
         );
         assert_eq!(
             classify_wall_material("PM_SurfaceSnowBankSweden", &wall_pos, &idx),
-            "PM_WallSnow"
+            "PM_SurfaceSnowBankSweden"
         );
+        assert_eq!(
+            classify_wall_material("PM_SurfaceSnowSweden", &wall_pos, &idx),
+            "PM_SurfaceSnowBankSweden"
+        );
+        assert_eq!(
+            classify_wall_material("PM_SurfaceDeepSnowSweden", &wall_pos, &idx),
+            "PM_SurfaceSnowBankSweden"
+        );
+        assert_eq!(
+            classify_wall_material("PM_SurfaceDeepSnowLivigno", &wall_pos, &idx),
+            "PM_SurfaceDeepSnowLivigno"
+        );
+        // Even direct PM_WallSnow inputs (flat, vertical, or empty) are remapped safely.
+        assert_eq!(
+            classify_wall_material("PM_WallSnow", &wall_pos, &idx),
+            "PM_SurfaceSnowBankSweden"
+        );
+        assert_eq!(
+            classify_wall_material("PM_WallSnow", &flat_pos, &idx),
+            "PM_SurfaceSnowBankSweden"
+        );
+        assert_eq!(
+            classify_wall_material("PM_WallSnow", &[], &[]),
+            "PM_SurfaceSnowBankSweden"
+        );
+        for pm in ACR07_STOCK_PHYS_MATERIALS {
+            assert_ne!(
+                classify_wall_material(pm, &wall_pos, &idx),
+                "PM_WallSnow",
+                "classify_wall_material must never emit PM_WallSnow for '{pm}'"
+            );
+            assert_ne!(
+                classify_wall_material(pm, &flat_pos, &idx),
+                "PM_WallSnow",
+                "classify_wall_material must never emit PM_WallSnow for flat '{pm}'"
+            );
+        }
     }
 
     #[test]
@@ -312,7 +354,7 @@ mod tests {
             .add_simple_collider(
                 "DL_Reverse",
                 "PersistentLevel.SnowBoulder001",
-                "PM_WallSnow",
+                "PM_SurfaceSnowBankSweden",
                 Vec::new(),
                 vec![SimpleSphereCollider::new([500.0, -400.0, 60.0], 80.0)],
                 Vec::new(),
@@ -406,7 +448,8 @@ mod tests {
         let hdr = UAssetHeader::parse(&uasset_bytes).unwrap();
         assert!(hdr.names.iter().any(|n| n == "PM_SurfaceSnowSweden"));
         assert!(hdr.names.iter().any(|n| n == "PM_WallWoodTreeTrunks"));
-        assert!(hdr.names.iter().any(|n| n == "PM_WallSnow"));
+        assert!(hdr.names.iter().any(|n| n == "PM_SurfaceSnowBankSweden"));
+        assert!(!hdr.names.iter().any(|n| n == "PM_WallSnow"));
         assert!(hdr.names.iter().any(|n| n == "DL_Forward"));
         assert!(hdr.names.iter().any(|n| n == "DL_Reverse"));
         assert!(hdr.names.iter().any(|n| n == "CenterSpline_Fwd"));
@@ -466,7 +509,46 @@ mod tests {
         assert_eq!(hdr.exports[0].serial_size, (uexp_bytes.len() - 4) as i64);
         let reparsed = BakedDataUexp::parse(&uexp_bytes).unwrap();
         assert_eq!(reparsed.meshes.len(), 2);
-        assert_eq!(reparsed.strides.len(), 2);
+        assert_eq!(
+            reparsed.strides,
+            vec![CollidersStride {
+                index: 0,
+                colliders_num: 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn default_baked_collision_builder_emits_stock_constant_colors_and_coalesced_strides() {
+        let mut builder = BakedCollisionBuilder::with_region(AcrRegion::Wales);
+        for i in 0..3u32 {
+            let x = (i as f32) * 10.0;
+            builder
+                .add_ue_mesh(
+                    format!("PersistentLevel.Road_{i}"),
+                    &[[x, 0.0, 0.0], [x + 5.0, 0.0, 0.0], [x, 5.0, 0.0]],
+                    vec![0, 1, 2],
+                    "PM_SurfaceGravelHard",
+                    false,
+                )
+                .unwrap();
+        }
+        let baked = builder.build();
+        assert_eq!(baked.meshes.len(), 3);
+        for mesh in &baked.meshes {
+            assert_eq!(mesh.colors, vec![0.0, 0.0, 0.0, 1.0]);
+        }
+        assert_eq!(
+            baked.strides,
+            vec![CollidersStride {
+                index: 0,
+                colliders_num: 3,
+            }]
+        );
+        let bytes = baked.to_bytes();
+        let parsed = BakedDataUexp::parse(&bytes).unwrap();
+        assert_eq!(parsed, baked);
+        assert_eq!(parsed.to_bytes(), bytes);
     }
 
     #[test]
@@ -566,5 +648,162 @@ mod tests {
                 "First byte mismatch at offset 0x{idx:X} ({idx}): reserialized=0x{a:02X}, oracle=0x{b:02X}"
             );
         }
+    }
+
+    #[test]
+    fn surface_classifier_rejects_ice_substrings_and_matches_real_winter_tokens() {
+        let non_winter_props = [
+            "POLICE_CAR",
+            "SERVICE_TENT",
+            "OFFICE_BLDG",
+            "NOTICE_BOARD",
+            "DEVICE_PANEL",
+            "PRICE_BOARD",
+            "DATA:/PROPS/VEHICLES/POLICE_VAN_01.PSI",
+            "DATA:/PROPS/SERVICE_PARK/SERVICE_GARAGE.PSI",
+            "DATA:/PROPS/BUILDINGS/POST_OFFICE.PSI",
+        ];
+        for prop in non_winter_props {
+            for region in [
+                AcrRegion::Generic,
+                AcrRegion::Alsace,
+                AcrRegion::Wales,
+                AcrRegion::Sweden,
+                AcrRegion::Livigno,
+            ] {
+                let pm = wrcg_surface_to_regional_physmat(prop, region);
+                assert!(
+                    !pm.contains("Snow") && !pm.contains("Ice"),
+                    "Summer prop '{prop}' in {region:?} must NEVER resolve to snow/ice, got {pm}"
+                );
+                assert!(is_verified_acr07_stock_physmat(pm));
+            }
+        }
+        assert_eq!(
+            wrcg_surface_to_regional_physmat("SERVICE_TENT", AcrRegion::Alsace),
+            "PM_WallCloth"
+        );
+
+        for winter in ["ice_patch", "BLACK_ICE", "GLACE_01", "IceRoad", "ICY_CURVE"] {
+            assert_eq!(
+                wrcg_surface_to_regional_physmat(winter, AcrRegion::Generic),
+                "PM_SurfaceIceLivigno",
+                "Expected verified ice PM for '{winter}'"
+            );
+        }
+        for snow in [
+            "snow",
+            "SNOW_02",
+            "NEIGE_ROAD",
+            "SnowySlope",
+            "CCAMCBLOCKSNOW",
+            "CCAMCBLOCKSNOWOFF",
+            "CCAMCBLOCKWETSNOW",
+        ] {
+            assert_eq!(
+                wrcg_surface_to_regional_physmat(snow, AcrRegion::Generic),
+                "PM_SurfaceSnowSweden",
+                "Expected verified snow PM for '{snow}'"
+            );
+            assert_eq!(
+                wrcg_surface_to_regional_physmat(snow, AcrRegion::Livigno),
+                "PM_SurfaceDeepSnowLivigno"
+            );
+        }
+    }
+
+    #[test]
+    fn surface_classifier_only_emits_verified_acr07_stock_pm_across_all_regions() {
+        let samples = [
+            "tarmac",
+            "asphalt",
+            "road",
+            "concrete",
+            "cobble",
+            "kerb",
+            "snowbank",
+            "snow_bank",
+            "wall_snow",
+            "snow_wall",
+            "deep_snow",
+            "deepsnow",
+            "ice",
+            "glace",
+            "snow",
+            "neige",
+            "hard_gravel",
+            "gravel",
+            "dirt",
+            "sand",
+            "rock",
+            "guardrail",
+            "tree_trunk",
+            "metal",
+            "wood_plank",
+            "plastic_barrier",
+            "hay_bale",
+            "tire_stack",
+            "cloth_banner",
+            "bush",
+            "grass",
+            "unknown_prop",
+        ];
+        for region in [
+            AcrRegion::Generic,
+            AcrRegion::Alsace,
+            AcrRegion::Finland,
+            AcrRegion::Greece,
+            AcrRegion::Livigno,
+            AcrRegion::MonteCarlo,
+            AcrRegion::Sweden,
+            AcrRegion::Wales,
+        ] {
+            for surf in samples {
+                let pm = wrcg_surface_to_regional_physmat(surf, region);
+                assert!(
+                    is_verified_acr07_stock_physmat(pm),
+                    "Surface '{surf}' in {region:?} returned unverified PM '{pm}'"
+                );
+                assert_ne!(pm, "PM_SurfaceSnow");
+                assert_ne!(pm, "PM_SurfaceDeepSnow");
+                assert_ne!(pm, "PM_WrcgWood");
+                assert_ne!(pm, "PM_WallSnow");
+            }
+        }
+    }
+
+    #[test]
+    fn strip_empty_grid_splines_omits_slots_4_and_5_matching_acr07_4_slot_layout() {
+        let route = make_curved_route();
+        let mut baked = build_sample_6_slot_sweden_bakeddata(&route);
+        assert_eq!(baked.header_bytes, vec![0x00, 0x0D]);
+        assert_eq!(baked.splines.len(), 2);
+
+        // All synthesized splines have empty `grid_elements_data` -> strip omits Slots 4 & 5.
+        baked.strip_empty_grid_splines();
+        assert_eq!(baked.splines.len(), 0);
+        assert_eq!(baked.spline_data_layer_indices.len(), 0);
+        assert_eq!(baked.header_bytes, vec![0x00, 0x09]);
+        let parsed = BakedDataUexp::parse(&baked.to_bytes()).unwrap();
+        assert_eq!(parsed.header_bytes, vec![0x00, 0x09]);
+        assert_eq!(parsed.splines.len(), 0);
+        assert_eq!(parsed.spline_data_layer_indices.len(), 0);
+        assert_eq!(parsed.meshes.len(), 1);
+        assert_eq!(parsed.simple_colliders.len(), 3);
+
+        // If a spline HAS populated `grid_elements_data`, it is preserved while empty ones are dropped.
+        let mut mixed = build_sample_6_slot_sweden_bakeddata(&route);
+        mixed.splines[1]
+            .base_spline_data
+            .grid_elements_data
+            .push(GridElementHeightData {
+                grid_elements_height_data: vec![GridElementData {
+                    closest_indices: vec![0, 1],
+                }],
+            });
+        mixed.strip_empty_grid_splines();
+        assert_eq!(mixed.splines.len(), 1);
+        assert_eq!(mixed.spline_data_layer_indices.len(), 1);
+        assert_eq!(mixed.spline_data_layer_indices[0].spline_indices, vec![0]);
     }
 }

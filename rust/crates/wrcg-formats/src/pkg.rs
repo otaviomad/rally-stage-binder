@@ -5,14 +5,49 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// 32-byte repeating XOR key used to obfuscate the `PPKG` header and TOC in WRC Generations.
-pub const PPKG_XOR_KEY: &[u8; 32] = b"35DsFsyDFFUC4NVANPpYggyakreWkJfy";
-
 /// Length of the leading binary signature/preamble before the XOR-obfuscated `PPKG` header.
 pub const PPKG_PREAMBLE_LEN: usize = 0x180;
 
 const PPKG_HEADER_LEN: usize = 48;
+const PPKG_KEY_LEN: usize = 32;
 const PPKG_ENTRY_TAIL_LEN: usize = 88;
+
+/// Resolve the 32-byte repeating XOR key for a `PPKG` archive from either the optional
+/// `WRCG_PKG_KEY` environment variable (32 ASCII bytes) or by self-deriving it from the
+/// 32 zero-padded bytes at `raw_hdr[16..48]`, validating the decrypted `PPKG` magic and version.
+pub fn resolve_ppkg_xor_key(raw_hdr: &[u8; PPKG_HEADER_LEN]) -> Result<[u8; PPKG_KEY_LEN]> {
+    let mut key = [0u8; PPKG_KEY_LEN];
+    if let Ok(env_key) = std::env::var("WRCG_PKG_KEY") {
+        let bytes = env_key.as_bytes();
+        if bytes.len() != PPKG_KEY_LEN {
+            bail!(
+                "WRCG_PKG_KEY must be exactly {PPKG_KEY_LEN} bytes, got {}",
+                bytes.len()
+            );
+        }
+        key.copy_from_slice(bytes);
+    } else {
+        // Plaintext `hdr[16..48]` is 32 consecutive zero bytes in all WRCG v4 PPKG headers, so
+        // `raw_hdr[16..32]` holds `key[16..32]` and `raw_hdr[32..48]` holds `key[0..16]`.
+        key[0..16].copy_from_slice(&raw_hdr[32..48]);
+        key[16..32].copy_from_slice(&raw_hdr[16..32]);
+    }
+
+    let mut dec = *raw_hdr;
+    xor_in_place(&mut dec, 0, &key);
+    if &dec[0..4] != b"PPKG" {
+        bail!(
+            "Invalid PPKG header magic after key resolution: {:02X?}",
+            &dec[0..4]
+        );
+    }
+    let version = LittleEndian::read_u32(&dec[4..8]);
+    let toc_size = LittleEndian::read_u32(&dec[12..16]);
+    if version != 4 || toc_size == 0 {
+        bail!("Unsupported PPKG header (version={version}, toc_size={toc_size})");
+    }
+    Ok(key)
+}
 
 /// Decompress a single raw LZ4 block into `dst`.
 ///
@@ -242,15 +277,10 @@ impl PkgArchive {
         let mut hdr = [0u8; PPKG_HEADER_LEN];
         file.read_exact(&mut hdr)
             .with_context(|| format!("Truncated PPKG header in {}", archive_path.display()))?;
-        xor_in_place(&mut hdr, 0);
+        let xor_key = resolve_ppkg_xor_key(&hdr)
+            .with_context(|| format!("Invalid PPKG header in {}", archive_path.display()))?;
+        xor_in_place(&mut hdr, 0, &xor_key);
 
-        if &hdr[0..4] != b"PPKG" {
-            bail!(
-                "Invalid PPKG magic in {}: {:02X?}",
-                archive_path.display(),
-                &hdr[0..4]
-            );
-        }
         let version = LittleEndian::read_u32(&hdr[4..8]);
         let file_count = LittleEndian::read_u32(&hdr[8..12]) as usize;
         let toc_size = LittleEndian::read_u32(&hdr[12..16]) as usize;
@@ -258,7 +288,7 @@ impl PkgArchive {
         let mut toc = vec![0u8; toc_size];
         file.read_exact(&mut toc)
             .with_context(|| format!("Truncated PPKG TOC in {}", archive_path.display()))?;
-        xor_in_place(&mut toc, PPKG_HEADER_LEN);
+        xor_in_place(&mut toc, PPKG_HEADER_LEN, &xor_key);
 
         let mut entries = Vec::with_capacity(file_count);
         let mut index = HashMap::with_capacity(file_count);
@@ -431,9 +461,56 @@ impl PkgCollection {
         &self.archives
     }
 
+    /// Resolve a virtual path or `DATA:/...` URI against the indexed `.PKG` TOC entries.
+    #[must_use]
+    pub fn find_entry(&self, virtual_path: &str) -> Option<&PkgEntry> {
+        let trimmed = virtual_path.trim();
+        let norm = normalize_virtual_path(trimmed);
+        if let Some(&(arc_idx, entry_idx)) = self.index.get(&norm) {
+            return Some(&self.archives[arc_idx].entries()[entry_idx]);
+        }
+        // `DATA:/GRAPH/...` maps to `WIN32/GRAPH/...` (or `COMMON/...`) inside WRCG .PKG TOCs.
+        if !norm.starts_with("WIN32/") && !norm.starts_with("COMMON/") {
+            let win32 = format!("WIN32/{norm}");
+            if let Some(&(arc_idx, entry_idx)) = self.index.get(&win32) {
+                return Some(&self.archives[arc_idx].entries()[entry_idx]);
+            }
+            let common = format!("COMMON/{norm}");
+            if let Some(&(arc_idx, entry_idx)) = self.index.get(&common) {
+                return Some(&self.archives[arc_idx].entries()[entry_idx]);
+            }
+        }
+        None
+    }
+
+    /// Return sorted normalized virtual paths matching `prefix` (case-insensitive, `/` or `\` separators).
+    #[must_use]
+    pub fn paths_with_prefix(&self, prefix: &str) -> Vec<String> {
+        let norm_prefix = normalize_virtual_path(prefix);
+        let mut out: Vec<String> = self
+            .index
+            .keys()
+            .filter(|k| k.starts_with(&norm_prefix))
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+
     pub fn extract(&self, virtual_path: &str) -> Result<Vec<u8>> {
-        let key = normalize_virtual_path(virtual_path);
-        let &(arc_idx, entry_idx) = self.index.get(&key).ok_or_else(|| {
+        let trimmed = virtual_path.trim();
+        let norm = normalize_virtual_path(trimmed);
+        let loc = self.index.get(&norm).copied().or_else(|| {
+            if !norm.starts_with("WIN32/") && !norm.starts_with("COMMON/") {
+                self.index
+                    .get(&format!("WIN32/{norm}"))
+                    .or_else(|| self.index.get(&format!("COMMON/{norm}")))
+                    .copied()
+            } else {
+                None
+            }
+        });
+        let (arc_idx, entry_idx) = loc.ok_or_else(|| {
             anyhow::anyhow!("Virtual path '{virtual_path}' not found in PKG collection")
         })?;
         let arc = &self.archives[arc_idx];
@@ -441,10 +518,9 @@ impl PkgCollection {
     }
 }
 
-fn xor_in_place(buf: &mut [u8], key_offset: usize) {
-    let klen = PPKG_XOR_KEY.len();
+fn xor_in_place(buf: &mut [u8], key_offset: usize, key: &[u8; PPKG_KEY_LEN]) {
     for (i, b) in buf.iter_mut().enumerate() {
-        *b ^= PPKG_XOR_KEY[(i + key_offset) % klen];
+        *b ^= key[(i + key_offset) % PPKG_KEY_LEN];
     }
 }
 
@@ -494,6 +570,33 @@ mod tests {
 
         let decoded = decompress_lz4_frame(&frame).unwrap();
         assert_eq!(decoded, b"Hello World!!!!!");
+    }
+
+    #[test]
+    fn resolve_ppkg_xor_key_self_derives_and_rejects_corrupt_header() {
+        let synthetic_key = *b"0123456789ABCDEFfedcba9876543210";
+        let mut plain = [0u8; PPKG_HEADER_LEN];
+        plain[0..4].copy_from_slice(b"PPKG");
+        LittleEndian::write_u32(&mut plain[4..8], 4);
+        LittleEndian::write_u32(&mut plain[8..12], 123);
+        LittleEndian::write_u32(&mut plain[12..16], 4096);
+        // Bytes 16..48 remain zero-padded as in all WRCG PPKG headers.
+
+        let mut obf = plain;
+        xor_in_place(&mut obf, 0, &synthetic_key);
+        let derived = resolve_ppkg_xor_key(&obf).expect("self-derive key from synthetic header");
+        assert_eq!(derived, synthetic_key);
+
+        // Corrupt magic byte -> must reject cleanly
+        let mut bad_magic = obf;
+        bad_magic[0] ^= 0xFF;
+        assert!(resolve_ppkg_xor_key(&bad_magic).is_err());
+
+        // Unsupported version (version = 99) -> must reject cleanly
+        let mut bad_ver = plain;
+        LittleEndian::write_u32(&mut bad_ver[4..8], 99);
+        xor_in_place(&mut bad_ver, 0, &synthetic_key);
+        assert!(resolve_ppkg_xor_key(&bad_ver).is_err());
     }
 
     #[test]

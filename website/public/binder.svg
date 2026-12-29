@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="#16191b">
+  <title>Rally Stage Binder: Pace Binder (Cut corner)</title>
+  <rect x="16" y="4" width="104" height="120" rx="12"/>
+  <g fill="#f4bc14">
+    <path d="M36 10H28a6 6 0 0 0-6 6v96a6 6 0 0 0 6 6h8Z"/>
+    <path d="M42 10h66a6 6 0 0 1 6 6v72H42Z"/>
+  </g>
+  <g id="rings">
+    <rect x="8" y="17" width="24" height="10" rx="5"/>
+    <rect x="8" y="45" width="24" height="10" rx="5"/>
+    <rect x="8" y="73" width="24" height="10" rx="5"/>
+    <rect x="8" y="101" width="24" height="10" rx="5"/>
+  </g>
+  <g id="pace-note" transform="translate(52 20)">
+    <path d="M0 18L20 0V11H35L52 28V58H38V34L29 25H20V36Z"/>
+  </g>
+  <g id="livery">
+    <path fill="#faf5e9" d="M42 94h72v18a6 6 0 0 1-6 6H42Z"/>
+    <path fill="#d93b29" d="M52 112l8-12h28l-8 12Z"/>
+    <path d="M84 112l8-12h12l-8 12Z"/>
+  </g>
+</svg>

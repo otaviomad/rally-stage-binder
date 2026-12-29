@@ -167,25 +167,99 @@ pub fn catmull_rom_resample(
     out
 }
 
-/// Match WRCG composite route timing-lane markers (`StartLane` / `StartingLane` / `EndLane`),
-/// matching `_internal/wr_composite_routes.py`.
+/// Match WRCG composite route timing-lane markers (`StartLane` / `StartingLane` / `StartLine` /
+/// `EndLane` / `EndingLane` / `EndLine`), case-insensitively across both prefix-tagged forms
+/// (`SS1_StartLane`, `SS1RStartLine`, `ES2_SS4R_EndingLane`, `ES1_End_Line`, `Starting_Lane`,
+/// `Ending_Lane`) and suffix-tagged forms (`StartLane_SS1`, `EndLane_SS1`, `StartLane_ES`,
+/// `EndLane_ESR_1`, `StartLane_P1`, `StartLane_1`, `StartLine_SS2R`).
+///
+/// Rejects unrelated words (`NotStartLane`) and junction/numbered clones
+/// (`JP_ES1R_StartLane_Junction*`, `ES2_SS4_StartingLane_122`).
 pub fn classify_lane_marker(node_name: &str) -> Option<(Option<String>, bool)> {
-    let (prefix, is_start) = node_name
-        .strip_suffix("StartingLane")
-        .map(|p| (p, true))
-        .or_else(|| node_name.strip_suffix("StartLane").map(|p| (p, true)))
-        .or_else(|| node_name.strip_suffix("EndLane").map(|p| (p, false)))?;
+    const MARKERS: [(&str, bool); 12] = [
+        ("STARTING_LANE", true),
+        ("ENDING_LANE", false),
+        ("STARTINGLANE", true),
+        ("ENDINGLANE", false),
+        ("START_LANE", true),
+        ("END_LANE", false),
+        ("STARTLANE", true),
+        ("ENDLANE", false),
+        ("START_LINE", true),
+        ("END_LINE", false),
+        ("STARTLINE", true),
+        ("ENDLINE", false),
+    ];
 
-    if prefix.is_empty() {
-        return Some((None, is_start));
-    }
-    let before_sep = prefix.strip_suffix('_')?;
-    let candidate = before_sep.rsplit('_').next().unwrap_or(before_sep);
-    if is_stage_tag(candidate) {
-        Some((Some(candidate.to_string()), is_start))
+    let upper = node_name.to_ascii_uppercase();
+    let (pos, marker, is_start) = MARKERS
+        .iter()
+        .find_map(|&(m, start)| upper.find(m).map(|idx| (idx, m, start)))?;
+
+    let prefix = &upper[..pos];
+    let suffix = &upper[pos + marker.len()..];
+
+    let prefix_tag = if prefix.is_empty() {
+        None
+    } else if let Some(before_sep) = prefix.strip_suffix('_') {
+        let candidate = before_sep.rsplit('_').next().unwrap_or(before_sep);
+        is_stage_tag(candidate).then(|| candidate.to_string())
+    } else if is_stage_tag(prefix) {
+        Some(prefix.to_string())
     } else {
-        Some((None, is_start))
+        return None;
+    };
+
+    let suffix_tag = if suffix.is_empty() {
+        None
+    } else {
+        let after_sep = suffix.strip_prefix('_')?;
+        match parse_lane_suffix_tag(after_sep) {
+            LaneSuffix::Tag(tag) => tag,
+            LaneSuffix::Invalid => return None,
+        }
+    };
+
+    Some((prefix_tag.or(suffix_tag), is_start))
+}
+
+enum LaneSuffix {
+    Tag(Option<String>),
+    Invalid,
+}
+
+fn parse_lane_suffix_tag(after_sep: &str) -> LaneSuffix {
+    // Allow optional trailing single-digit duplicate index after a stage suffix (e.g. `ESR_1`).
+    let mut parts = after_sep.split('_');
+    let Some(first) = parts.next() else {
+        return LaneSuffix::Invalid;
+    };
+    let second = parts.next();
+    if parts.next().is_some() {
+        return LaneSuffix::Invalid;
     }
+    if let Some(s) = second
+        && !(s.len() == 1 && matches!(s.as_bytes()[0], b'1'..=b'9'))
+    {
+        return LaneSuffix::Invalid;
+    }
+    if is_stage_tag(first) {
+        return LaneSuffix::Tag(Some(first.to_string()));
+    }
+    if matches!(first, "ES" | "ESR" | "SS" | "SSR") || is_pair_tag(first) {
+        return LaneSuffix::Tag(None);
+    }
+    if second.is_none() && first.len() == 1 && matches!(first.as_bytes()[0], b'1'..=b'9') {
+        return LaneSuffix::Tag(None);
+    }
+    LaneSuffix::Invalid
+}
+
+fn is_pair_tag(token: &str) -> bool {
+    let Some(digits) = token.strip_prefix('P') else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_stage_tag(token: &str) -> bool {
@@ -217,9 +291,68 @@ mod tests {
             classify_lane_marker("X_SS12_StartingLane"),
             Some((Some("SS12".to_string()), true))
         );
+        assert_eq!(
+            classify_lane_marker("ES2_SS4R_EndingLane"),
+            Some((Some("SS4R".to_string()), false))
+        );
+        assert_eq!(
+            classify_lane_marker("SS1R_Startlane"),
+            Some((Some("SS1R".to_string()), true))
+        );
         assert_eq!(classify_lane_marker("StartLane"), Some((None, true)));
         assert_eq!(classify_lane_marker("Track_EndLane"), Some((None, false)));
         assert_eq!(classify_lane_marker("SS_StartLane"), Some((None, true)));
+        assert_eq!(classify_lane_marker("Starting_Lane"), Some((None, true)));
+        assert_eq!(classify_lane_marker("Ending_Lane"), Some((None, false)));
+        assert_eq!(classify_lane_marker("EndingLane"), Some((None, false)));
+        // Suffix-tagged forms (MX_MEXICO, AR_ARGENTINA, DE_DEUTSCHLAND, FR, GB, IT, TK)
+        assert_eq!(
+            classify_lane_marker("StartLane_SS1"),
+            Some((Some("SS1".to_string()), true))
+        );
+        assert_eq!(
+            classify_lane_marker("EndLane_SS1"),
+            Some((Some("SS1".to_string()), false))
+        );
+        assert_eq!(
+            classify_lane_marker("StartLane_SS1R"),
+            Some((Some("SS1R".to_string()), true))
+        );
+        assert_eq!(
+            classify_lane_marker("StartingLane_SS2"),
+            Some((Some("SS2".to_string()), true))
+        );
+        assert_eq!(
+            classify_lane_marker("StartLine_SS2R"),
+            Some((Some("SS2R".to_string()), true))
+        );
+        assert_eq!(classify_lane_marker("StartLane_ES"), Some((None, true)));
+        assert_eq!(classify_lane_marker("EndLane_ESR_1"), Some((None, false)));
+        assert_eq!(classify_lane_marker("StartLane_P1"), Some((None, true)));
+        assert_eq!(classify_lane_marker("EndLane_P2"), Some((None, false)));
+        assert_eq!(classify_lane_marker("StartLane_1"), Some((None, true)));
+        assert_eq!(classify_lane_marker("StartingLane_1"), Some((None, true)));
+        // Chile compact/underscored StartLine/EndLine forms
+        assert_eq!(
+            classify_lane_marker("SS1RStartLine"),
+            Some((Some("SS1R".to_string()), true))
+        );
+        assert_eq!(
+            classify_lane_marker("SS2EndLine"),
+            Some((Some("SS2".to_string()), false))
+        );
+        assert_eq!(
+            classify_lane_marker("ES1_End_Line"),
+            Some((Some("ES1".to_string()), false))
+        );
+        assert_eq!(
+            classify_lane_marker("ES1R_Start_Line"),
+            Some((Some("ES1R".to_string()), true))
+        );
+        // Reject unrelated names, junction markers, and multi-digit clone indices
         assert_eq!(classify_lane_marker("NotStartLane"), None);
+        assert_eq!(classify_lane_marker("JP_ES1R_StartLane_Junction*"), None);
+        assert_eq!(classify_lane_marker("ES2_SS4_StartingLane_122"), None);
+        assert_eq!(classify_lane_marker("SS1_StartLane_Extra"), None);
     }
 }

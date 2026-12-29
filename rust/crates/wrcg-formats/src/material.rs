@@ -145,3 +145,57 @@ fn classify_road_surface(
     }
     WrcgMaterialClass::RoadAsphalt
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn water_classification_uses_shader_effect_never_asset_name() {
+        for name in [
+            "ROCK_RIVER_ROUGH_MEDIUM001",
+            "WATER_TOWER",
+            "WATER_TROUGH",
+            "RIVER_FORD",
+        ] {
+            let class = classify_material(&MaterialClassificationInput {
+                shader: "DATA:/ENGINE/EFFECTS/SURFACES/PBR/GENERIC.PFX",
+                name,
+                diffuse_map: Some("DATA:/GRAPH/PROPS/WATER_TROUGH_DIFF.PTX"),
+                secondary_map: None,
+                emissive_map: None,
+                self_illum_strength: 0.0,
+                self_illum_enabled: false,
+                alpha_tested: false,
+                two_sided_switch: false,
+            });
+            assert_eq!(
+                class,
+                WrcgMaterialClass::PropOpaque,
+                "{name} with GENERIC.PFX must not classify as Water"
+            );
+        }
+        for shader in [
+            "DATA:/ENGINE/EFFECTS/SURFACES/PBR/WATERFLOWMAP.PFX",
+            "DATA:/ENGINE/EFFECTS/SURFACES/PBR/LAKEMATERIAL.PFX",
+            "DATA:/ENGINE/EFFECTS/WATEROCEANDISPLACEMENT.PFX",
+        ] {
+            let class = classify_material(&MaterialClassificationInput {
+                shader,
+                name: "SURFACE_01",
+                diffuse_map: None,
+                secondary_map: None,
+                emissive_map: None,
+                self_illum_strength: 0.0,
+                self_illum_enabled: false,
+                alpha_tested: false,
+                two_sided_switch: false,
+            });
+            assert_eq!(
+                class,
+                WrcgMaterialClass::Water,
+                "{shader} must classify as Water"
+            );
+        }
+    }
+}

@@ -5,7 +5,7 @@ pub mod memory;
 pub mod places;
 pub mod steam;
 
-pub use config::{InstallsConfig, PackConfig, StageBuildConfig};
+pub use config::{InstallsConfig, StageBuildConfig};
 pub use coords::{
     dm_from_wrcg, straighten_sheared_matrix, ue_from_wrcg_axis, ue_from_wrcg_pos, ue_from_wrcg_rot,
     wrcg_from_ue_pos,

@@ -18,11 +18,11 @@ pub struct GroundcoverInstance {
 /// Input `mask`: `true` = obstacle/feature pixel (distance 0), `false` = background.
 /// Returns Euclidean distance in pixels (capped to `max_dist_px`).
 pub fn edt_2d_exact(mask: &[bool], width: usize, height: usize, max_dist_px: f32) -> Vec<f32> {
-    const INF: f32 = 1e18;
+    const INF: f64 = 1e18;
     let mut grid = vec![INF; width * height];
 
     // Pass 1: 1D squared EDT along each column (parallel)
-    let col_results: Vec<Vec<f32>> = (0..width)
+    let col_results: Vec<Vec<f64>> = (0..width)
         .into_par_iter()
         .map(|x| {
             let mut f = vec![INF; height];
@@ -42,27 +42,28 @@ pub fn edt_2d_exact(mask: &[bool], width: usize, height: usize, max_dist_px: f32
     }
 
     // Pass 2: 1D squared EDT along each row (parallel) + sqrt + cap
+    let cap = f64::from(max_dist_px);
     grid.par_chunks_mut(width).for_each(|row| {
         let d2 = edt_1d(row);
         for (dst, &v) in row.iter_mut().zip(d2.iter()) {
-            *dst = v.sqrt().min(max_dist_px);
+            *dst = v.sqrt().min(cap);
         }
     });
 
-    grid
+    grid.into_iter().map(|v| v as f32).collect()
 }
 
-fn edt_1d(f: &[f32]) -> Vec<f32> {
+fn edt_1d(f: &[f64]) -> Vec<f64> {
     let n = f.len();
     if n == 0 {
         return Vec::new();
     }
     let mut v = vec![0usize; n];
-    let mut z = vec![0.0f32; n + 1];
+    let mut z = vec![0.0f64; n + 1];
     let mut k = 0usize;
     v[0] = 0;
-    z[0] = f32::NEG_INFINITY;
-    z[1] = f32::INFINITY;
+    z[0] = f64::NEG_INFINITY;
+    z[1] = f64::INFINITY;
 
     for q in 1..n {
         let mut s = intersection(f, q, v[k]);
@@ -73,25 +74,26 @@ fn edt_1d(f: &[f32]) -> Vec<f32> {
         k += 1;
         v[k] = q;
         z[k] = s;
-        z[k + 1] = f32::INFINITY;
+        z[k + 1] = f64::INFINITY;
     }
 
-    let mut out = vec![0.0f32; n];
+    let mut out = vec![0.0f64; n];
     let mut k2 = 0usize;
     for (q, slot) in out.iter_mut().enumerate() {
-        while z[k2 + 1] < q as f32 {
+        let qf = q as f64;
+        while z[k2 + 1] < qf {
             k2 += 1;
         }
-        let dx = q as f32 - v[k2] as f32;
+        let dx = qf - v[k2] as f64;
         *slot = dx * dx + f[v[k2]];
     }
     out
 }
 
 #[inline]
-fn intersection(f: &[f32], q: usize, r: usize) -> f32 {
-    let qf = q as f32;
-    let rf = r as f32;
+fn intersection(f: &[f64], q: usize, r: usize) -> f64 {
+    let qf = q as f64;
+    let rf = r as f64;
     ((f[q] + qf * qf) - (f[r] + rf * rf)) / (2.0 * (qf - rf))
 }
 
@@ -201,5 +203,36 @@ mod tests {
         assert_eq!(dist[5 * w + 5], 0.0);
         assert!((dist[5 * w + 8] - 3.0).abs() < 1e-5);
         assert!((dist[9 * w + 8] - 5.0).abs() < 1e-5); // 3-4-5 triangle
+    }
+
+    #[test]
+    fn edt_high_index_beyond_f32_mantissa_stays_exact() {
+        // Beyond q = 4096, q^2 > 2^24 loses precision in f32 and deletes even q from the lower
+        // envelope, leaking dx = 1.0 px inside solid obstacle regions.
+        let zeros = vec![0.0f64; 5000];
+        let d1 = edt_1d(&zeros);
+        assert!(
+            d1.iter().all(|&v| v == 0.0),
+            "expected all zeros in edt_1d(len=5000), first non-zero at {:?}",
+            d1.iter().position(|&v| v != 0.0)
+        );
+
+        let w = 5000;
+        let h = 4;
+        let solid = vec![true; w * h];
+        let dist_solid = edt_2d_exact(&solid, w, h, 100.0);
+        assert!(
+            dist_solid.iter().all(|&v| v == 0.0),
+            "expected all zeros in edt_2d_exact(5000x4 all-true), first non-zero at {:?}",
+            dist_solid.iter().position(|&v| v != 0.0)
+        );
+
+        // Also verify exact far-field distance across the >4096 boundary.
+        let mut single = vec![false; w * h];
+        single[2 * w + 4999] = true;
+        let dist_single = edt_2d_exact(&single, w, h, 10_000.0);
+        assert_eq!(dist_single[2 * w + 4999], 0.0);
+        assert_eq!(dist_single[2 * w + 4098], 901.0);
+        assert_eq!(dist_single[2 * w], 4999.0);
     }
 }

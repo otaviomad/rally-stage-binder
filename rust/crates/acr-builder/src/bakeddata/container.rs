@@ -278,6 +278,45 @@ impl BakedDataUexp {
             .sum()
     }
 
+    /// Omit any `AISplineData` entries whose spatial acceleration grid (`grid_elements_data`)
+    /// is empty and drop orphaned `DataLayerToSplineDataIndices` mappings so emitted
+    /// `DA_*BakedData` packages contain Slots 0..3 only (matching `DA_MainMenuWalesBakedData`)
+    /// whenever no populated spatial spline grid exists.
+    pub fn strip_empty_grid_splines(&mut self) {
+        let mut old_to_new: Vec<Option<i32>> = Vec::with_capacity(self.splines.len());
+        let mut kept_splines = Vec::with_capacity(self.splines.len());
+        for spline in self.splines.drain(..) {
+            if spline.base_spline_data.grid_elements_data.is_empty() {
+                old_to_new.push(None);
+            } else {
+                old_to_new.push(Some(kept_splines.len() as i32));
+                kept_splines.push(spline);
+            }
+        }
+        self.splines = kept_splines;
+        if self.splines.is_empty() {
+            self.spline_data_layer_indices.clear();
+        } else {
+            self.spline_data_layer_indices.retain_mut(|entry| {
+                entry.spline_indices = entry
+                    .spline_indices
+                    .iter()
+                    .filter_map(|&idx| {
+                        usize::try_from(idx)
+                            .ok()
+                            .and_then(|u| old_to_new.get(u).copied().flatten())
+                    })
+                    .collect();
+                !entry.spline_indices.is_empty()
+            });
+        }
+        let serialized = self.to_bytes();
+        let mut hdr_pos = 0usize;
+        if UnversionedHeader::read(&serialized, &mut hdr_pos).is_ok() {
+            self.header_bytes = serialized[..hdr_pos].to_vec();
+        }
+    }
+
     /// Serialize this `BakedDataUexp` together with a valid cooked UE 5.6 `DA_*BakedData.uasset`
     /// header containing `BakedDataContainer` + all referenced `DMPhysicalMaterial` imports
     /// (covering both legacy `PHYSICS_ORDER` and ACR 0.7 regional/winter materials).
@@ -751,19 +790,10 @@ fn build_layer_strides_entries(
     let mut entries = Vec::with_capacity(map.len());
     for (layer, indices) in map {
         let layer_name = builder.intern_name(layer);
-        // Preserve 1-to-1 strides when only default "None" layer is used (matches legacy oracle);
-        // coalesce contiguous runs when multi-layer strides are present.
-        let strides = if map.len() == 1 && layer == "None" {
-            indices
-                .iter()
-                .map(|&index| CollidersStride {
-                    index,
-                    colliders_num: 1,
-                })
-                .collect()
-        } else {
-            compress_index_strides(indices)
-        };
+        // Coalesce contiguous index runs into compact `(index, colliders_num)` strides for all
+        // layers including single-layer `"None"` (matches stock ACR 0.7 `DA_MainMenuWalesBakedData`
+        // and `DA_SwedenS1VargasenBakedData` coalesced stride layouts).
+        let strides = compress_index_strides(indices);
         entries.push(DataLayerStridesEntry {
             layer_name,
             strides,

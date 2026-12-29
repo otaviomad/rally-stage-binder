@@ -1,0 +1,7486 @@
+//! Visual `.P3D` prop & decal cooking, official ACR 0.7 donor MIC discovery,
+//! WRCG-to-UE5 TRS decomposition, route clearance filtering, and per-tile terrain
+//! albedo resolution planning.
+
+use anyhow::Result;
+use glam::{DMat3, DVec3, Mat4, Vec3};
+use rayon::prelude::*;
+use stage_core::StageBuildConfig;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use ue_asset::material::{
+    FoliageTwoSidedCloneRequest, GlassCloneRequest, MaterialInstanceCloner, TextureCloneRequest,
+    WaterSurfaceCloneRequest,
+};
+use ue_asset::static_mesh::{
+    BodySetupAggGeom, ChaosSupportSlab, KBoxElem, MaterialImportClass,
+    REPEATED_HIGH_POLY_LOD_SCREEN_SIZES, StaticMeshAsset, StaticMeshLodBuilder,
+    StaticMeshMaterialRef, build_chaos_support_slabs_mesh,
+};
+use ue_asset::texture2d::{
+    MipStorage, PixelFormat, Texture2DAsset, Texture2DMip, build_bc1_mip_chain,
+    encode_rgba_to_bc3_with_source_alpha,
+};
+use ue_asset::umap::{DecalActorSpec, PhysicsActorSpec, StaticMeshActorSpec};
+use wrcg_formats::WrcgFs;
+use wrcg_formats::material::WrcgMaterialClass;
+use wrcg_formats::p3d::{P3dLocalBox, P3dRenderSection, read_p3d};
+use wrcg_formats::pkg::PkgCollection;
+use wrcg_formats::ptx::{PtxFormat, decode_surface_rgba8, read_ptx};
+use wrcg_formats::route::RoutePoint;
+use wrcg_formats::stage_extract::{
+    ClothFenceIr, ExtractedPbrMaterial, ExtractedPropAsset, PlacedDecalInstance, StageSourceIr,
+};
+
+use crate::clearance::{ClearanceCandidate, evaluate_route_clearance};
+use crate::crowd_07::PropObstacleObb;
+use crate::foliage_07::{is_exotic_native_flora_token, native_flora_species_key};
+use crate::hism::MeshBounds;
+use crate::terrain::{
+    RoadShoulderConformer, TILE_SIZE_M, TerrainSurfaceSampler, WorldTri, build_flat_normal_bc5,
+    srgb_to_linear, tile_touches_road_geometry,
+};
+use crate::visibility::{StageVisibilityProp, compute_stage_prop_draw_distances_cm};
+
+/// Verified stock ACR 0.7 `DMPhysicalMaterial` package root.
+pub(crate) const ACR_PHYSMAT_BASE: &str = "/Game/Data/Gameplay/PhysicalMaterials";
+/// Thin post collision box full width/depth in UE5 cm for severed stakes/flags/arrow posts.
+const THIN_POST_BOX_WIDTH_CM: f32 = 16.0;
+/// Minimum vertical height of a thin post collision box in UE5 cm.
+const THIN_POST_BOX_MIN_HEIGHT_CM: f32 = 40.0;
+/// Grid cell size (meters) for grouping Chaos ground-support slabs under dynamic props.
+const CHAOS_SUPPORT_CELL_M: f64 = 8.0;
+/// Full `[x, y, z]` extents in UE5 cm for each Chaos ground-support slab (`10 m x 10 m x 0.5 m`).
+const CHAOS_SUPPORT_SLAB_SIZE_CM: [f32; 3] = [1_000.0, 1_000.0, 50.0];
+/// Vertical sink (UE5 cm) placing slab top face cleanly beneath the visual road/terrain surface.
+const CHAOS_SUPPORT_TOP_SINK_CM: f64 = 1.5;
+
+/// Classification for a destructible/movable rally prop emitted as `BC_PhysicsActor_C`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BreakableSpec {
+    pub mass_kg: f32,
+    pub physmat_name: &'static str,
+    pub is_thin_post: bool,
+}
+
+const NEVER_DYNAMIC_TOKENS: &[&str] = &[
+    "BUILDING",
+    "HOUSE",
+    "BARN",
+    "CHALET",
+    "SHED",
+    "CABIN",
+    "BRIDGE",
+    "GUARDRAIL",
+    "HIGHWAY",
+    "WALL",
+    "MUR",
+    "VEHICLE",
+    "CAR",
+    "TRUCK",
+    "VAN",
+    "COMBI",
+    "AMBULANCE",
+    "BOULDER",
+    "ROCK",
+    "ROCHER",
+    "HINKELSTEIN",
+    "STONE",
+    "CONTAINER",
+    "TRIBUNE",
+    "GRANDSTAND",
+    "TOWER",
+    "GANTRY",
+    "ARCH",
+    "BALLOON",
+    "TENT",
+    "CABLE",
+    "WIRE",
+    "LAMP",
+    "LIGHT",
+    "HAYSTACK",
+    "HAYBALL",
+    "HAYBALE",
+    "BALE",
+];
+
+const CLUTTER_NEVER_PHYSICS_TOKENS: &[&str] = &[
+    "BOTTLE",
+    "CAMERA",
+    "TABLE",
+    "CHAIR",
+    "CHAISE",
+    "BENCH",
+    "BANC",
+    "CUP",
+    "GLASS",
+    "PHONE",
+    "LAPTOP",
+    "PUBLIC",
+    "MARSHAL",
+    "SPECTATOR",
+];
+
+/// Map-universal breakable/dynamic prop classifier combining WRCG `.PLM` rigid-body flags with
+/// `_internal/wr_breakables.py` name/profile rules. Never marks buildings, walls, bridges,
+/// guardrails, vehicles, tents, arches, balloons, or boulders dynamic.
+#[must_use]
+pub(crate) fn classify_breakable_prop(
+    node_name: &str,
+    psi_path: &str,
+    ir_dynamic: bool,
+) -> Option<BreakableSpec> {
+    let combined = format!("{node_name} {psi_path}");
+    let upper = combined.to_ascii_uppercase();
+    if has_any_token(&combined, NEVER_DYNAMIC_TOKENS)
+        || [
+            "GUARDRAIL",
+            "HIGHWAY",
+            "HINKELSTEIN",
+            "GRANDSTAND",
+            "TRIBUNE",
+            "BALLOON",
+            "HAYSTACK",
+            "HAYBALL",
+            "HAYBALE",
+            "FLAG_01_METAL",
+        ]
+        .iter()
+        .any(|sub| upper.contains(sub))
+    {
+        return None;
+    }
+    if has_any_token(&combined, &["STICK", "STAKE"]) || upper.contains("STICK0") {
+        return Some(BreakableSpec {
+            mass_kg: 2.5,
+            physmat_name: "PM_WallWood",
+            is_thin_post: true,
+        });
+    }
+    if upper.contains("BARRIER_CROWD")
+        || (has_any_token(&combined, &["BARRIER"]) && has_any_token(&combined, &["CROWD"]))
+    {
+        return Some(BreakableSpec {
+            mass_kg: 15.0,
+            physmat_name: "PM_WallMetalPole",
+            is_thin_post: false,
+        });
+    }
+    if has_any_token(&combined, &["BANNER", "SPONSOR"]) {
+        return Some(BreakableSpec {
+            mass_kg: 12.0,
+            physmat_name: "PM_WallWood",
+            is_thin_post: false,
+        });
+    }
+    if has_any_token(&combined, &["BALISE", "CHEVRON"]) {
+        return Some(BreakableSpec {
+            mass_kg: 8.0,
+            physmat_name: "PM_WallPlasticBarrier",
+            is_thin_post: false,
+        });
+    }
+    classify_breakable_post_or_dynamic(&combined, &upper, node_name, psi_path, ir_dynamic)
+}
+
+fn classify_breakable_post_or_dynamic(
+    combined: &str,
+    upper: &str,
+    node_name: &str,
+    psi_path: &str,
+    ir_dynamic: bool,
+) -> Option<BreakableSpec> {
+    if has_any_token(combined, &["ARROW"])
+        && (has_any_token(combined, &["SIGN", "POST", "BRK", "BREAK"]) || ir_dynamic)
+    {
+        return Some(BreakableSpec {
+            mass_kg: 6.0,
+            physmat_name: "PM_WallMetalPole",
+            is_thin_post: true,
+        });
+    }
+    if has_any_token(combined, &["FLAG", "DRAPEAU"]) {
+        return Some(BreakableSpec {
+            mass_kg: 5.0,
+            physmat_name: "PM_WallMetalPole",
+            is_thin_post: true,
+        });
+    }
+    if upper.contains("SIGN_PANELY")
+        || upper.contains("SMALL_SIGN")
+        || upper.contains("PANEL_T")
+        || (ir_dynamic && has_any_token(combined, &["SIGN"]))
+    {
+        return Some(BreakableSpec {
+            mass_kg: 5.0,
+            physmat_name: "PM_WallMetalPole",
+            is_thin_post: true,
+        });
+    }
+    if has_any_token(combined, &["SNOW"])
+        && (has_any_token(combined, &["POLE", "POST", "STICK", "STAKE", "MARKER"]) || ir_dynamic)
+    {
+        return Some(BreakableSpec {
+            mass_kg: 3.0,
+            physmat_name: "PM_WallPlasticBarrier",
+            is_thin_post: true,
+        });
+    }
+    if has_any_token(combined, &["CLOTH"]) && (has_any_token(combined, &["PANEL"]) || ir_dynamic) {
+        return Some(BreakableSpec {
+            mass_kg: 2.0,
+            physmat_name: "PM_WallCloth",
+            is_thin_post: false,
+        });
+    }
+    if ir_dynamic
+        && !is_foliage_hism_prop(node_name, psi_path)
+        && !has_any_token(combined, CLUTTER_NEVER_PHYSICS_TOKENS)
+    {
+        if has_any_token(combined, &["CONE"]) {
+            return Some(BreakableSpec {
+                mass_kg: 3.0,
+                physmat_name: "PM_WallPlasticBarrier",
+                is_thin_post: false,
+            });
+        }
+        if upper.contains("PLASTICBLOCKER") {
+            return Some(BreakableSpec {
+                mass_kg: 15.0,
+                physmat_name: "PM_WallPlasticBarrier",
+                is_thin_post: false,
+            });
+        }
+        if has_any_token(combined, &["TYRE", "TIRE"]) {
+            return Some(BreakableSpec {
+                mass_kg: 12.0,
+                physmat_name: "PM_WallPlasticBarrier",
+                is_thin_post: false,
+            });
+        }
+    }
+    None
+}
+
+/// Official ACR 0.7 donor MIC archetype categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DonorArchetype {
+    /// Standard opaque PBR surface (`MI_ItaLivPoles`, zero tint/detail overrides).
+    Opaque,
+    /// Tinted opaque PBR surface (`MI_MonBolStoneWallB`, exposes `Simple_BaseColorTintMultiply`
+    /// with `Global_ColorIntensity = 1.0`) for per-instance colored props such as tents & barriers.
+    TintedOpaque,
+    /// Alpha-masked two-sided surface (`MI_SmallFencesAMetalSquaresNet`) for fences, flags, nets, banners.
+    MaskedTwoSided,
+    /// World-space / mesh decal (`MI_SaverneMeshDecals0203Drainage1`) for road markings, puddles, dirt patches.
+    Decal,
+    /// Snow-capable opaque surface (`MI_ItaLivPoles`) for winter stages.
+    Snow,
+    /// Dynamic weather tarmac/asphalt road (`MI_MunsterAsphalt1`, `M_AsphaltMaster_Adv`).
+    AsphaltRoad,
+    /// Layered dynamic gravel/dirt road (`MI_WalesS4HafrenSouthGravelRoad1`, `M_RoadSurface_Layered`).
+    GravelRoad,
+    /// Procedural UE5 water shader (`Water_FarMesh`, `Water_Material`).
+    Water,
+    /// Self-illuminated emissive lamp/window (`MI_MonBolStreetLampB`/`A`, `M_Simple` emissive).
+    Emissive,
+    /// Two-sided foliage with subsurface scattering (`MI_Olivetree01OliveleafMat`, `M_SpeedTree`,
+    /// `MSM_TwoSidedFoliage`, wind disabled).
+    FoliageTwoSided,
+    /// Thin translucent glass (`MI_MonBolHotelAGlass` / `MI_LightPoleBGlass`, `M_MasterGlassSimple`).
+    Glass,
+}
+
+/// Discovered paths to the official ACR 0.7 donor `MaterialInstanceConstant` `.uasset` files
+/// under `work/acr/acr07-donors/acr/Content/` and `work/acr/native-material-resources/`.
+#[derive(Debug, Clone, Default)]
+pub struct OfficialDonorMics {
+    pub opaque: Option<PathBuf>,
+    pub tinted_opaque: Option<PathBuf>,
+    pub masked_two_sided: Option<PathBuf>,
+    pub decal: Option<PathBuf>,
+    pub snow: Option<PathBuf>,
+    pub asphalt_road: Option<PathBuf>,
+    pub gravel_road: Option<PathBuf>,
+    pub water: Option<PathBuf>,
+    pub emissive: Option<PathBuf>,
+    pub foliage_two_sided: Option<PathBuf>,
+    pub glass: Option<PathBuf>,
+}
+
+/// Cleanest official ACR 0.7 `M_Simple` opaque donor (zero tint/detail overrides).
+const DONOR_OPAQUE_PRIMARY_REL: &str = "Props/LivignoProps/ItaLivPoles/MI_ItaLivPoles.uasset";
+/// Fallback official ACR 0.7 `M_Simple` opaque donor.
+const DONOR_OPAQUE_FALLBACK_REL: &str =
+    "Props/MonteCarloProps/MOnBolStoneWallB/MI_MonBolStoneWallB.uasset";
+/// Cleanest official ACR 0.7 `M_MasterMaskedSurfaces` masked two-sided non-metallic donor
+/// (`TwoSided = true`, `PackedBMetallic` OFF, zero dark tint, zero distance alpha-erosion).
+const DONOR_MASKED_REL: &str = "Props/Walls/ChainlinkFenceA/MI_ChainlinkFenceANet.uasset";
+/// Legacy fallback masked donor if `MI_ChainlinkFenceANet` is absent.
+const DONOR_MASKED_FALLBACK_REL: &str =
+    "Props/Fences/SmallFencesA/MI_SmallFencesAMetalSquaresNet.uasset";
+/// Official ACR 0.7 `M_MasterDecals` decal donor.
+const DONOR_DECAL_REL: &str =
+    "Environments/AlsaceS4Saverne/DecalMaterialInstances/MI_SaverneMeshDecals0203Drainage1.uasset";
+/// Official ACR 0.7 snow-stage opaque donor (`MI_ItaLivPoles`).
+const DONOR_SNOW_REL: &str = "Props/LivignoProps/ItaLivPoles/MI_ItaLivPoles.uasset";
+/// Official ACR 0.7 `M_AsphaltMaster_Adv` dynamic weather tarmac road donors.
+const DONOR_ASPHALT_PRIMARY_REL: &str =
+    "Environments/AlsaceS2Munster/AsphaltMaterial/MI_MunsterAsphalt1.uasset";
+const DONOR_ASPHALT_FALLBACK_REL: &str =
+    "Environments/MonteCarloS1Bollene/AsphaltMaterial/MI_BolleneAsphalt1.uasset";
+/// Official ACR 0.7 `M_RoadSurface_Layered` dynamic gravel/dirt road donors.
+const DONOR_GRAVEL_PRIMARY_REL: &str =
+    "Environments/WalesS4HafrenSouth/GravelMaterial/MI_WalesS4HafrenSouthGravelRoad1.uasset";
+const DONOR_GRAVEL_FALLBACK_REL: &str =
+    "Environments/WalesShared/WalesServicePark/MI_WalesServiceParkGravelRoad.uasset";
+/// Official ACR 0.7 `M_Water` ocean/river donor (preferred when present: SSR + animated wave normals,
+/// zero `WaterZone` dependency) with `Water_FarMesh` (`Water_Material`) fallback.
+const DONOR_WATER_PRIMARY_REL: &str =
+    "Environments/GreeceS4Loutraki/TerrainMaterial/MI_LoutrakiOcean.uasset";
+/// Official ACR 0.7 `Water_Material` procedural water donor.
+const DONOR_WATER_REL: &str = "Environments/AlsaceShared/WaterMaterial/Water_FarMesh.uasset";
+/// Official ACR 0.7 emissive `M_Simple` streetlamp donors.
+const DONOR_EMISSIVE_PRIMARY_REL: &str =
+    "Props/MonteCarloProps/MonBolStreetLampB/MI_MonBolStreetLampB.uasset";
+const DONOR_EMISSIVE_FALLBACK_REL: &str =
+    "Props/MonteCarloProps/MonBolStreetLampA/MI_MonBolStreetLampA.uasset";
+/// Official ACR 0.7 `M_SpeedTree` (`MSM_TwoSidedFoliage`, `BLEND_Masked`) leaf donor.
+const DONOR_FOLIAGE_TWO_SIDED_REL: &str =
+    "Foliage/Trees/Olivetree/MI_Olivetree01OliveleafMat.uasset";
+/// Official ACR 0.7 `M_MasterGlassSimple` (`MSM_ThinTranslucent`) glass donors.
+const DONOR_GLASS_PRIMARY_REL: &str =
+    "Props/MonteCarloBuildings/MonBolHotelA/MI_MonBolHotelAGlass.uasset";
+const DONOR_GLASS_FALLBACK_REL: &str = "Props/AlsaceProps/LightPoleB/MI_LightPoleBGlass.uasset";
+impl OfficialDonorMics {
+    /// Scan `work/acr/acr07-donors/acr/Content/`, `work/acr/native-material-resources/<hash>/...`,
+    /// and `work/acr/native-compat/<hash>/...` dynamically for all official ACR 0.7 donor MICs.
+    #[must_use]
+    pub fn discover(root: &Path) -> Self {
+        let mut found = Self::default();
+        let acr_root = root.join("work").join("acr");
+        let curated = acr_root.join("acr07-donors").join("acr").join("Content");
+        if curated.is_dir() {
+            found.try_fill_from_content_root(&curated);
+        }
+        for container in ["native-material-resources", "native-compat"] {
+            let res_dir = acr_root.join(container);
+            if let Ok(entries) = fs::read_dir(&res_dir) {
+                let mut dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                dirs.sort();
+                for dir in dirs {
+                    let content = dir.join("legacy").join("acr").join("Content");
+                    if content.is_dir() {
+                        found.try_fill_from_content_root(&content);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn try_fill_from_content_root(&mut self, content_root: &Path) {
+        if self.opaque.is_none() {
+            self.opaque = existing_uasset_pair(&content_root.join(DONOR_OPAQUE_PRIMARY_REL))
+                .or_else(|| existing_uasset_pair(&content_root.join(DONOR_OPAQUE_FALLBACK_REL)));
+        }
+        if self.tinted_opaque.is_none() {
+            self.tinted_opaque =
+                existing_uasset_pair(&content_root.join(DONOR_OPAQUE_FALLBACK_REL));
+        }
+        if self.masked_two_sided.is_none() {
+            self.masked_two_sided = existing_uasset_pair(&content_root.join(DONOR_MASKED_REL))
+                .or_else(|| existing_uasset_pair(&content_root.join(DONOR_MASKED_FALLBACK_REL)));
+        }
+        if self.decal.is_none() {
+            self.decal = existing_uasset_pair(&content_root.join(DONOR_DECAL_REL));
+        }
+        if self.snow.is_none() {
+            self.snow = existing_uasset_pair(&content_root.join(DONOR_SNOW_REL));
+        }
+        if self.asphalt_road.is_none() {
+            self.asphalt_road = existing_uasset_pair(&content_root.join(DONOR_ASPHALT_PRIMARY_REL))
+                .or_else(|| existing_uasset_pair(&content_root.join(DONOR_ASPHALT_FALLBACK_REL)));
+        }
+        if self.gravel_road.is_none() {
+            self.gravel_road = existing_uasset_pair(&content_root.join(DONOR_GRAVEL_PRIMARY_REL))
+                .or_else(|| existing_uasset_pair(&content_root.join(DONOR_GRAVEL_FALLBACK_REL)));
+        }
+        if self.water.is_none() {
+            self.water = existing_uasset_pair(&content_root.join(DONOR_WATER_PRIMARY_REL))
+                .or_else(|| existing_uasset_pair(&content_root.join(DONOR_WATER_REL)));
+        }
+        if self.emissive.is_none() {
+            self.emissive = existing_uasset_pair(&content_root.join(DONOR_EMISSIVE_PRIMARY_REL))
+                .or_else(|| existing_uasset_pair(&content_root.join(DONOR_EMISSIVE_FALLBACK_REL)));
+        }
+        if self.foliage_two_sided.is_none() {
+            self.foliage_two_sided =
+                existing_uasset_pair(&content_root.join(DONOR_FOLIAGE_TWO_SIDED_REL));
+        }
+        if self.glass.is_none() {
+            self.glass = existing_uasset_pair(&content_root.join(DONOR_GLASS_PRIMARY_REL))
+                .or_else(|| existing_uasset_pair(&content_root.join(DONOR_GLASS_FALLBACK_REL)));
+        }
+    }
+
+    /// Resolve the best available donor `.uasset` path for `archetype`, falling back to `opaque`
+    /// (and then any available official donor) if a specialized donor is absent.
+    #[must_use]
+    pub fn path_for(&self, archetype: DonorArchetype) -> Option<&Path> {
+        let primary = match archetype {
+            DonorArchetype::Opaque => self.opaque.as_deref(),
+            DonorArchetype::TintedOpaque => self.tinted_opaque.as_deref(),
+            DonorArchetype::MaskedTwoSided => self.masked_two_sided.as_deref(),
+            DonorArchetype::Decal => self.decal.as_deref(),
+            DonorArchetype::Snow => self.snow.as_deref(),
+            DonorArchetype::AsphaltRoad => self.asphalt_road.as_deref(),
+            DonorArchetype::GravelRoad => self.gravel_road.as_deref(),
+            DonorArchetype::Water => self.water.as_deref(),
+            DonorArchetype::Emissive => self.emissive.as_deref(),
+            DonorArchetype::FoliageTwoSided => self
+                .foliage_two_sided
+                .as_deref()
+                .or(self.masked_two_sided.as_deref()),
+            DonorArchetype::Glass => self.glass.as_deref(),
+        };
+        primary
+            .or(self.opaque.as_deref())
+            .or(self.tinted_opaque.as_deref())
+            .or(self.snow.as_deref())
+            .or(self.masked_two_sided.as_deref())
+            .or(self.decal.as_deref())
+    }
+
+    /// Returns true if at least one official ACR 0.7 donor MIC was discovered.
+    #[must_use]
+    pub fn has_any(&self) -> bool {
+        self.opaque.is_some()
+            || self.tinted_opaque.is_some()
+            || self.masked_two_sided.is_some()
+            || self.decal.is_some()
+            || self.snow.is_some()
+            || self.asphalt_road.is_some()
+            || self.gravel_road.is_some()
+            || self.water.is_some()
+            || self.emissive.is_some()
+            || self.foliage_two_sided.is_some()
+            || self.glass.is_some()
+    }
+}
+
+/// In-memory cache of opened official ACR 0.7 donor [`MaterialInstanceCloner`]s so cloning
+/// hundreds of per-tile terrain, per-section `.PRM`, and per-`.PMA` prop materials reads each
+/// donor `.uasset`/`.uexp` from disk only once.
+pub struct DonorClonerPool {
+    opaque: Option<MaterialInstanceCloner>,
+    tinted_opaque: Option<MaterialInstanceCloner>,
+    masked_two_sided: Option<MaterialInstanceCloner>,
+    decal: Option<MaterialInstanceCloner>,
+    snow: Option<MaterialInstanceCloner>,
+    asphalt_road: Option<MaterialInstanceCloner>,
+    gravel_road: Option<MaterialInstanceCloner>,
+    water: Option<MaterialInstanceCloner>,
+    emissive: Option<MaterialInstanceCloner>,
+    foliage_two_sided: Option<MaterialInstanceCloner>,
+    glass: Option<MaterialInstanceCloner>,
+}
+
+impl DonorClonerPool {
+    /// Discover and open all available official ACR 0.7 donor MICs under `root`.
+    #[must_use]
+    pub fn open(root: &Path) -> Self {
+        let donors = OfficialDonorMics::discover(root);
+        let open_opt =
+            |p: Option<&Path>| p.and_then(|path| MaterialInstanceCloner::open_donor(path).ok());
+        let pool = Self {
+            opaque: open_opt(donors.opaque.as_deref()),
+            tinted_opaque: open_opt(donors.tinted_opaque.as_deref()),
+            masked_two_sided: open_opt(donors.masked_two_sided.as_deref()),
+            decal: open_opt(donors.decal.as_deref()),
+            snow: open_opt(donors.snow.as_deref()),
+            asphalt_road: open_opt(donors.asphalt_road.as_deref()),
+            gravel_road: open_opt(donors.gravel_road.as_deref()),
+            water: open_opt(donors.water.as_deref()),
+            emissive: open_opt(donors.emissive.as_deref()),
+            foliage_two_sided: open_opt(donors.foliage_two_sided.as_deref()),
+            glass: open_opt(donors.glass.as_deref()),
+        };
+        if pool.has_any() {
+            if pool.foliage_two_sided.is_none() {
+                eprintln!(
+                    "[rust-exporter] WARNING: missing M_SpeedTree foliage donor ({DONOR_FOLIAGE_TWO_SIDED_REL}); \
+                     extract via `retoc to-legacy --version UE5_6 --no-shaders --no-script-objects \
+                     -f MI_Olivetree01OliveleafMat <ACR>/acr/Content/Paks work/acr/acr07-donors` \
+                     (falling back to M_MasterMaskedSurfaces without SSS)."
+                );
+            }
+            if pool.glass.is_none() {
+                eprintln!(
+                    "[rust-exporter] WARNING: missing M_MasterGlassSimple glass donor ({DONOR_GLASS_PRIMARY_REL} \
+                     or {DONOR_GLASS_FALLBACK_REL}); extract via `retoc to-legacy --version UE5_6 --no-shaders \
+                     --no-script-objects -f MI_MonBolHotelAGlass <ACR>/acr/Content/Paks work/acr/acr07-donors` \
+                     (falling back to opaque M_Simple)."
+                );
+            }
+        }
+        pool
+    }
+
+    /// Returns true if at least one official donor cloner is loaded.
+    #[must_use]
+    pub fn has_any(&self) -> bool {
+        self.opaque.is_some()
+            || self.tinted_opaque.is_some()
+            || self.masked_two_sided.is_some()
+            || self.decal.is_some()
+            || self.snow.is_some()
+            || self.asphalt_road.is_some()
+            || self.gravel_road.is_some()
+            || self.water.is_some()
+            || self.emissive.is_some()
+            || self.foliage_two_sided.is_some()
+            || self.glass.is_some()
+    }
+
+    /// Returns true if the `M_SpeedTree` two-sided foliage donor (`MI_Olivetree01OliveleafMat`)
+    /// is loaded.
+    #[must_use]
+    pub fn has_foliage_two_sided(&self) -> bool {
+        self.foliage_two_sided.is_some()
+    }
+
+    /// Returns true if an `M_MasterGlassSimple` translucent glass donor is loaded.
+    #[must_use]
+    pub fn has_glass(&self) -> bool {
+        self.glass.is_some()
+    }
+
+    /// Returns true if the calibrated ACR 0.7 `M_AsphaltMaster_Adv` donor (`MI_MunsterAsphalt1`)
+    /// is loaded.
+    #[must_use]
+    pub fn has_asphalt_road(&self) -> bool {
+        self.asphalt_road.is_some()
+    }
+
+    /// Returns true if the detail-normal-capable `M_Simple` donor (`MI_MonBolStoneWallB`,
+    /// `Simple_Use_Detail_Normal = true`) is loaded for close-up terrain micro-detail.
+    #[must_use]
+    pub fn has_detail_normal_terrain(&self) -> bool {
+        self.tinted_opaque.is_some()
+    }
+
+    /// Resolve the best loaded cloner for `archetype`, falling back to `opaque` or any loaded donor.
+    #[must_use]
+    pub fn cloner_for(&self, archetype: DonorArchetype) -> Option<&MaterialInstanceCloner> {
+        let primary = match archetype {
+            DonorArchetype::Opaque => self.opaque.as_ref(),
+            DonorArchetype::TintedOpaque => self.tinted_opaque.as_ref(),
+            DonorArchetype::MaskedTwoSided => self.masked_two_sided.as_ref(),
+            DonorArchetype::Decal => self.decal.as_ref(),
+            DonorArchetype::Snow => self.snow.as_ref(),
+            DonorArchetype::AsphaltRoad => self.asphalt_road.as_ref(),
+            DonorArchetype::GravelRoad => self.gravel_road.as_ref(),
+            DonorArchetype::Water => self.water.as_ref(),
+            DonorArchetype::Emissive => self.emissive.as_ref(),
+            DonorArchetype::FoliageTwoSided => self
+                .foliage_two_sided
+                .as_ref()
+                .or(self.masked_two_sided.as_ref()),
+            DonorArchetype::Glass => self.glass.as_ref(),
+        };
+        primary
+            .or(self.opaque.as_ref())
+            .or(self.tinted_opaque.as_ref())
+            .or(self.snow.as_ref())
+            .or(self.masked_two_sided.as_ref())
+            .or(self.decal.as_ref())
+    }
+
+    /// Clone a stock ACR `M_SpeedTree` (`MSM_TwoSidedFoliage`) MIC and write `.uasset`/`.uexp`.
+    pub fn clone_foliage_two_sided_and_write(
+        &self,
+        req: &FoliageTwoSidedCloneRequest,
+        out_uasset_path: &Path,
+    ) -> Result<bool> {
+        let Some(cloner) = self.foliage_two_sided.as_ref() else {
+            return Ok(false);
+        };
+        let (uasset, uexp) = cloner.clone_foliage_two_sided(req)?;
+        write_mic_pair(out_uasset_path, &uasset, &uexp)?;
+        Ok(true)
+    }
+
+    /// Clone a stock ACR `M_MasterGlassSimple` (`MSM_ThinTranslucent`) MIC and write `.uasset`/`.uexp`.
+    pub fn clone_glass_and_write(
+        &self,
+        req: &GlassCloneRequest,
+        out_uasset_path: &Path,
+    ) -> Result<bool> {
+        let Some(cloner) = self.glass.as_ref() else {
+            return Ok(false);
+        };
+        let (uasset, uexp) = cloner.clone_glass(req)?;
+        write_mic_pair(out_uasset_path, &uasset, &uexp)?;
+        Ok(true)
+    }
+
+    /// Clone a stock ACR `M_Water` / `Water_Material` MIC with natural river tint/absorption
+    /// and write `.uasset`/`.uexp`.
+    pub fn clone_water_surface_and_write(
+        &self,
+        req: &WaterSurfaceCloneRequest,
+        out_uasset_path: &Path,
+    ) -> Result<bool> {
+        let Some(cloner) = self.water.as_ref().filter(|c| c.is_water_master()) else {
+            return Ok(false);
+        };
+        let (uasset, uexp) = cloner.clone_water_surface(req)?;
+        write_mic_pair(out_uasset_path, &uasset, &uexp)?;
+        Ok(true)
+    }
+
+    /// Clone a new `MaterialInstanceConstant` from the matching official ACR 0.7 donor and write
+    /// both `.uasset` and `.uexp` to `out_uasset_path`.
+    ///
+    /// Automatically neutralizes non-unit donor tints (`[1.0, 1.0, 1.0, 1.0]`) when `req.tint_rgba`
+    /// is `None`, and clones `M_Water` / `Water_Material` donors with natural river parameters.
+    pub fn clone_and_write(
+        &self,
+        archetype: DonorArchetype,
+        req: &TextureCloneRequest,
+        out_uasset_path: &Path,
+    ) -> Result<bool> {
+        let Some(cloner) = self.cloner_for(archetype) else {
+            return Ok(false);
+        };
+        let (uasset, uexp) = match archetype {
+            DonorArchetype::FoliageTwoSided if cloner.is_speed_tree_foliage() => {
+                let fol_req = FoliageTwoSidedCloneRequest {
+                    target_package_path: req.target_package_path.clone(),
+                    target_object_name: req.target_object_name.clone(),
+                    color_opacity: req.diffuse.clone(),
+                    // `MI_Olivetree01OliveleafMat`'s `NormalRoughness` requires `PF_DXT5` linear,
+                    // NOT `PF_BC5`; leave donor default unless a dedicated DX5 normal is supplied.
+                    normal_roughness: None,
+                    subsurface: req.emissive.clone().or_else(|| req.diffuse.clone()),
+                    disable_wind: true,
+                    ao_min: Some(0.58),
+                    ao_max: Some(1.0),
+                    ao_pow_pre: Some(1.10),
+                };
+                cloner.clone_foliage_two_sided(&fol_req)?
+            }
+            DonorArchetype::Glass if cloner.is_glass_master() => {
+                let glass_req = GlassCloneRequest {
+                    target_package_path: req.target_package_path.clone(),
+                    target_object_name: req.target_object_name.clone(),
+                    color: req.tint_rgba.filter(|t| is_non_neutral_tint(*t)),
+                    ..Default::default()
+                };
+                cloner.clone_glass(&glass_req)?
+            }
+            DonorArchetype::Water if cloner.is_water_master() => {
+                let water_req = WaterSurfaceCloneRequest::natural_river(
+                    req.target_package_path.clone(),
+                    req.target_object_name.clone(),
+                );
+                cloner.clone_water_surface(&water_req)?
+            }
+            _ => {
+                let mut normalized = req.clone();
+                if normalized.tint_rgba.is_none() {
+                    normalized.tint_rgba = Some([1.0, 1.0, 1.0, 1.0]);
+                }
+                cloner.clone_for_textures(&normalized)?
+            }
+        };
+        write_mic_pair(out_uasset_path, &uasset, &uexp)?;
+        Ok(true)
+    }
+}
+
+fn write_mic_pair(out_uasset_path: &Path, uasset: &[u8], uexp: &[u8]) -> Result<()> {
+    if let Some(parent) = out_uasset_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(out_uasset_path, uasset)?;
+    fs::write(out_uasset_path.with_extension("uexp"), uexp)?;
+    Ok(())
+}
+
+fn existing_uasset_pair(uasset_path: &Path) -> Option<PathBuf> {
+    if uasset_path.is_file() && uasset_path.with_extension("uexp").is_file() {
+        Some(uasset_path.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Hints for selecting which official ACR 0.7 donor archetype matches a material.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MaterialArchetypeHints<'a> {
+    pub name_hint: &'a str,
+    pub material_class: Option<WrcgMaterialClass>,
+    pub is_decal: bool,
+    pub is_alpha_tested: bool,
+    pub is_snow_stage: bool,
+}
+
+const MASKED_MATERIAL_TOKENS: &[&str] = &[
+    "NET",
+    "GRID",
+    "GRILLE",
+    "CHAINLINK",
+    "FENCE",
+    "WIRE",
+    "MESH",
+    "ALPHA",
+    "MASK",
+    "LEAF",
+    "LEAVES",
+    "BRANCH",
+    "FOLIAGE",
+    "TAPE",
+    "RIBBON",
+    "FLAG",
+    "FLAGS",
+    "DRAPEAU",
+    "DRAPEAUX",
+    "PENNANT",
+    "BANNER",
+    "BANNERS",
+    "BUNTING",
+    "LATTICE",
+    "GRATE",
+    "HEDGE",
+];
+
+const DECAL_MATERIAL_TOKENS: &[&str] = &[
+    "DECAL",
+    "SKID",
+    "TYREMARK",
+    "TIREMARK",
+    "PUDDLE",
+    "PATCH",
+    "PAINTLINE",
+    "MARKING",
+    "DRAIN",
+];
+
+const EMISSIVE_MATERIAL_TOKENS: &[&str] = &[
+    "EMISSIVE",
+    "STREETLAMP",
+    "FLOODLIGHT",
+    "LIGHTPOST",
+    "LAMP",
+    "NEON",
+    "BEACON",
+    "HEADLIGHT",
+];
+
+/// Route a WRCG material to the right official ACR 0.7 donor MIC archetype using semantic
+/// `WrcgMaterialClass` + token-safe checks.
+///
+/// Water is classified strictly from `WrcgMaterialClass::Water` (shader effect), never from
+/// asset/material filename substrings (prevents riverbed boulders, `WATER_TOWER`, and
+/// `WATER_TROUGH` from turning into animated ocean water).
+#[must_use]
+pub fn classify_donor_archetype(hints: MaterialArchetypeHints<'_>) -> DonorArchetype {
+    if hints.is_decal
+        || matches!(hints.material_class, Some(WrcgMaterialClass::Decal))
+        || has_any_token(hints.name_hint, DECAL_MATERIAL_TOKENS)
+    {
+        return DonorArchetype::Decal;
+    }
+    if matches!(hints.material_class, Some(WrcgMaterialClass::Water)) {
+        return DonorArchetype::Water;
+    }
+    if matches!(hints.material_class, Some(WrcgMaterialClass::Glass)) {
+        return DonorArchetype::Glass;
+    }
+    if matches!(hints.material_class, Some(WrcgMaterialClass::Foliage)) {
+        return DonorArchetype::FoliageTwoSided;
+    }
+    if hints.is_alpha_tested
+        || matches!(
+            hints.material_class,
+            Some(WrcgMaterialClass::PropMaskedTwoSided)
+        )
+        || has_any_token(hints.name_hint, MASKED_MATERIAL_TOKENS)
+    {
+        return DonorArchetype::MaskedTwoSided;
+    }
+    if matches!(hints.material_class, Some(WrcgMaterialClass::Emissive))
+        || has_any_token(hints.name_hint, EMISSIVE_MATERIAL_TOKENS)
+    {
+        return DonorArchetype::Emissive;
+    }
+    match hints.material_class {
+        Some(WrcgMaterialClass::RoadAsphalt) => return DonorArchetype::AsphaltRoad,
+        Some(WrcgMaterialClass::RoadGravel) => return DonorArchetype::GravelRoad,
+        Some(WrcgMaterialClass::RoadSnow) => return DonorArchetype::Snow,
+        _ => {}
+    }
+    if hints.is_snow_stage {
+        return DonorArchetype::Snow;
+    }
+    DonorArchetype::Opaque
+}
+
+/// Decomposed UE5 Left-Handed Z-up transform (cm location, `FRotator [Pitch, Yaw, Roll]` deg, scale).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UeTransformTrs {
+    /// World location in UE5 cm `[x, y, z]`.
+    pub location_cm: [f64; 3],
+    /// UE5 `FRotator` in degrees `[pitch, yaw, roll]`.
+    pub rotation_deg: [f64; 3],
+    /// Non-uniform (and possibly mirrored) scale `[sx, sy, sz]`.
+    pub scale: [f64; 3],
+}
+
+/// Convert a WRCG Right-Handed Z-up meter `Mat4` (column-major) into an exact UE5 Left-Handed
+/// Z-up cm `location` / `FRotator [Pitch, Yaw, Roll]` / `scale` triple.
+///
+/// Exactness guarantee: for any local WRCG meter point `p`, let `p_ue_local = [p.x, -p.y, p.z] * 100`.
+/// Applying UE5's `FTransform(rotation_deg, location_cm, scale)` to `p_ue_local` produces the
+/// exact same UE5 world point as `wrcg_to_ue(xf.transform_point3(p) - shift_m)`, including
+/// arbitrary 3D rotations, non-uniform scale, negative/mirrored scale, and pitch gimbal lock.
+#[must_use]
+pub fn wrcg_transform_to_ue_trs(xf: Mat4, shift_m: [f32; 3]) -> UeTransformTrs {
+    let cols = xf.to_cols_array_2d();
+    let tx = f64::from(cols[3][0]);
+    let ty = f64::from(cols[3][1]);
+    let tz = f64::from(cols[3][2]);
+    let location_cm = [
+        (tx - f64::from(shift_m[0])) * 100.0,
+        -(ty - f64::from(shift_m[1])) * 100.0,
+        (tz - f64::from(shift_m[2])) * 100.0,
+    ];
+
+    // Conjugate the upper-left 3x3 by S = diag(1, -1, 1): A_ue = S * A_wrcg * S.
+    // Negating row 1 and column 1 leaves (1, 1) unchanged and preserves det(A_ue) = det(A_wrcg).
+    let a0 = DVec3::new(
+        f64::from(cols[0][0]),
+        -f64::from(cols[0][1]),
+        f64::from(cols[0][2]),
+    );
+    let a1 = DVec3::new(
+        -f64::from(cols[1][0]),
+        f64::from(cols[1][1]),
+        -f64::from(cols[1][2]),
+    );
+    let a2 = DVec3::new(
+        f64::from(cols[2][0]),
+        -f64::from(cols[2][1]),
+        f64::from(cols[2][2]),
+    );
+
+    let mut sx = a0.length();
+    let sy = a1.length();
+    let sz = a2.length();
+
+    let c0 = if sx > 1e-6 { a0 / sx } else { DVec3::X };
+    let mut c1 = if sy > 1e-6 { a1 / sy } else { DVec3::Y };
+    // Gram-Schmidt orthonormalization against minor floating-point shear.
+    c1 = (c1 - c0 * c0.dot(c1)).normalize_or(DVec3::Y);
+    let mut c2 = if sz > 1e-6 {
+        let raw = a2 / sz;
+        (raw - c0 * c0.dot(raw) - c1 * c1.dot(raw)).normalize_or(c0.cross(c1))
+    } else {
+        c0.cross(c1).normalize_or(DVec3::Z)
+    };
+
+    // Ensure proper rotation matrix det(R) = +1; absorb reflection into negative X scale.
+    let mut r0 = c0;
+    if r0.cross(c1).dot(c2) < 0.0 {
+        sx = -sx;
+        r0 = -r0;
+        // Recompute c2 strictly orthogonal in case of noisy shear.
+        c2 = r0.cross(c1).normalize_or(c2);
+    }
+
+    let rotation_deg = extract_ue_rotator_deg(r0, c1, c2);
+    let safe_sx = if sx.abs() < 1e-4 { 1.0 } else { sx };
+    let safe_sy = if sy.abs() < 1e-4 { 1.0 } else { sy };
+    let safe_sz = if sz.abs() < 1e-4 { 1.0 } else { sz };
+
+    UeTransformTrs {
+        location_cm,
+        rotation_deg,
+        scale: [safe_sx, safe_sy, safe_sz],
+    }
+}
+
+/// Extract UE5 `FRotator [Pitch, Yaw, Roll]` (in degrees) from a proper orthonormal basis
+/// `(r0, r1, r2)` where `r_k` are the columns of `M_col = M_row^T` (`FRotationMatrix`).
+fn extract_ue_rotator_deg(r0: DVec3, r1: DVec3, r2: DVec3) -> [f64; 3] {
+    // From UE5 FRotationTranslationMatrix (transposed to column vectors):
+    //   r0 = (CP*CY, CP*SY, SP)
+    //   r1 = (SR*SP*CY - CR*SY, SR*SP*SY + CR*CY, -SR*CP)
+    //   r2 = (-(CR*SP*CY + SR*SY), CY*SR - CR*SP*SY, CR*CP)
+    let pitch_rad = r0.z.clamp(-1.0, 1.0).asin();
+    let (yaw_rad, roll_rad) = if r0.z.abs() < 0.999_99 {
+        let yaw = r0.y.atan2(r0.x);
+        let roll = (-r1.z).atan2(r2.z);
+        (yaw, roll)
+    } else {
+        // Gimbal lock (CP ~ 0): fold rotation cleanly into Yaw with Roll = 0.
+        let yaw = (-r1.x).atan2(r1.y);
+        (yaw, 0.0)
+    };
+    [
+        pitch_rad.to_degrees(),
+        yaw_rad.to_degrees(),
+        roll_rad.to_degrees(),
+    ]
+}
+
+/// Build the exact UE5 column-vector rotation matrix `M_col = FRotationMatrix(pitch, yaw, roll)^T`
+/// for verifying TRS round-trips and transforming bounding boxes.
+#[must_use]
+pub fn ue_rotator_deg_to_mat3(rot_deg: [f64; 3]) -> DMat3 {
+    let (sp, cp) = rot_deg[0].to_radians().sin_cos();
+    let (sy, cy) = rot_deg[1].to_radians().sin_cos();
+    let (sr, cr) = rot_deg[2].to_radians().sin_cos();
+
+    let c0 = DVec3::new(cp * cy, cp * sy, sp);
+    let c1 = DVec3::new(sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp);
+    let c2 = DVec3::new(-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp);
+    DMat3::from_cols(c0, c1, c2)
+}
+
+const CONIFER_TOKENS: &[&str] = &[
+    "PINE", "SPRUCE", "FIR", "CONIFER", "CYPRESS", "CEDAR", "LARCH", "HEMLOCK",
+];
+const BROADLEAF_TOKENS: &[&str] = &[
+    "OAK",
+    "BIRCH",
+    "TREE",
+    "TREES",
+    "POPLAR",
+    "ASH",
+    "BEECH",
+    "MAPLE",
+    "WILLOW",
+    "ALDER",
+    "EUCALYPTUS",
+    "OLIVE",
+    "OLIVETREE",
+    "PALM",
+    "CHESTNUT",
+    "WALNUT",
+    "SYCAMORE",
+];
+const SHRUB_TOKENS: &[&str] = &[
+    "BUSH",
+    "BUSHES",
+    "SHRUB",
+    "SHRUBS",
+    "FERN",
+    "FERNS",
+    "BOXTHORN",
+    "HEATHER",
+    "BRAMBLE",
+    "GORSE",
+    "AZALEA",
+    "BROOM",
+    "THICKET",
+    "UNDERGROWTH",
+];
+const NON_FOLIAGE_OVERRIDE_TOKENS: &[&str] = &[
+    "SIGN",
+    "POST",
+    "POLE",
+    "HOUSE",
+    "BARN",
+    "CHALET",
+    "ROOF",
+    "WALL",
+    "FENCE",
+    "BRIDGE",
+    "GATE",
+    "ARCH",
+    "BANNER",
+    "CAR",
+    "TRUCK",
+    "VAN",
+    "TENT",
+    "BARRIER",
+    "GUARDRAIL",
+    "TOWER",
+    "PYLON",
+    "LAMP",
+    "LIGHT",
+    "BENCH",
+    "TABLE",
+    "CRATE",
+    "BARREL",
+    "BUILDING",
+    "SHED",
+    "CABIN",
+];
+
+/// Token-safe foliage species classifier for WRCG prop nodes / `.PSI` paths.
+///
+/// Splits identifiers on non-alphanumeric boundaries (and camelCase/digit boundaries) so `"ALPINE"`
+/// never falsely matches `"PINE"`, and explicitly rejects man-made structures (signs, houses, fences).
+/// Returns `Some("pine" | "oak" | "shrub")` when the prop is a vegetation tree/bush owned by the
+/// stock ACR 0.7 HISM foliage pipeline, or `None` when it is a regular visual prop to cook as a `.P3D`.
+fn is_excluded_backdrop_or_hedge_flora(combined: &str) -> bool {
+    let up = combined.to_ascii_uppercase();
+    up.contains("BUSH_VEGETABLE")
+        || up.contains("PINE_BILLBOARD")
+        || up.contains("TREE_BILLBOARD")
+        || up.contains("FOREST_BILLBOARD")
+}
+
+#[must_use]
+pub fn classify_foliage_hism_species(node_name: &str, psi_path: &str) -> Option<&'static str> {
+    let combined = format!("{node_name} {psi_path}");
+    if is_excluded_backdrop_or_hedge_flora(&combined)
+        || has_any_token(&combined, NON_FOLIAGE_OVERRIDE_TOKENS)
+    {
+        return None;
+    }
+    if has_any_token(&combined, CONIFER_TOKENS) {
+        return Some("pine");
+    }
+    if has_any_token(&combined, BROADLEAF_TOKENS) {
+        return Some("oak");
+    }
+    if has_any_token(&combined, SHRUB_TOKENS) {
+        return Some("shrub");
+    }
+    None
+}
+
+const EXCLUDED_STATIC_PROP_TOKENS: &[&str] = &[
+    "PUBLIC",
+    "MARSHAL",
+    "SPECTATOR",
+    "CROWD",
+    "CUTGRASS",
+    "GRASSPACK",
+    "MEADOWGRASS",
+    "WILDGRASS",
+    "GRASSFLUFFY",
+    "FLOWER",
+    "DANDELION",
+];
+
+/// Anchor a wide roadside billboard/sign (`width > 1.5 m`, ground-resting `local_min_z <= 0.35 m`)
+/// onto a sloped post-conformed terrain surface by sampling both left & right horizontal endpoints
+/// and lowering the origin to `min(z_left, z_right) - 0.04 m` whenever either end would hover.
+#[must_use]
+pub fn snap_wide_roadside_prop_z_cm(
+    sampler: &TerrainSurfaceSampler,
+    world_transform: Mat4,
+    local_min_m: [f32; 3],
+    local_max_m: [f32; 3],
+    shift_z_m: f32,
+    current_z_cm: f64,
+) -> f64 {
+    if local_min_m[2] > 0.35 {
+        return current_z_cm;
+    }
+    let width_x = (local_max_m[0] - local_min_m[0]).abs();
+    let width_y = (local_max_m[1] - local_min_m[1]).abs();
+    if width_x.max(width_y) <= 1.5 {
+        return current_z_cm;
+    }
+    let (p_left, p_right) = if width_x >= width_y {
+        (
+            world_transform.transform_point3(Vec3::new(local_min_m[0], 0.0, 0.0)),
+            world_transform.transform_point3(Vec3::new(local_max_m[0], 0.0, 0.0)),
+        )
+    } else {
+        (
+            world_transform.transform_point3(Vec3::new(0.0, local_min_m[1], 0.0)),
+            world_transform.transform_point3(Vec3::new(0.0, local_max_m[1], 0.0)),
+        )
+    };
+    let (Some(zl), Some(zr)) = (
+        sampler.sample_z(p_left.x, p_left.y),
+        sampler.sample_z(p_right.x, p_right.y),
+    ) else {
+        return current_z_cm;
+    };
+    let min_surface_z_m = zl.min(zr) - 0.04;
+    let target_z_cm = f64::from(min_surface_z_m - shift_z_m) * 100.0;
+    // Only pull down gently when hovering (`<= 0.60 m` above terrain); never snap overhead arches.
+    if current_z_cm > target_z_cm && (current_z_cm - target_z_cm) <= 60.0 {
+        target_z_cm
+    } else {
+        current_z_cm
+    }
+}
+
+/// Token-safe foliage species key classifier for WRCG prop nodes / `.PSI` paths.
+///
+/// Checks `NON_FOLIAGE_OVERRIDE_TOKENS` first (so `WALL_BAMBOO_01_MIDDLE01`, signs, and fences
+/// remain solid static props). Routes exotic species absent from stock ACR 0.7 (cacti, mesquite,
+/// acacia, baobab, euphorbe, tipuana, palms, etc.) to `"native_flora:<UPPER_STEM>"` while leaving
+/// European/Med/Nordic/Welsh species on `"pine" | "oak" | "shrub"`.
+#[must_use]
+pub fn classify_foliage_hism_species_key(node_name: &str, psi_path: &str) -> Option<String> {
+    let combined = format!("{node_name} {psi_path}");
+    if is_excluded_backdrop_or_hedge_flora(&combined)
+        || has_any_token(&combined, NON_FOLIAGE_OVERRIDE_TOKENS)
+    {
+        return None;
+    }
+    if is_exotic_native_flora_token(node_name) || is_exotic_native_flora_token(psi_path) {
+        let src = if is_exotic_native_flora_token(psi_path) {
+            psi_path
+        } else {
+            node_name
+        };
+        return Some(native_flora_species_key(src));
+    }
+    classify_foliage_hism_species(node_name, psi_path).map(str::to_string)
+}
+
+/// True if this WRCG prop is a foliage tree/bush, static 2D WRCG grass/flower card (which carries
+/// incompatible `_BBNRM` billboard sphere-normals), or frozen WRCG human statue (`PUBLIC`/
+/// `MARSHAL_WOMAN`/`SPECTATOR`) and should therefore NOT be cooked as a static `.P3D` prop actor.
+#[must_use]
+pub fn is_foliage_hism_prop(node_name: &str, psi_path: &str) -> bool {
+    if classify_foliage_hism_species_key(node_name, psi_path).is_some() {
+        return true;
+    }
+    let combined = format!("{node_name} {psi_path}");
+    !has_any_token(&combined, NON_FOLIAGE_OVERRIDE_TOKENS)
+        && has_any_token(&combined, EXCLUDED_STATIC_PROP_TOKENS)
+}
+
+/// Split `text` into uppercase alphanumeric word tokens (splitting on punctuation, slashes,
+/// underscores, digits, and camelCase transitions) and test membership against `targets`.
+#[must_use]
+pub fn has_any_token(text: &str, targets: &[&str]) -> bool {
+    let mut token = String::new();
+    let mut prev_lower = false;
+    for ch in text.chars() {
+        if ch.is_ascii_alphabetic() {
+            if prev_lower && ch.is_ascii_uppercase() && !token.is_empty() {
+                if targets.contains(&token.as_str()) {
+                    return true;
+                }
+                token.clear();
+            }
+            prev_lower = ch.is_ascii_lowercase();
+            token.push(ch.to_ascii_uppercase());
+        } else {
+            if !token.is_empty() {
+                if targets.contains(&token.as_str()) {
+                    return true;
+                }
+                token.clear();
+            }
+            prev_lower = false;
+        }
+    }
+    !token.is_empty() && targets.contains(&token.as_str())
+}
+
+/// Returns `true` for frozen animated airborne/wildlife props (`CMN_HELICOPTER*`, `DRONE`,
+/// `OBJ_BIRD*`, `ELEPHANT`, `GIRAFFE`, `HORSE`) and pole-less bone-animated flags (`FLAG_*` /
+/// `DRAPEAU_*` whose model-space `lod0_min_z_m > 2.0 m`).
+///
+/// Shared by static prop cooking, breakable prop promotion, and collision emission (callable
+/// from `pipeline.rs` in Wave 2).
+#[must_use]
+pub fn is_excluded_unanimated_or_floating_prop(
+    node_name: &str,
+    psi_path: &str,
+    lod0_min_z_m: Option<f32>,
+) -> bool {
+    const WILDLIFE_NON_EXCLUDE_TOKENS: &[&str] = &[
+        "SIGN",
+        "POSTER",
+        "BILLBOARD",
+        "BANNER",
+        "SAWHORSE",
+        "STATUE",
+        "DECALS",
+        "DECAL",
+    ];
+    let combined = format!("{node_name} {psi_path}");
+    let upper = combined.to_ascii_uppercase();
+    if upper.contains("CMN_HELICOPTER") || upper.contains("OBJ_BIRD") {
+        return true;
+    }
+    if !has_any_token(&combined, WILDLIFE_NON_EXCLUDE_TOKENS)
+        && has_any_token(&combined, &["DRONE", "ELEPHANT", "GIRAFFE", "HORSE"])
+    {
+        return true;
+    }
+    has_any_token(&combined, &["FLAG", "DRAPEAU"]) && lod0_min_z_m.is_some_and(|z| z > 2.0)
+}
+
+/// Measured alpha coverage fractions (`0.0..=1.0`) for a decoded `.PTX` diffuse texture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AlphaCoverageStats {
+    /// Fraction of pixels with alpha `< 85`.
+    pub transparent: f32,
+    /// Fraction of pixels with alpha `> 85`.
+    pub opaque: f32,
+    /// Fraction of pixels with alpha `>= 200`.
+    pub solid: f32,
+}
+
+impl AlphaCoverageStats {
+    #[must_use]
+    pub(crate) fn from_rgba(rgba: &[u8]) -> Self {
+        let total = rgba.len() / 4;
+        if total == 0 {
+            return Self {
+                transparent: 0.0,
+                opaque: 1.0,
+                solid: 1.0,
+            };
+        }
+        let mut transparent = 0usize;
+        let mut opaque = 0usize;
+        let mut solid = 0usize;
+        for px in rgba.as_chunks::<4>().0 {
+            let a = px[3];
+            if a < 85 {
+                transparent += 1;
+            } else if a > 85 {
+                opaque += 1;
+                if a >= 200 {
+                    solid += 1;
+                }
+            }
+        }
+        let inv = 1.0 / (total as f32);
+        Self {
+            transparent: (transparent as f32) * inv,
+            opaque: (opaque as f32) * inv,
+            solid: (solid as f32) * inv,
+        }
+    }
+
+    /// True when the texture carries a crisp binary alpha cutout (e.g. `BANANAPLANT` leaves).
+    #[must_use]
+    pub(crate) fn has_meaningful_cutout(self) -> bool {
+        self.transparent >= 0.05 && self.opaque >= 0.05 && self.solid >= 0.05
+    }
+
+    /// True when virtually zero pixels pass an opaque threshold (e.g. `PAL_ROTATION_DIFF`).
+    #[must_use]
+    pub(crate) fn is_zero_opaque_blur(self) -> bool {
+        self.opaque < 0.01
+    }
+}
+
+fn is_rotor_blur_material_name(source_path: &str, diffuse_map: Option<&str>) -> bool {
+    let hay = format!("{source_path} {}", diffuse_map.unwrap_or("")).to_ascii_uppercase();
+    [
+        "PALE_ROTATE",
+        "PAL_ROTATION",
+        "ROTOR_BLUR",
+        "ROTORBLUR",
+        "HELICES",
+    ]
+    .iter()
+    .any(|tok| hay.contains(tok))
+}
+
+fn should_skip_translucent_blur_section(
+    mat: &ExtractedPbrMaterial,
+    alpha_stats: Option<AlphaCoverageStats>,
+) -> bool {
+    if !mat.has_blend || mat.alpha_tested {
+        return false;
+    }
+    let Some(stats) = alpha_stats else {
+        return false;
+    };
+    stats.is_zero_opaque_blur()
+        || (is_rotor_blur_material_name(&mat.source_path, mat.diffuse_map.as_deref())
+            && stats.solid < 0.15)
+}
+
+pub(crate) fn is_foliage_or_plant_material_hint(mat: &ExtractedPbrMaterial) -> bool {
+    const PLANT_TOKENS: &[&str] = &[
+        "LEAF", "LEAVES", "FROND", "PLANT", "BANANA", "FLOWER", "FOLIAGE", "BRANCH", "FERN",
+        "VINE", "IVY", "PALM", "GRASS", "BUSH", "SHRUB", "CACTUS", "TREE", "HEDGE",
+    ];
+    let hay = format!(
+        "{} {} {}",
+        mat.shader,
+        mat.source_path,
+        mat.diffuse_map.as_deref().unwrap_or("")
+    );
+    has_any_token(&hay, PLANT_TOKENS)
+}
+
+pub(crate) fn probe_ptx_alpha_coverage(
+    wrcg_fs: &WrcgFs,
+    pkgs: Option<&PkgCollection>,
+    vpath: &str,
+    cache: &mut HashMap<String, Option<AlphaCoverageStats>>,
+) -> Option<AlphaCoverageStats> {
+    let key = normalize_vpath_key(vpath);
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
+    }
+    let result = (|| {
+        let raw = wrcg_fs.read_bytes_with_pkg(vpath, pkgs).ok()?;
+        let ptx = read_ptx(&raw).ok()?;
+        if !matches!(
+            ptx.format,
+            PtxFormat::Bc2
+                | PtxFormat::Bc3
+                | PtxFormat::Bc7
+                | PtxFormat::Rgba8
+                | PtxFormat::Bgra8
+                | PtxFormat::Rgba16f
+        ) {
+            return None;
+        }
+        // Choose the smallest mip >= 32 px for fast deterministic coverage measurement.
+        let mip = ptx
+            .mips
+            .iter()
+            .rev()
+            .find(|m| m.width.min(m.height) >= 32)
+            .or_else(|| ptx.mips.first())?;
+        let rgba = decode_surface_rgba8(ptx.format, mip.width, mip.height, &mip.data).ok()?;
+        Some(AlphaCoverageStats::from_rgba(&rgba))
+    })();
+    cache.insert(key, result);
+    result
+}
+
+/// Suffix tagging an optional warmed foliage `Subsurface` texture inside [`CookedTextureLookup`].
+pub(crate) const SUBSURFACE_KEY_SUFFIX: &str = "::SUBSURFACE";
+
+/// Canonical [`CookedTextureLookup`] key for an optional warmed foliage `Subsurface` texture.
+#[must_use]
+pub(crate) fn subsurface_texture_key(diff_uri: &str) -> String {
+    format!("{diff_uri}{SUBSURFACE_KEY_SUFFIX}")
+}
+
+/// Separator joining a diffuse `.PTX` URI and its paired Houdini `AlphaMap` `.PTX` URI inside
+/// [`CookedTextureLookup`] so masked leaf cutouts never overwrite non-alpha diffuse consumers.
+pub(crate) const MERGED_ALPHA_KEY_SEP: &str = "::ALPHA::";
+
+/// Build the canonical [`CookedTextureLookup`] key for a `DiffuseMap` + `AlphaMap` BC3 texture.
+#[must_use]
+pub(crate) fn merged_alpha_diffuse_key(diff_uri: &str, alpha_uri: &str) -> String {
+    format!("{diff_uri}{MERGED_ALPHA_KEY_SEP}{alpha_uri}")
+}
+
+/// Fast lookup index from WRCG virtual `.PTX` path (or sanitized stem) to its cooked UE5
+/// `(package_path, object_name)` pair.
+#[derive(Debug, Default)]
+pub struct CookedTextureLookup {
+    by_vpath: HashMap<String, (String, String)>,
+    by_stem: HashMap<String, (String, String)>,
+}
+
+impl CookedTextureLookup {
+    /// Register one cooked texture into the lookup index.
+    pub fn insert(&mut self, source_vpath: Option<&str>, package_path: &str, object_name: &str) {
+        let pair = (package_path.to_string(), object_name.to_string());
+        if let Some(vp) = source_vpath {
+            self.by_vpath.insert(normalize_vpath_key(vp), pair.clone());
+            // Never derive a `by_stem` entry from composite keys (`diff::ALPHA::alpha` or
+            // `diff::SUBSURFACE`), or they would collide with raw diffuse/alpha stems.
+            if !vp.contains(MERGED_ALPHA_KEY_SEP)
+                && !vp.contains(SUBSURFACE_KEY_SUFFIX)
+                && let Some(stem) = Path::new(vp).file_stem().and_then(|s| s.to_str())
+            {
+                self.by_stem
+                    .entry(sanitize_ue_asset_token(stem).to_ascii_uppercase())
+                    .or_insert_with(|| pair.clone());
+            }
+        }
+        if source_vpath.is_some_and(|vp| vp.contains(SUBSURFACE_KEY_SUFFIX)) {
+            return;
+        }
+        let obj_up = object_name.to_ascii_uppercase();
+        let stripped = obj_up
+            .strip_prefix("T_")
+            .unwrap_or(&obj_up)
+            .strip_suffix("_L")
+            .unwrap_or_else(|| obj_up.strip_prefix("T_").unwrap_or(&obj_up));
+        self.by_stem.entry(stripped.to_string()).or_insert(pair);
+    }
+
+    /// Resolve a WRCG virtual `.PTX` path (exact path first, falling back to normalized stem)
+    /// into its cooked UE5 `(package_path, object_name)` reference.
+    #[must_use]
+    pub fn resolve(&self, vpath: &str) -> Option<(&str, &str)> {
+        let key = normalize_vpath_key(vpath);
+        if let Some((pkg, obj)) = self.by_vpath.get(&key) {
+            return Some((pkg.as_str(), obj.as_str()));
+        }
+        if key.contains(MERGED_ALPHA_KEY_SEP) || key.contains(SUBSURFACE_KEY_SUFFIX) {
+            return None;
+        }
+        let stem = Path::new(&key).file_stem().and_then(|s| s.to_str())?;
+        let clean_stem = sanitize_ue_asset_token(stem).to_ascii_uppercase();
+        self.by_stem
+            .get(&clean_stem)
+            .map(|(pkg, obj)| (pkg.as_str(), obj.as_str()))
+    }
+}
+
+/// Normalize a WRCG virtual path (`DATA:/...`, `WIN32/...`, backslashes) into a canonical
+/// uppercase slash-separated lookup key.
+#[must_use]
+pub fn normalize_vpath_key(vpath: &str) -> String {
+    let slash = vpath.trim().replace('\\', "/").to_ascii_uppercase();
+    let stripped = slash
+        .strip_prefix("DATA:/")
+        .or_else(|| slash.strip_prefix("WIN32/"))
+        .unwrap_or(&slash);
+    stripped.trim_start_matches('/').to_string()
+}
+
+/// Sanitize an arbitrary WRCG asset stem into a valid UE5 object/package name token.
+#[must_use]
+pub fn sanitize_ue_asset_token(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        out.push_str("Asset");
+    }
+    out
+}
+
+/// Mid-distance proximity threshold (m) for `512x512` non-road terrain tiles.
+pub const MID_TERRAIN_TILE_DIST_M: f32 = 450.0;
+/// Baked terrain tile albedo resolution for mid-distance non-road tiles (`<= 450 m`).
+pub const MID_TERRAIN_ALBEDO_RES: u32 = 512;
+/// Baked terrain tile albedo resolution for distant non-road tiles (`> 450 m`).
+pub const FAR_TERRAIN_ALBEDO_RES: u32 = 256;
+
+/// Compute the minimum 2D horizontal distance (in WRCG meters) from a `128 m x 128 m` terrain tile
+/// `[tile_x * 128, (tile_x + 1) * 128] x [tile_y * 128, (tile_y + 1) * 128]` to the stage route.
+#[must_use]
+pub fn terrain_tile_distance_to_route_m(tile_x: i32, tile_y: i32, route: &[RoutePoint]) -> f32 {
+    if route.is_empty() {
+        return 0.0;
+    }
+    let min_x = f64::from(tile_x) * f64::from(TILE_SIZE_M);
+    let max_x = min_x + f64::from(TILE_SIZE_M);
+    let min_y = f64::from(tile_y) * f64::from(TILE_SIZE_M);
+    let max_y = min_y + f64::from(TILE_SIZE_M);
+
+    let mut min_d2 = f64::INFINITY;
+    // Sample every 4th 1 m route point (4 m step) — max error vs exact 1 m point is < 2 m.
+    for rp in route.iter().step_by(4) {
+        let cx = rp.pos.x.clamp(min_x, max_x);
+        let cy = rp.pos.y.clamp(min_y, max_y);
+        let dx = rp.pos.x - cx;
+        let dy = rp.pos.y - cy;
+        let d2 = dx * dx + dy * dy;
+        if d2 < min_d2 {
+            min_d2 = d2;
+            if d2 == 0.0 {
+                return 0.0;
+            }
+        }
+    }
+    min_d2.sqrt() as f32
+}
+
+/// Plan baked inline BC1 terrain tile albedo resolutions under the Hybrid Road-Tile Architecture:
+/// - Every tile overlapping ground-level `.PRM` road geometry (`touches_road == true`, including
+///   secondary aprons/junctions) gets `road_tile_resolution` (default `4096`, normalized to a
+///   `512..=4096` power of two) so road + `0.8 m` feathered fringe stay razor sharp.
+/// - Non-road tiles stay compact: `512` BC1 within `450 m` of the route, `256` BC1 farther out.
+#[must_use]
+pub fn plan_terrain_tile_albedo_resolutions(
+    tiles: &[(i32, i32)],
+    route: &[RoutePoint],
+    road_tris: &[WorldTri],
+    road_tile_resolution: u32,
+) -> HashMap<(i32, i32), u32> {
+    let road_res = stage_core::config::normalize_road_tile_resolution(road_tile_resolution);
+    let mut out = HashMap::with_capacity(tiles.len());
+    for &(tx, ty) in tiles {
+        let bounds = [
+            tx as f32 * TILE_SIZE_M,
+            ty as f32 * TILE_SIZE_M,
+            TILE_SIZE_M,
+        ];
+        let touches_road = !road_tris.is_empty()
+            && tile_touches_road_geometry(
+                bounds,
+                road_tris,
+                crate::road_bake::ROAD_MAX_OVERLAY_FRINGE_M,
+            );
+        let res = if touches_road {
+            road_res
+        } else {
+            let dist_m = terrain_tile_distance_to_route_m(tx, ty, route);
+            if dist_m <= MID_TERRAIN_TILE_DIST_M {
+                MID_TERRAIN_ALBEDO_RES
+            } else {
+                FAR_TERRAIN_ALBEDO_RES
+            }
+        };
+        out.insert((tx, ty), res);
+    }
+    out
+}
+
+/// Input entry for filtering placed props through [`evaluate_route_clearance`].
+#[derive(Debug, Clone)]
+pub struct PropClearanceEntry {
+    pub instance_key: String,
+    pub psi_path: String,
+    /// Local mesh AABB min in WRCG meters.
+    pub local_min_m: [f32; 3],
+    /// Local mesh AABB max in WRCG meters.
+    pub local_max_m: [f32; 3],
+    /// Prop instance world transform in WRCG meters.
+    pub world_transform: Mat4,
+}
+
+/// Transform a local AABB `[min, max]` by `world_transform` into a world-space WRCG AABB.
+#[must_use]
+pub fn transform_local_aabb_wrcg(
+    local_min_m: [f32; 3],
+    local_max_m: [f32; 3],
+    world_transform: Mat4,
+) -> (DVec3, DVec3) {
+    let mut wmin = DVec3::splat(f64::INFINITY);
+    let mut wmax = DVec3::splat(f64::NEG_INFINITY);
+    for ix in 0..2 {
+        let x = if ix == 0 {
+            local_min_m[0]
+        } else {
+            local_max_m[0]
+        };
+        for iy in 0..2 {
+            let y = if iy == 0 {
+                local_min_m[1]
+            } else {
+                local_max_m[1]
+            };
+            for iz in 0..2 {
+                let z = if iz == 0 {
+                    local_min_m[2]
+                } else {
+                    local_max_m[2]
+                };
+                let wp = world_transform.transform_point3(Vec3::new(x, y, z));
+                let wd = DVec3::new(f64::from(wp.x), f64::from(wp.y), f64::from(wp.z));
+                wmin = wmin.min(wd);
+                wmax = wmax.max(wd);
+            }
+        }
+    }
+    (wmin, wmax)
+}
+
+/// Evaluate route clearance for placed prop instances and return the set of `instance_key`s
+/// excluded for protruding into the 2.1 m road corridor at car-body height (`0.25 m .. 1.85 m`),
+/// while preserving overhead arches/bridges/banners above `1.85 m`.
+#[must_use]
+pub fn excluded_prop_keys_by_clearance(
+    enabled: bool,
+    route: &[RoutePoint],
+    entries: &[PropClearanceEntry],
+    keep_paths: &[String],
+) -> HashSet<String> {
+    if !enabled || route.is_empty() || entries.is_empty() {
+        return HashSet::new();
+    }
+    let candidates: Vec<ClearanceCandidate> = entries
+        .iter()
+        .map(|entry| {
+            let (bbox_min, bbox_max) = transform_local_aabb_wrcg(
+                entry.local_min_m,
+                entry.local_max_m,
+                entry.world_transform,
+            );
+            ClearanceCandidate {
+                source_path: entry.instance_key.clone(),
+                psi: entry.psi_path.replace('\\', "/"),
+                bbox_min,
+                bbox_max,
+            }
+        })
+        .collect();
+    let report = evaluate_route_clearance(enabled, route, &candidates, keep_paths);
+    report.excluded_paths.into_iter().collect()
+}
+
+/// Request parameters for cooking (or reusing) a deduplicated official ACR 0.7 MIC.
+pub(crate) struct CachedMaterialSpec<'a> {
+    pub archetype: DonorArchetype,
+    pub name_hint: &'a str,
+    pub prefix: &'a str,
+    pub diffuse: Option<(&'a str, &'a str)>,
+    pub normal: Option<(&'a str, &'a str)>,
+    pub orm: Option<(&'a str, &'a str)>,
+    pub emissive: Option<(&'a str, &'a str)>,
+    pub emissive_color: Option<[f32; 4]>,
+    pub tint_rgba: Option<[f32; 4]>,
+    pub uv_tiling: Option<f32>,
+}
+
+type MaterialDedupKey = (
+    DonorArchetype,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    [u32; 4],
+    Option<u32>,
+    String,
+);
+
+/// Deduplicating cache for cloned official ACR 0.7 `MaterialInstanceConstant`s under a target
+/// content directory (e.g. `Materials/Road` or `Props/Materials`).
+pub(crate) struct PbrMaterialCache<'a> {
+    donors: &'a DonorClonerPool,
+    out_dir: PathBuf,
+    ue_base: String,
+    default_matte_orm: Option<(String, String)>,
+    cache: HashMap<MaterialDedupKey, (String, String)>,
+    used_names: HashSet<String>,
+    cloned_count: usize,
+}
+
+impl<'a> PbrMaterialCache<'a> {
+    #[must_use]
+    pub(crate) fn new(donors: &'a DonorClonerPool, out_dir: PathBuf, ue_base: String) -> Self {
+        Self {
+            donors,
+            out_dir,
+            ue_base,
+            default_matte_orm: None,
+            cache: HashMap::new(),
+            used_names: HashSet::new(),
+            cloned_count: 0,
+        }
+    }
+
+    /// Configure the stage-wide neutral matte dielectric ORM (`T_<Stage>DefaultMatteL`) that is
+    /// automatically bound whenever `spec.orm` is `None` (preventing flags/fences/props from
+    /// inheriting dark or metallic stock donor `_L` textures).
+    #[must_use]
+    pub(crate) fn with_default_matte_orm(mut self, orm: Option<(String, String)>) -> Self {
+        self.default_matte_orm = orm;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn cloned_count(&self) -> usize {
+        self.cloned_count
+    }
+
+    #[must_use]
+    pub(crate) fn default_matte_orm(&self) -> Option<&(String, String)> {
+        self.default_matte_orm.as_ref()
+    }
+
+    /// Return an existing deduplicated `(package_path, object_name)` for `spec`, or clone & write
+    /// a fresh official ACR 0.7 MIC to disk.
+    pub(crate) fn get_or_cook(
+        &mut self,
+        spec: &CachedMaterialSpec<'_>,
+    ) -> Result<Option<(String, String)>> {
+        if !self.donors.has_any() {
+            return Ok(None);
+        }
+        let skip_orm = matches!(
+            spec.archetype,
+            DonorArchetype::Water | DonorArchetype::Glass
+        ) || (spec.archetype == DonorArchetype::FoliageTwoSided
+            && self.donors.has_foliage_two_sided());
+        let effective_orm: Option<(String, String)> = if skip_orm {
+            None
+        } else {
+            spec.orm
+                .map(|(p, o)| (p.to_string(), o.to_string()))
+                .or_else(|| self.default_matte_orm.clone())
+        };
+        let effective_nrm: Option<(String, String)> = if skip_orm {
+            None
+        } else {
+            spec.normal.map(|(p, o)| (p.to_string(), o.to_string()))
+        };
+        // Puddles/wet decals use the official matte `MI_AsphaltPuddleIrregular_00` baseline
+        // (donor `M_MasterDecals` default `RoughnessMax = 1.0`); dynamic weather wetness drives
+        // gloss when raining instead of forcing mirror-gloss puddles on dry stages.
+        let tint = spec.tint_rgba.unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        let key: MaterialDedupKey = (
+            spec.archetype,
+            spec.diffuse.map(|(p, _)| p.to_string()),
+            effective_nrm.as_ref().map(|(p, _)| p.clone()),
+            effective_orm.as_ref().map(|(p, _)| p.clone()),
+            spec.emissive.map(|(p, _)| p.to_string()),
+            [
+                tint[0].to_bits(),
+                tint[1].to_bits(),
+                tint[2].to_bits(),
+                tint[3].to_bits(),
+            ],
+            spec.uv_tiling.map(f32::to_bits),
+            spec.prefix.to_string(),
+        );
+        if let Some(existing) = self.cache.get(&key) {
+            return Ok(Some(existing.clone()));
+        }
+
+        let clean_hint = sanitize_ue_asset_token(spec.name_hint);
+        let short_hint: String = clean_hint.chars().take(48).collect();
+        let base_obj = format!("{}_{short_hint}", spec.prefix);
+        let obj_name = self.allocate_unique_name(&base_obj);
+        let pkg_path = format!("{}/{obj_name}", self.ue_base);
+
+        let req = TextureCloneRequest {
+            target_package_path: pkg_path.clone(),
+            target_object_name: obj_name.clone(),
+            diffuse: spec.diffuse.map(|(p, o)| (p.to_string(), o.to_string())),
+            normal: effective_nrm,
+            orm: effective_orm,
+            emissive: spec.emissive.map(|(p, o)| (p.to_string(), o.to_string())),
+            emissive_color: spec.emissive_color,
+            tint_rgba: Some(tint),
+            uv_tiling: spec.uv_tiling,
+            ..Default::default()
+        };
+        let out_uasset = self.out_dir.join(format!("{obj_name}.uasset"));
+        if !self
+            .donors
+            .clone_and_write(spec.archetype, &req, &out_uasset)?
+        {
+            return Ok(None);
+        }
+        self.cloned_count += 1;
+        let pair = (pkg_path, obj_name);
+        self.cache.insert(key, pair.clone());
+        Ok(Some(pair))
+    }
+
+    fn allocate_unique_name(&mut self, base: &str) -> String {
+        if self.used_names.insert(base.to_ascii_uppercase()) {
+            return base.to_string();
+        }
+        let mut suffix = 2u32;
+        loop {
+            let cand = format!("{base}_{suffix:02}");
+            if self.used_names.insert(cand.to_ascii_uppercase()) {
+                return cand;
+            }
+            suffix += 1;
+        }
+    }
+}
+
+/// Route a native WRCG `.P3D` flora material slot on `alpha_tested` or measured alpha cutout.
+///
+/// Houdini-authored `*_BARK.PMA` slots carry `class = WrcgMaterialClass::Foliage` (and often sit
+/// under `.../FOLIAGE/...`) with `alpha_tested = false`, while `*_LEAVES.PMA`/`*_BB.PMA` carry
+/// `alpha_tested = true`. Prop-library plant atlases such as `BANANAPLANT` `LEAVES.PMA` omit
+/// `Use AlphaTest` while shipping a cutout diffuse `.PTX`, so `alpha_stats` promotes those to
+/// `FoliageTwoSided` (`M_SpeedTree`, `MSM_TwoSidedFoliage`, wind disabled) without affecting solid
+/// trunks/cacti.
+#[must_use]
+pub(crate) fn classify_native_flora_material_archetype_with_alpha(
+    mat: &ExtractedPbrMaterial,
+    alpha_stats: Option<AlphaCoverageStats>,
+) -> DonorArchetype {
+    if mat.alpha_tested
+        || (is_foliage_or_plant_material_hint(mat)
+            && alpha_stats.is_some_and(AlphaCoverageStats::has_meaningful_cutout))
+    {
+        DonorArchetype::FoliageTwoSided
+    } else {
+        DonorArchetype::Opaque
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn classify_native_flora_material_archetype(
+    mat: &ExtractedPbrMaterial,
+) -> DonorArchetype {
+    classify_native_flora_material_archetype_with_alpha(mat, None)
+}
+
+/// Minimum triangle count for a native flora LOD1/LOD2 to be retained (`> 8` skips `4v 2t`
+/// billboard LOD cards that rotate incorrectly inside static HISMs).
+pub(crate) const NATIVE_FLORA_MIN_LOD_TRIS: usize = 9;
+/// Cooked native flora height threshold (UE5 cm) separating large trees from small cacti/aloe.
+pub(crate) const NATIVE_FLORA_LARGE_TREE_HEIGHT_CM: f32 = 350.0;
+
+/// Cooked native WRCG `.P3D` exotic flora mesh metadata bound directly onto `HismActorSpec`.
+#[derive(Debug, Clone)]
+pub(crate) struct CookedNativeFloraMesh {
+    pub species_key: String,
+    pub package_path: String,
+    pub asset_name: String,
+    pub bounds: MeshBounds,
+    pub override_materials: Vec<(String, String)>,
+    pub is_large_tree: bool,
+}
+
+/// Drop 2-triangle billboard LOD levels (`total_tris <= 8`) while keeping genuine 3D LODs.
+#[must_use]
+pub(crate) fn filter_native_flora_extra_lods(
+    extra_lods: Vec<Vec<P3dRenderSection>>,
+) -> Vec<Vec<P3dRenderSection>> {
+    extra_lods
+        .into_iter()
+        .filter(|secs| {
+            let tris: usize = secs.iter().map(|s| s.indices.len() / 3).sum();
+            tris >= NATIVE_FLORA_MIN_LOD_TRIS
+        })
+        .collect()
+}
+
+/// Compute exact UE5 LH cm [`MeshBounds`] and `is_large_tree` (`height_cm >= 350`) from local
+/// WRCG meter extents matching `build_prop_static_mesh_with_lods` (`[x*100, -y*100, z*100]`).
+#[must_use]
+pub(crate) fn compute_native_flora_bounds(
+    local_min_m: [f32; 3],
+    local_max_m: [f32; 3],
+) -> (MeshBounds, bool) {
+    let ue_min = [
+        local_min_m[0] * 100.0,
+        -local_max_m[1] * 100.0,
+        local_min_m[2] * 100.0,
+    ];
+    let ue_max = [
+        local_max_m[0] * 100.0,
+        -local_min_m[1] * 100.0,
+        local_max_m[2] * 100.0,
+    ];
+    let origin = [
+        f32::midpoint(ue_min[0], ue_max[0]),
+        f32::midpoint(ue_min[1], ue_max[1]),
+        f32::midpoint(ue_min[2], ue_max[2]),
+    ];
+    let extent = [
+        ((ue_max[0] - ue_min[0]) * 0.5).max(1.0),
+        ((ue_max[1] - ue_min[1]) * 0.5).max(1.0),
+        ((ue_max[2] - ue_min[2]) * 0.5).max(1.0),
+    ];
+    let sphere_radius = (extent[0] * extent[0] + extent[1] * extent[1] + extent[2] * extent[2])
+        .sqrt()
+        .max(10.0);
+    let height_cm = ue_max[2] - ue_min[2];
+    (
+        MeshBounds::new(origin, extent, sphere_radius),
+        height_cm >= NATIVE_FLORA_LARGE_TREE_HEIGHT_CM,
+    )
+}
+
+/// Shared output context for cooking native WRCG `.P3D` flora `StaticMeshAsset`s.
+pub(crate) struct NativeFloraMeshBuildCtx<'a> {
+    pub wrcg_fs: &'a WrcgFs,
+    pub pkgs: Option<&'a PkgCollection>,
+    pub tex_lookup: &'a CookedTextureLookup,
+    pub foliage_dir: &'a Path,
+    pub env_ue_base: &'a str,
+    pub stage_name: &'a str,
+    pub is_snow: bool,
+    pub fallback_mat: (&'a str, &'a str),
+}
+
+/// Mutable material & alpha-coverage caches shared while cooking native flora `.P3D` assets.
+pub(crate) struct NativeFloraCookCaches<'a, 'b> {
+    pub mat_cache: &'a mut PbrMaterialCache<'b>,
+    pub alpha_cache: &'a mut HashMap<String, Option<AlphaCoverageStats>>,
+}
+
+/// Cook one exotic WRCG `.P3D` flora asset into a multi-LOD UE 5.6 `StaticMeshAsset` under
+/// `/Game/Environments/<Stage>/Foliage/<mesh_name>` with `NoCollision` and exact bounds.
+pub(crate) fn cook_native_flora_mesh_asset(
+    ctx: &NativeFloraMeshBuildCtx<'_>,
+    species_key: &str,
+    mesh_name: &str,
+    asset: &ExtractedPropAsset,
+    lod0: &[P3dRenderSection],
+    extra_lods: Vec<Vec<P3dRenderSection>>,
+    caches: &mut NativeFloraCookCaches<'_, '_>,
+) -> Result<Option<CookedNativeFloraMesh>> {
+    let mat_prefix = format!("MI_{}Flora", ctx.stage_name);
+    let mut by_mat: BTreeMap<String, (StaticMeshMaterialRef, Vec<P3dRenderSection>)> =
+        BTreeMap::new();
+    for sec in lod0 {
+        if sec.positions.is_empty() || sec.indices.len() < 3 {
+            continue;
+        }
+        let pbr_mat = resolve_prop_section_material(asset, sec);
+        let (pkg, obj) = resolve_flora_section_mic_pair(
+            pbr_mat,
+            caches.mat_cache,
+            ctx,
+            caches.alpha_cache,
+            &mat_prefix,
+        )?;
+        let entry = by_mat.entry(pkg.clone()).or_insert_with(|| {
+            let slot_name = format!("Slot_{}", sanitize_ue_asset_token(&obj));
+            (
+                StaticMeshMaterialRef {
+                    package_path: pkg,
+                    asset_name: obj,
+                    slot_name,
+                    class_name: MaterialImportClass::MaterialInstanceConstant,
+                },
+                Vec::new(),
+            )
+        });
+        entry.1.push(sec.clone());
+    }
+    if by_mat.is_empty() {
+        return Ok(None);
+    }
+
+    let slot_index_by_pkg: HashMap<String, usize> = by_mat
+        .keys()
+        .enumerate()
+        .map(|(i, k)| (k.clone(), i))
+        .collect();
+    let filtered_lods = filter_native_flora_extra_lods(extra_lods);
+    let mut mapped_extra_lods = Vec::with_capacity(filtered_lods.len());
+    for lod_secs in &filtered_lods {
+        let mut by_slot: BTreeMap<usize, Vec<P3dRenderSection>> = BTreeMap::new();
+        for sec in lod_secs {
+            if sec.positions.is_empty() || sec.indices.len() < 3 {
+                continue;
+            }
+            let pbr_mat = resolve_prop_section_material(asset, sec);
+            let (pkg, _) = resolve_flora_section_mic_pair(
+                pbr_mat,
+                caches.mat_cache,
+                ctx,
+                caches.alpha_cache,
+                &mat_prefix,
+            )?;
+            let slot_idx = slot_index_by_pkg.get(&pkg).copied().unwrap_or(0);
+            by_slot.entry(slot_idx).or_default().push(sec.clone());
+        }
+        if !by_slot.is_empty() {
+            mapped_extra_lods.push(by_slot.into_iter().collect());
+        }
+    }
+
+    let grouped_sections: Vec<_> = by_mat.into_values().collect();
+    let pkg_path = format!("{}/Foliage/{mesh_name}", ctx.env_ue_base);
+    let Some((sm, local_min_m, local_max_m)) = build_prop_static_mesh_with_lods(
+        &pkg_path,
+        mesh_name,
+        &grouped_sections,
+        &mapped_extra_lods,
+        None,
+    ) else {
+        return Ok(None);
+    };
+    fs::create_dir_all(ctx.foliage_dir)?;
+    sm.write_to_files(&ctx.foliage_dir.join(format!("{mesh_name}.uasset")))?;
+    let override_materials = grouped_sections
+        .iter()
+        .map(|(m, _)| (m.package_path.clone(), m.asset_name.clone()))
+        .collect();
+    let (bounds, is_large_tree) = compute_native_flora_bounds(local_min_m, local_max_m);
+    Ok(Some(CookedNativeFloraMesh {
+        species_key: species_key.to_string(),
+        package_path: pkg_path,
+        asset_name: mesh_name.to_string(),
+        bounds,
+        override_materials,
+        is_large_tree,
+    }))
+}
+
+struct MaterialCookOptions<'a> {
+    prefix: &'a str,
+    is_snow_stage: bool,
+    force_decal: bool,
+    tint_override: Option<[f32; 4]>,
+    archetype_override: Option<DonorArchetype>,
+    diffuse_override: Option<(&'a str, &'a str)>,
+    orm_override: Option<(&'a str, &'a str)>,
+}
+
+fn resolve_flora_section_mic_pair(
+    pbr_mat: Option<&ExtractedPbrMaterial>,
+    mat_cache: &mut PbrMaterialCache<'_>,
+    ctx: &NativeFloraMeshBuildCtx<'_>,
+    alpha_cache: &mut HashMap<String, Option<AlphaCoverageStats>>,
+    mat_prefix: &str,
+) -> Result<(String, String)> {
+    let pair = if let Some(m) = pbr_mat {
+        let alpha_stats = if !m.alpha_tested && is_foliage_or_plant_material_hint(m) {
+            m.diffuse_map
+                .as_deref()
+                .and_then(|vp| probe_ptx_alpha_coverage(ctx.wrcg_fs, ctx.pkgs, vp, alpha_cache))
+        } else {
+            None
+        };
+        cook_extracted_pbr_material_with_options(
+            mat_cache,
+            ctx.tex_lookup,
+            m,
+            &MaterialCookOptions {
+                prefix: mat_prefix,
+                is_snow_stage: ctx.is_snow,
+                force_decal: false,
+                tint_override: None,
+                archetype_override: Some(classify_native_flora_material_archetype_with_alpha(
+                    m,
+                    alpha_stats,
+                )),
+                diffuse_override: None,
+                orm_override: None,
+            },
+        )?
+    } else {
+        None
+    };
+    Ok(pair.unwrap_or_else(|| {
+        (
+            ctx.fallback_mat.0.to_string(),
+            ctx.fallback_mat.1.to_string(),
+        )
+    }))
+}
+
+/// Resolve an [`ExtractedPbrMaterial`]'s diffuse/normal/ORM/emissive textures and donor archetype
+/// into a deduplicated official ACR 0.7 MIC using `mat_cache` and `tex_lookup`.
+pub(crate) fn cook_extracted_pbr_material(
+    mat_cache: &mut PbrMaterialCache<'_>,
+    tex_lookup: &CookedTextureLookup,
+    mat: &ExtractedPbrMaterial,
+    prefix: &str,
+    is_snow_stage: bool,
+    force_decal: bool,
+    tint_override: Option<[f32; 4]>,
+) -> Result<Option<(String, String)>> {
+    cook_extracted_pbr_material_with_options(
+        mat_cache,
+        tex_lookup,
+        mat,
+        &MaterialCookOptions {
+            prefix,
+            is_snow_stage,
+            force_decal,
+            tint_override,
+            archetype_override: None,
+            diffuse_override: None,
+            orm_override: None,
+        },
+    )
+}
+
+fn cook_extracted_pbr_material_with_options(
+    mat_cache: &mut PbrMaterialCache<'_>,
+    tex_lookup: &CookedTextureLookup,
+    mat: &ExtractedPbrMaterial,
+    opts: &MaterialCookOptions<'_>,
+) -> Result<Option<(String, String)>> {
+    let prefix = opts.prefix;
+    let is_snow_stage = opts.is_snow_stage;
+    let force_decal = opts.force_decal;
+    let tint_override = opts.tint_override;
+    let archetype_override = opts.archetype_override;
+    let diff = opts.diffuse_override.or_else(|| {
+        mat.diffuse_map.as_deref().and_then(|vp| {
+            if let Some(alpha_vp) = mat.alpha_map.as_deref().filter(|u| !u.trim().is_empty()) {
+                let merged_key = merged_alpha_diffuse_key(vp, alpha_vp);
+                if let Some(hit) = tex_lookup.resolve(&merged_key) {
+                    return Some(hit);
+                }
+            }
+            tex_lookup.resolve(vp)
+        })
+    });
+    // Suppress Houdini full-sphere Voronoi `BBNRM` normal maps (both via `Use BBNRM` switch and
+    // filename suffix) so they never shade half of all foliage cards pitch black.
+    let is_bbnrm = mat.use_bbnrm()
+        || mat
+            .normal_map
+            .as_deref()
+            .is_some_and(|vp| vp.to_ascii_uppercase().contains("_BBNRM"));
+    let nrm = if is_bbnrm {
+        None
+    } else {
+        mat.normal_map
+            .as_deref()
+            .and_then(|vp| tex_lookup.resolve(vp))
+    };
+    let orm = opts
+        .orm_override
+        .or_else(|| mat.ior_map.as_deref().and_then(|vp| tex_lookup.resolve(vp)));
+    let emissive = mat
+        .emissive_map
+        .as_deref()
+        .and_then(|vp| tex_lookup.resolve(vp));
+    let stem = Path::new(&mat.source_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Mat");
+    let mut archetype = if let Some(forced) = archetype_override {
+        forced
+    } else {
+        let mat_class = if emissive.is_some()
+            && !force_decal
+            && !matches!(
+                mat.class,
+                WrcgMaterialClass::Water | WrcgMaterialClass::Decal | WrcgMaterialClass::Glass
+            ) {
+            WrcgMaterialClass::Emissive
+        } else {
+            mat.class
+        };
+        classify_donor_archetype(MaterialArchetypeHints {
+            name_hint: &format!("{} {}", mat.shader, mat.source_path),
+            material_class: Some(mat_class),
+            is_decal: force_decal,
+            is_alpha_tested: mat.alpha_tested || mat.two_sided,
+            is_snow_stage,
+        })
+    };
+    // `MI_ItaLivPoles` (`Opaque`/`Snow`) has no `Simple_BaseColorTintMultiply` parameter; route
+    // any non-neutral per-instance tinted opaque prop (e.g. orange/blue/yellow tents) through
+    // `TintedOpaque` (`MI_MonBolStoneWallB`) with `Global_ColorIntensity` normalized to `1.0`.
+    if tint_override.is_some_and(is_non_neutral_tint)
+        && matches!(archetype, DonorArchetype::Opaque | DonorArchetype::Snow)
+    {
+        archetype = DonorArchetype::TintedOpaque;
+    }
+    let subsurface = if archetype == DonorArchetype::FoliageTwoSided
+        && mat_cache.donors.has_foliage_two_sided()
+    {
+        mat.diffuse_map
+            .as_deref()
+            .and_then(|vp| tex_lookup.resolve(&subsurface_texture_key(vp)))
+            .or(diff)
+    } else {
+        emissive
+    };
+    let emissive_color = if archetype == DonorArchetype::Emissive {
+        let is_lamp = has_any_token(
+            &format!("{} {}", mat.shader, mat.source_path),
+            &["LAMP", "STREETLAMP", "FLOODLIGHT", "LIGHTPOST", "BEACON"],
+        );
+        if is_lamp {
+            Some([8.0, 6.0, 2.5, 1.0])
+        } else {
+            // Keep screens, scoreboards, and radar displays neutral crisp white (never amber!).
+            Some([3.0, 3.0, 3.0, 1.0])
+        }
+    } else {
+        None
+    };
+    mat_cache.get_or_cook(&CachedMaterialSpec {
+        archetype,
+        name_hint: stem,
+        prefix,
+        diffuse: diff,
+        normal: nrm,
+        orm,
+        emissive: subsurface,
+        emissive_color,
+        tint_rgba: Some(tint_override.unwrap_or([1.0, 1.0, 1.0, 1.0])),
+        uv_tiling: None,
+    })
+}
+
+/// Bundled inputs for cooking all visual `.P3D` props and `.PLM` road/shoulder decals.
+pub(crate) struct PropCookInput<'a> {
+    pub pool: &'a rayon::ThreadPool,
+    pub wrcg_fs: &'a WrcgFs,
+    pub ir: &'a StageSourceIr,
+    pub stage_cfg: &'a StageBuildConfig,
+    pub route: &'a [RoutePoint],
+    pub shift_m: [f32; 3],
+    pub env_dir: &'a Path,
+    pub env_ue_base: &'a str,
+    pub donors: &'a DonorClonerPool,
+    pub tex_lookup: &'a CookedTextureLookup,
+    pub default_matte_orm: Option<&'a (String, String)>,
+    pub fallback_mat: (&'a str, &'a str),
+    pub shoulder_conformer: Option<&'a RoadShoulderConformer>,
+    pub surface_sampler: Option<&'a TerrainSurfaceSampler>,
+    pub terrain_mean_linear_rgb: Option<[f32; 3]>,
+}
+
+/// Result summary and placed `StaticMeshActorSpec` / `PhysicsActorSpec` / `DecalActorSpec`s
+/// produced by [`cook_ir_props_and_decals`].
+#[derive(Debug, Default)]
+pub(crate) struct PropCookOutput {
+    pub actors: Vec<StaticMeshActorSpec>,
+    pub physics_actors: Vec<PhysicsActorSpec>,
+    /// Optional hidden Chaos ground-support actor `(actor_name, mesh_pkg_path, mesh_asset_name)`.
+    pub physics_support_actor: Option<(String, String, String)>,
+    pub chaos_support_slabs: usize,
+    pub decal_actors: Vec<DecalActorSpec>,
+    pub unique_prop_meshes: usize,
+    pub unique_cloth_meshes: usize,
+    pub prop_actors_placed: usize,
+    pub physics_actors_placed: usize,
+    pub decal_actors_placed: usize,
+    pub cloth_actors_placed: usize,
+    pub materials_cloned: usize,
+    pub clearance_excluded: usize,
+    /// Indices into `StageSourceIr.prop_instances` excluded by `route_clearance`, forwarded to
+    /// `add_ir_prop_colliders` so excluded props never emit ghost collision boxes.
+    pub excluded_prop_indices: HashSet<usize>,
+    /// Indices into `StageSourceIr.prop_instances` emitted as `BC_PhysicsActor_C` breakables
+    /// (always excluded from static Kunos `BakedData`).
+    pub breakable_excluded_indices: HashSet<usize>,
+    /// World-space solid prop OBBs (WRCG meters) for map-universal crowd and marshal clearance.
+    pub prop_obstacles: Vec<PropObstacleObb>,
+}
+
+struct LoadedPropSections {
+    psi_path: String,
+    lod0: Vec<P3dRenderSection>,
+    extra_lods: Vec<Vec<P3dRenderSection>>,
+}
+
+/// Post-`BTreeMap` ordered LOD0 material slot descriptor used to emit index-accurate
+/// `OverrideMaterials` for multi-slot tinted props (`TINTEDINSTANCE`).
+#[derive(Debug, Clone)]
+pub(crate) struct CookedPropMaterialSlot {
+    /// Base cooked MIC `(package_path, asset_name)` bound at this slot index in the `StaticMesh`.
+    pub material_object_path: (String, String),
+    /// True when the source `.PMA` shader for this slot contains `"TINTEDINSTANCE"`.
+    pub is_tinted_instance: bool,
+    /// Source PBR material metadata used to clone a per-instance tinted MIC on this slot.
+    pub base_material: Option<ExtractedPbrMaterial>,
+}
+
+struct CookedPropMeshInfo {
+    pkg_path: String,
+    mesh_name: String,
+    local_min_m: [f32; 3],
+    local_max_m: [f32; 3],
+    lod0_tris: usize,
+    lod0_max_dim_m: f64,
+    far_lod_triangles: Option<u32>,
+    /// Ratio of vertical triangle area overlapping `[min_z+0.5, min_z+1.7]` to `perimeter * 1.2`.
+    /// Low ratios (`< 0.15`) identify open-sided walk-under canopies/arches/gantries map-universally.
+    waist_wall_ratio: f32,
+    /// LOD0 material slots ordered identically to the cooked `StaticMeshAsset` (`BTreeMap` key order).
+    material_slots: Vec<CookedPropMaterialSlot>,
+}
+
+type ExtraLodSlotGroups = Vec<(usize, Vec<P3dRenderSection>)>;
+
+/// `+5 mm` lift applied to static `.PSI` ground curb blocks (`CURB_CEMENT*`, `CONCRETE_BORDER*`)
+/// so terrain and `Section 1` road edges never clip into thin concrete curb tops.
+pub(crate) const STATIC_CURB_Z_BIAS_M: f32 = 0.005;
+const REPEATED_HIGH_POLY_MIN_LOD0_TRIS: usize = 4_000;
+const REPEATED_HIGH_POLY_MIN_INSTANCES: usize = 50;
+const MEGA_POLY_SNOWBANK_MAX_SHADOW_TRIS: usize = 4_000;
+
+/// Returns `true` for static `.PSI` concrete curb block props (`CURB_CEMENT*`, `CONCRETE_BORDER*`).
+#[must_use]
+pub(crate) fn is_static_curb_block_prop(node_name: &str, psi_path: &str) -> bool {
+    let hay = format!("{node_name} {psi_path}").to_ascii_uppercase();
+    hay.contains("CURB_CEMENT") || hay.contains("CONCRETE_BORDER")
+}
+
+/// Returns `true` for dense roadside snowbank static props whose shadow casting and slow LOD
+/// retention otherwise explode triangle counts on Nordic snow stages.
+#[must_use]
+pub(crate) fn is_snowbank_prop(node_name: &str, psi_path: &str) -> bool {
+    const SNOWBANK_SUBSTRINGS: &[&str] = &[
+        "SNOWBLOCK",
+        "SNOW_EMBARKMENT",
+        "SNOW_EMBANKMENT",
+        "SNOW_BANK",
+        "SNOWDRIFT",
+    ];
+    let hay = format!("{node_name} {psi_path}").to_ascii_uppercase();
+    SNOWBANK_SUBSTRINGS.iter().any(|tok| hay.contains(tok))
+}
+
+/// Returns `true` when a static snowbank prop is mega-poly (`lod0_tris > 4_000`) and must
+/// disable shadow casting to keep Sweden's multi-million-triangle shadow passes fast, while
+/// keeping lower-poly banks (`SNOWBLOCK_04`, `SNOWBLOCK_02_BLUE`) shadow-grounded.
+#[must_use]
+pub(crate) fn should_disable_snowbank_shadow(
+    node_name: &str,
+    psi_path: &str,
+    lod0_tris: usize,
+) -> bool {
+    is_snowbank_prop(node_name, psi_path) && lod0_tris > MEGA_POLY_SNOWBANK_MAX_SHADOW_TRIS
+}
+
+/// Returns `true` for non-alpha solid `BUSH_*`/`HEDGE_*` fallback sections so they enforce
+/// matte dielectric roughness (`>= 0.80`, `B = 0`) instead of rendering shiny mossy mounds.
+#[must_use]
+pub(crate) fn is_opaque_bush_or_hedge_material(
+    mat: &ExtractedPbrMaterial,
+    archetype_override: Option<DonorArchetype>,
+) -> bool {
+    if archetype_override.is_some()
+        || mat.alpha_tested
+        || matches!(
+            mat.class,
+            WrcgMaterialClass::Decal | WrcgMaterialClass::Water | WrcgMaterialClass::Glass
+        )
+    {
+        return false;
+    }
+    let hay = format!(
+        "{} {}",
+        mat.source_path,
+        mat.diffuse_map.as_deref().unwrap_or("")
+    );
+    has_any_token(&hay, &["BUSH", "HEDGE"])
+}
+
+fn should_use_aggressive_lod_screen_sizes(lod0_tris: usize, instance_count: usize) -> bool {
+    lod0_tris >= REPEATED_HIGH_POLY_MIN_LOD0_TRIS
+        && instance_count >= REPEATED_HIGH_POLY_MIN_INSTANCES
+}
+
+fn classify_prop_section_archetype_override(
+    mat: &ExtractedPbrMaterial,
+    alpha_stats: Option<AlphaCoverageStats>,
+) -> Option<DonorArchetype> {
+    if is_foliage_or_plant_material_hint(mat)
+        && (mat.alpha_tested || alpha_stats.is_some_and(AlphaCoverageStats::has_meaningful_cutout))
+    {
+        // Route both opaque-flagged leaf atlases (`BANANAPLANT` `LEAVES.PMA`) and `AlphaTest`
+        // hedge/plant cards (`BUSH_VEGETABLE_01_TRANSPARENT.PMA`) to `M_SpeedTree` with warm SSS.
+        Some(DonorArchetype::FoliageTwoSided)
+    } else {
+        None
+    }
+}
+
+fn should_keep_foliage_extra_lod(
+    has_non_foliage_core: bool,
+    lod0_foliage_card_tris: usize,
+    lod_foliage_card_tris: usize,
+) -> bool {
+    if !has_non_foliage_core || lod0_foliage_card_tris == 0 {
+        return true;
+    }
+    lod_foliage_card_tris.saturating_mul(2) >= lod0_foliage_card_tris
+}
+
+fn section_slice_tri_count(sections: &[P3dRenderSection]) -> usize {
+    sections.iter().map(|s| s.indices.len() / 3).sum()
+}
+
+struct ResolvedSectionMic {
+    pkg: String,
+    obj: String,
+    is_masked_foliage: bool,
+}
+
+struct PropMeshBuildJob {
+    psi_path: String,
+    mesh_name: String,
+    pkg_path: String,
+    out_uasset: PathBuf,
+    grouped_sections: Vec<(StaticMeshMaterialRef, Vec<P3dRenderSection>)>,
+    extra_lods: Vec<ExtraLodSlotGroups>,
+    material_slots: Vec<CookedPropMaterialSlot>,
+    /// When `Some`, emits `FKBoxElem`s (`BlockAll`) from intact `.P3D` `PhAc` boxes (thin post
+    /// box when `is_thin_post == true`, falling back to mesh AABB if empty).
+    breakable_spec: Option<(Vec<P3dLocalBox>, bool)>,
+    instance_count: usize,
+}
+
+/// Cook all non-foliage `.P3D` visual props and `.PLM` road/shoulder decals directly from
+/// [`StageSourceIr`] into multi-section UE 5.6 `StaticMeshAsset`s + official ACR 0.7 MICs,
+/// filtered through route clearance and annotated with monotonic draw distances.
+pub(crate) fn cook_ir_props_and_decals(input: &PropCookInput<'_>) -> Result<PropCookOutput> {
+    let props_dir = input.env_dir.join("Props");
+    let mat_dir = props_dir.join("Materials");
+    fs::create_dir_all(&mat_dir)?;
+    let mat_ue_base = format!("{}/Props/Materials", input.env_ue_base);
+    let mut mat_cache = PbrMaterialCache::new(input.donors, mat_dir, mat_ue_base)
+        .with_default_matte_orm(input.default_matte_orm.cloned());
+
+    let needed_psis = collect_non_foliage_prop_psis(input.ir);
+    let loaded = load_and_extract_prop_sections(input.pool, input.wrcg_fs, input.ir, &needed_psis);
+    let pkgs = input.wrcg_fs.open_pkg_collection().ok();
+    let mut alpha_cache: HashMap<String, Option<AlphaCoverageStats>> = HashMap::new();
+    let jobs = prepare_prop_mesh_jobs(
+        &loaded,
+        &mut mat_cache,
+        &mut alpha_cache,
+        &PropJobContext {
+            ir: input.ir,
+            wrcg_fs: input.wrcg_fs,
+            pkgs: pkgs.as_ref(),
+            tex_lookup: input.tex_lookup,
+            stage_cfg: input.stage_cfg,
+            props_dir: &props_dir,
+            env_ue_base: input.env_ue_base,
+            fallback_mat: input.fallback_mat,
+        },
+    )?;
+
+    let cooked_meshes = execute_prop_mesh_jobs(input.pool, &jobs);
+    let unique_prop_meshes = cooked_meshes.len();
+    let placed = place_filtered_prop_actors(input, &cooked_meshes, &mut mat_cache)?;
+    let mut actors = placed.static_actors;
+    let physics_actors = placed.physics_actors;
+    let physics_actors_placed = physics_actors.len();
+    let excluded_prop_indices = placed.clearance_excluded_indices;
+    let breakable_excluded_indices = placed.breakable_excluded_indices;
+    let prop_obstacles = placed.prop_obstacles;
+    let clearance_excluded = excluded_prop_indices.len();
+    let prop_actors_placed = actors.len();
+
+    let (physics_support_actor, chaos_support_slabs) =
+        emit_chaos_support_actor(input, &placed.dynamic_ground_points_wrcg)?;
+
+    let decal_ctx = DecalCookContext {
+        props_dir: &props_dir,
+        env_dir: input.env_dir,
+        env_ue_base: input.env_ue_base,
+        stage_name: &input.stage_cfg.name,
+        is_snow: input.stage_cfg.is_snow(),
+        is_wet: is_wet_stage(input.stage_cfg),
+        is_gravel_or_dirt: is_gravel_or_dirt_stage(input.stage_cfg),
+        terrain_mean_linear_rgb: input.terrain_mean_linear_rgb,
+        shift_m: input.shift_m,
+        fallback_mat: input.fallback_mat,
+        shoulder_conformer: input.shoulder_conformer,
+        wrcg_fs: input.wrcg_fs,
+        pkgs: pkgs.as_ref(),
+    };
+    let decal_actors = if input.stage_cfg.decals.unwrap_or(true) {
+        cook_and_place_decals(
+            &input.ir.decals,
+            &mut mat_cache,
+            input.tex_lookup,
+            &decal_ctx,
+        )?
+    } else {
+        Vec::new()
+    };
+    let decal_actors_placed = decal_actors.len();
+
+    let (cloth_actors, unique_cloth_meshes) = cook_and_place_cloth_fences(
+        &input.ir.cloth_fences,
+        &mut mat_cache,
+        input.tex_lookup,
+        &decal_ctx,
+    )?;
+    let cloth_actors_placed = cloth_actors.len();
+    actors.extend(cloth_actors);
+
+    Ok(PropCookOutput {
+        actors,
+        physics_actors,
+        physics_support_actor,
+        chaos_support_slabs,
+        decal_actors,
+        unique_prop_meshes,
+        unique_cloth_meshes,
+        prop_actors_placed,
+        physics_actors_placed,
+        decal_actors_placed,
+        cloth_actors_placed,
+        materials_cloned: mat_cache.cloned_count(),
+        clearance_excluded,
+        excluded_prop_indices,
+        breakable_excluded_indices,
+        prop_obstacles,
+    })
+}
+
+fn collect_non_foliage_prop_psis(ir: &StageSourceIr) -> BTreeSet<String> {
+    let mut psis = BTreeSet::new();
+    for inst in &ir.prop_instances {
+        if !is_foliage_hism_prop(&inst.node_name, &inst.psi_path)
+            && !is_excluded_unanimated_or_floating_prop(&inst.node_name, &inst.psi_path, None)
+            && ir.prop_catalog.contains_key(&inst.psi_path)
+        {
+            psis.insert(inst.psi_path.clone());
+        }
+    }
+    psis
+}
+
+fn load_and_extract_prop_sections(
+    pool: &rayon::ThreadPool,
+    wrcg_fs: &WrcgFs,
+    ir: &StageSourceIr,
+    needed_psis: &BTreeSet<String>,
+) -> Vec<LoadedPropSections> {
+    let pkgs = wrcg_fs.open_pkg_collection().ok();
+    // Read raw .P3D bytes sequentially (zero file-handle contention), then parse LOD0 in parallel.
+    let raw_items: Vec<(&ExtractedPropAsset, Vec<u8>)> = needed_psis
+        .iter()
+        .filter_map(|psi| {
+            let asset = ir.prop_catalog.get(psi)?;
+            let bytes = wrcg_fs
+                .read_bytes_with_pkg(&asset.p3d_path, pkgs.as_ref())
+                .ok()?;
+            Some((asset, bytes))
+        })
+        .collect();
+
+    pool.install(|| {
+        raw_items
+            .par_iter()
+            .filter_map(|(asset, raw)| {
+                let model = read_p3d(raw).ok()?;
+                let lod0 = model.extract_lod_render_sections(0, &asset.psi_bindings_by_slot);
+                if lod0.is_empty() {
+                    return None;
+                }
+                let mut extra_lods = Vec::new();
+                for level in [1u8, 2u8] {
+                    let secs =
+                        model.extract_lod_render_sections(level, &asset.psi_bindings_by_slot);
+                    if !secs.is_empty() {
+                        extra_lods.push(secs);
+                    }
+                }
+                Some(LoadedPropSections {
+                    psi_path: asset.psi_path.clone(),
+                    lod0,
+                    extra_lods,
+                })
+            })
+            .collect()
+    })
+}
+
+struct PropJobContext<'a> {
+    ir: &'a StageSourceIr,
+    wrcg_fs: &'a WrcgFs,
+    pkgs: Option<&'a PkgCollection>,
+    tex_lookup: &'a CookedTextureLookup,
+    stage_cfg: &'a StageBuildConfig,
+    props_dir: &'a Path,
+    env_ue_base: &'a str,
+    fallback_mat: (&'a str, &'a str),
+}
+
+fn is_tinted_instance_material(mat: &ExtractedPbrMaterial) -> bool {
+    mat.shader.to_ascii_uppercase().contains("TINTEDINSTANCE")
+}
+
+fn record_prop_slot_material(
+    slot: &mut CookedPropMaterialSlot,
+    pbr_mat: Option<&ExtractedPbrMaterial>,
+) {
+    let Some(mat) = pbr_mat else {
+        return;
+    };
+    let is_tinted = is_tinted_instance_material(mat);
+    if slot.base_material.is_none() || (!slot.is_tinted_instance && is_tinted) {
+        slot.is_tinted_instance = is_tinted;
+        slot.base_material = Some(mat.clone());
+    }
+}
+
+fn linearize_custom_color_tint(tint: [f32; 4]) -> [f32; 4] {
+    [
+        srgb_to_linear(tint[0].clamp(0.0, 2.0)),
+        srgb_to_linear(tint[1].clamp(0.0, 2.0)),
+        srgb_to_linear(tint[2].clamp(0.0, 2.0)),
+        1.0,
+    ]
+}
+
+type Lod0GroupedSlot = (
+    StaticMeshMaterialRef,
+    CookedPropMaterialSlot,
+    Vec<P3dRenderSection>,
+);
+
+struct GroupedLod0PropSections {
+    by_mat: BTreeMap<String, Lod0GroupedSlot>,
+    masked_foliage_pkgs: HashSet<String>,
+}
+
+fn group_lod0_prop_sections(
+    lod0: &[P3dRenderSection],
+    asset: &ExtractedPropAsset,
+    mat_cache: &mut PbrMaterialCache<'_>,
+    alpha_cache: &mut HashMap<String, Option<AlphaCoverageStats>>,
+    ctx: &PropJobContext<'_>,
+    mat_prefix: &str,
+) -> Result<GroupedLod0PropSections> {
+    let mut by_mat: BTreeMap<String, Lod0GroupedSlot> = BTreeMap::new();
+    let mut masked_foliage_pkgs: HashSet<String> = HashSet::new();
+    for sec in lod0 {
+        if sec.positions.is_empty() || sec.indices.len() < 3 {
+            continue;
+        }
+        let pbr_mat = resolve_prop_section_material(asset, sec);
+        let Some(resolved) =
+            resolve_section_mic_pair(pbr_mat, mat_cache, alpha_cache, ctx, mat_prefix)?
+        else {
+            // Skip zero-opaque / rotor-blur translucent discs (`PALE_ROTATE`, `HELICES`).
+            continue;
+        };
+        if resolved.is_masked_foliage {
+            masked_foliage_pkgs.insert(resolved.pkg.clone());
+        }
+        let pkg = resolved.pkg;
+        let obj = resolved.obj;
+        let entry = by_mat.entry(pkg.clone()).or_insert_with(|| {
+            let slot_name = format!("Slot_{}", sanitize_ue_asset_token(&obj));
+            (
+                StaticMeshMaterialRef {
+                    package_path: pkg.clone(),
+                    asset_name: obj.clone(),
+                    slot_name,
+                    class_name: MaterialImportClass::MaterialInstanceConstant,
+                },
+                CookedPropMaterialSlot {
+                    material_object_path: (pkg, obj),
+                    is_tinted_instance: false,
+                    base_material: None,
+                },
+                Vec::new(),
+            )
+        });
+        record_prop_slot_material(&mut entry.1, pbr_mat);
+        entry.2.push(sec.clone());
+    }
+    Ok(GroupedLod0PropSections {
+        by_mat,
+        masked_foliage_pkgs,
+    })
+}
+
+fn prepare_prop_mesh_jobs(
+    loaded: &[LoadedPropSections],
+    mat_cache: &mut PbrMaterialCache<'_>,
+    alpha_cache: &mut HashMap<String, Option<AlphaCoverageStats>>,
+    ctx: &PropJobContext<'_>,
+) -> Result<Vec<PropMeshBuildJob>> {
+    let mut breakable_psis: HashMap<&str, bool> = HashMap::new();
+    let mut instance_counts: HashMap<&str, usize> = HashMap::new();
+    for inst in &ctx.ir.prop_instances {
+        if is_excluded_unanimated_or_floating_prop(&inst.node_name, &inst.psi_path, None) {
+            continue;
+        }
+        *instance_counts.entry(inst.psi_path.as_str()).or_insert(0) += 1;
+        if let Some(brk) = classify_breakable_prop(
+            &inst.node_name,
+            &inst.psi_path,
+            ctx.ir.is_prop_dynamic(inst),
+        ) {
+            breakable_psis
+                .entry(inst.psi_path.as_str())
+                .or_insert(brk.is_thin_post);
+        }
+    }
+    let mat_prefix = format!("MI_{}Prop", ctx.stage_cfg.name);
+    let mut jobs = Vec::with_capacity(loaded.len());
+    for (idx, item) in loaded.iter().enumerate() {
+        let Some(asset) = ctx.ir.prop_catalog.get(&item.psi_path) else {
+            continue;
+        };
+        let GroupedLod0PropSections {
+            by_mat,
+            masked_foliage_pkgs,
+        } = group_lod0_prop_sections(&item.lod0, asset, mat_cache, alpha_cache, ctx, &mat_prefix)?;
+        if by_mat.is_empty() {
+            continue;
+        }
+        let slot_index_by_pkg: HashMap<String, usize> = by_mat
+            .keys()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), i))
+            .collect();
+        let masked_foliage_slots: HashSet<usize> = masked_foliage_pkgs
+            .iter()
+            .filter_map(|pkg| slot_index_by_pkg.get(pkg).copied())
+            .collect();
+        let mut lod0_foliage_card_tris = 0usize;
+        let mut has_non_foliage_core = false;
+        for (slot_idx, (_, _, secs)) in by_mat.values().enumerate() {
+            let tris = section_slice_tri_count(secs);
+            if masked_foliage_slots.contains(&slot_idx) {
+                lod0_foliage_card_tris += tris;
+            } else if tris > 0 {
+                has_non_foliage_core = true;
+            }
+        }
+        let extra_lods: Vec<ExtraLodSlotGroups> = map_extra_prop_lods(
+            &item.extra_lods,
+            asset,
+            &slot_index_by_pkg,
+            mat_cache,
+            alpha_cache,
+            ctx,
+            &mat_prefix,
+        )?
+        .into_iter()
+        .filter(|lod_groups| {
+            let card_tris: usize = lod_groups
+                .iter()
+                .filter(|(slot_idx, _)| masked_foliage_slots.contains(slot_idx))
+                .map(|(_, secs)| section_slice_tri_count(secs))
+                .sum();
+            should_keep_foliage_extra_lod(has_non_foliage_core, lod0_foliage_card_tris, card_tris)
+        })
+        .collect();
+        let stem = Path::new(&item.psi_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Prop");
+        let clean: String = sanitize_ue_asset_token(stem).chars().take(40).collect();
+        let mesh_name = format!("SM_{}Prop_{idx:03}_{clean}", ctx.stage_cfg.name);
+        let pkg_path = format!("{}/Props/{mesh_name}", ctx.env_ue_base);
+        let out_uasset = ctx.props_dir.join(format!("{mesh_name}.uasset"));
+        let (grouped_sections, material_slots): (Vec<_>, Vec<_>) = by_mat
+            .into_values()
+            .map(|(mat_ref, slot, secs)| ((mat_ref, secs), slot))
+            .unzip();
+        let breakable_spec = breakable_psis
+            .get(item.psi_path.as_str())
+            .map(|&is_thin_post| (asset.intact_local_boxes(), is_thin_post));
+        let instance_count = instance_counts
+            .get(item.psi_path.as_str())
+            .copied()
+            .unwrap_or(0);
+        jobs.push(PropMeshBuildJob {
+            psi_path: item.psi_path.clone(),
+            mesh_name,
+            pkg_path,
+            out_uasset,
+            grouped_sections,
+            extra_lods,
+            material_slots,
+            breakable_spec,
+            instance_count,
+        });
+    }
+    Ok(jobs)
+}
+
+/// Resolve a prop section's MIC pair, returning `Ok(None)` when the section is a translucent
+/// zero-opaque / rotor-blur disc that must be dropped rather than rendered opaque.
+fn resolve_section_mic_pair(
+    pbr_mat: Option<&ExtractedPbrMaterial>,
+    mat_cache: &mut PbrMaterialCache<'_>,
+    alpha_cache: &mut HashMap<String, Option<AlphaCoverageStats>>,
+    ctx: &PropJobContext<'_>,
+    mat_prefix: &str,
+) -> Result<Option<ResolvedSectionMic>> {
+    let mut is_masked_foliage = false;
+    let pair = if let Some(m) = pbr_mat {
+        let needs_probe = !m.alpha_tested && (m.has_blend || is_foliage_or_plant_material_hint(m));
+        let alpha_stats = if needs_probe {
+            m.diffuse_map
+                .as_deref()
+                .and_then(|vp| probe_ptx_alpha_coverage(ctx.wrcg_fs, ctx.pkgs, vp, alpha_cache))
+        } else {
+            None
+        };
+        if should_skip_translucent_blur_section(m, alpha_stats) {
+            return Ok(None);
+        }
+        let archetype_override = classify_prop_section_archetype_override(m, alpha_stats);
+        is_masked_foliage = archetype_override == Some(DonorArchetype::FoliageTwoSided);
+        let orm_owned = if is_opaque_bush_or_hedge_material(m, archetype_override) {
+            mat_cache.default_matte_orm().cloned()
+        } else {
+            None
+        };
+        cook_extracted_pbr_material_with_options(
+            mat_cache,
+            ctx.tex_lookup,
+            m,
+            &MaterialCookOptions {
+                prefix: mat_prefix,
+                is_snow_stage: ctx.stage_cfg.is_snow(),
+                force_decal: false,
+                tint_override: None,
+                archetype_override,
+                diffuse_override: None,
+                orm_override: orm_owned.as_ref().map(|(p, o)| (p.as_str(), o.as_str())),
+            },
+        )?
+    } else {
+        None
+    };
+    let (pkg, obj) = pair.unwrap_or_else(|| {
+        (
+            ctx.fallback_mat.0.to_string(),
+            ctx.fallback_mat.1.to_string(),
+        )
+    });
+    Ok(Some(ResolvedSectionMic {
+        pkg,
+        obj,
+        is_masked_foliage,
+    }))
+}
+
+fn map_extra_prop_lods(
+    extra_lods: &[Vec<P3dRenderSection>],
+    asset: &ExtractedPropAsset,
+    slot_index_by_pkg: &HashMap<String, usize>,
+    mat_cache: &mut PbrMaterialCache<'_>,
+    alpha_cache: &mut HashMap<String, Option<AlphaCoverageStats>>,
+    ctx: &PropJobContext<'_>,
+    mat_prefix: &str,
+) -> Result<Vec<ExtraLodSlotGroups>> {
+    let mut out = Vec::with_capacity(extra_lods.len());
+    for lod_secs in extra_lods {
+        let mut by_slot: BTreeMap<usize, Vec<P3dRenderSection>> = BTreeMap::new();
+        for sec in lod_secs {
+            if sec.positions.is_empty() || sec.indices.len() < 3 {
+                continue;
+            }
+            let pbr_mat = resolve_prop_section_material(asset, sec);
+            let Some(resolved) =
+                resolve_section_mic_pair(pbr_mat, mat_cache, alpha_cache, ctx, mat_prefix)?
+            else {
+                continue;
+            };
+            let slot_idx = slot_index_by_pkg.get(&resolved.pkg).copied().unwrap_or(0);
+            by_slot.entry(slot_idx).or_default().push(sec.clone());
+        }
+        if !by_slot.is_empty() {
+            out.push(by_slot.into_iter().collect());
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn resolve_prop_section_material<'a>(
+    asset: &'a ExtractedPropAsset,
+    sec: &P3dRenderSection,
+) -> Option<&'a ExtractedPbrMaterial> {
+    if let Some(ref pma) = sec.pma_path {
+        if let Some(m) = asset.materials_by_pma.get(pma) {
+            return Some(m);
+        }
+        let pma_key = normalize_vpath_key(pma);
+        if let Some(m) = asset
+            .materials_by_pma
+            .values()
+            .find(|m| normalize_vpath_key(&m.source_path) == pma_key)
+        {
+            return Some(m);
+        }
+    }
+    if let Some(m) = asset.materials_by_node.get(&sec.node_name) {
+        return Some(m);
+    }
+    asset
+        .materials_by_pma
+        .values()
+        .next()
+        .or_else(|| asset.materials_by_node.values().next())
+}
+
+fn execute_prop_mesh_jobs(
+    pool: &rayon::ThreadPool,
+    jobs: &[PropMeshBuildJob],
+) -> HashMap<String, CookedPropMeshInfo> {
+    pool.install(|| {
+        jobs.par_iter()
+            .filter_map(|job| {
+                let (mut sm, local_min_m, local_max_m) = build_prop_static_mesh_with_lods(
+                    &job.pkg_path,
+                    &job.mesh_name,
+                    &job.grouped_sections,
+                    &job.extra_lods,
+                    job.breakable_spec
+                        .as_ref()
+                        .map(|(boxes, is_thin)| (boxes.as_slice(), *is_thin)),
+                )?;
+                let lod0_tris = sm.lods.first().map_or(0, |l| l.indices.len() / 3);
+                if sm.lods.len() > 1
+                    && should_use_aggressive_lod_screen_sizes(lod0_tris, job.instance_count)
+                {
+                    sm = sm.with_lod_screen_sizes(&REPEATED_HIGH_POLY_LOD_SCREEN_SIZES);
+                }
+                let far_lod_triangles = sm.lods.last().map(|l| (l.indices.len() / 3) as u32);
+                sm.write_to_files(&job.out_uasset).ok()?;
+                let dx = f64::from(local_max_m[0] - local_min_m[0]);
+                let dy = f64::from(local_max_m[1] - local_min_m[1]);
+                let dz = f64::from(local_max_m[2] - local_min_m[2]);
+                let lod0_max_dim_m = dx.max(dy).max(dz).max(0.25);
+                let waist_wall_ratio =
+                    compute_waist_wall_ratio(&job.grouped_sections, local_min_m, local_max_m);
+                Some((
+                    job.psi_path.clone(),
+                    CookedPropMeshInfo {
+                        pkg_path: job.pkg_path.clone(),
+                        mesh_name: job.mesh_name.clone(),
+                        local_min_m,
+                        local_max_m,
+                        lod0_tris,
+                        lod0_max_dim_m,
+                        far_lod_triangles,
+                        waist_wall_ratio,
+                        material_slots: job.material_slots.clone(),
+                    },
+                ))
+            })
+            .collect()
+    })
+}
+
+/// Build a multi-section, multi-LOD UE5 `StaticMeshAsset` from grouped `.P3D` LOD0 sections
+/// and optional lower-detail LOD1/LOD2 slot groups (model-local WRCG meters -> UE5 LH cm
+/// `[x*100, -y*100, z*100]`, unswapped indices for UE5 CW front-facing winding).
+/// Returns `(StaticMeshAsset, local_min_m, local_max_m)`.
+pub(crate) fn build_prop_static_mesh_with_lods(
+    package_path: &str,
+    object_name: &str,
+    grouped_sections: &[(StaticMeshMaterialRef, Vec<P3dRenderSection>)],
+    extra_lods: &[ExtraLodSlotGroups],
+    breakable_spec: Option<(&[P3dLocalBox], bool)>,
+) -> Option<(StaticMeshAsset, [f32; 3], [f32; 3])> {
+    let mut lod_builder = StaticMeshLodBuilder::new(1);
+    let mut mat_refs = Vec::with_capacity(grouped_sections.len());
+    let mut local_min = [f32::INFINITY; 3];
+    let mut local_max = [f32::NEG_INFINITY; 3];
+    let mut running_index = 0u32;
+
+    for (mat_ref, sections) in grouped_sections {
+        let first_index = running_index;
+        let mut section_tris = 0u32;
+        for sec in sections {
+            section_tris +=
+                append_p3d_section_to_lod(&mut lod_builder, sec, &mut local_min, &mut local_max);
+        }
+        if section_tris > 0 {
+            let slot_idx = mat_refs.len() as i32;
+            mat_refs.push(mat_ref.clone());
+            lod_builder.add_section(slot_idx, first_index, section_tris, false, true);
+            running_index += section_tris * 3;
+        }
+    }
+
+    if running_index == 0 || !local_min[0].is_finite() {
+        return None;
+    }
+
+    let lod0 = lod_builder.build();
+    let mut prev_tris = (running_index / 3) as usize;
+    let mut lods = vec![lod0];
+
+    // Append genuine lower-detail LOD1 / LOD2 levels when present in the `.P3D`.
+    for lod_groups in extra_lods {
+        let mut extra_builder = StaticMeshLodBuilder::new(1);
+        let mut extra_idx = 0u32;
+        let mut dummy_min = [f32::INFINITY; 3];
+        let mut dummy_max = [f32::NEG_INFINITY; 3];
+        for &(slot_idx, ref sections) in lod_groups {
+            if slot_idx >= mat_refs.len() {
+                continue;
+            }
+            let first = extra_idx;
+            let mut tris = 0u32;
+            for sec in sections {
+                tris += append_p3d_section_to_lod(
+                    &mut extra_builder,
+                    sec,
+                    &mut dummy_min,
+                    &mut dummy_max,
+                );
+            }
+            if tris > 0 {
+                extra_builder.add_section(slot_idx as i32, first, tris, false, true);
+                extra_idx += tris * 3;
+            }
+        }
+        let lod_tris = (extra_idx / 3) as usize;
+        if lod_tris > 0 && lod_tris < prev_tris {
+            lods.push(extra_builder.build());
+            prev_tris = lod_tris;
+        }
+    }
+
+    let body_setup = match breakable_spec {
+        Some((intact_boxes, is_thin_post)) => {
+            build_breakable_body_setup(intact_boxes, local_min, local_max, is_thin_post)
+        }
+        None => BodySetupAggGeom {
+            collision_profile: "NoCollision".to_string(),
+            ..Default::default()
+        },
+    };
+    Some((
+        StaticMeshAsset::new(package_path, object_name, mat_refs, lods, body_setup),
+        local_min,
+        local_max,
+    ))
+}
+
+/// Build `BlockAll` `FKBoxElem` collision geometry for a destructible prop from intact `.P3D`
+/// `PhAc` boxes (WRCG m -> UE5 cm with Y negated). Stakes/flags/arrow posts get a single thin
+/// `16 cm` post box so severed posts never tumble as oversized cubes.
+pub(crate) fn build_breakable_body_setup(
+    intact_boxes: &[P3dLocalBox],
+    local_min_m: [f32; 3],
+    local_max_m: [f32; 3],
+    is_thin_post: bool,
+) -> BodySetupAggGeom {
+    let mut box_elems: Vec<KBoxElem> = Vec::new();
+    for b in intact_boxes {
+        let trs = wrcg_transform_to_ue_trs(b.local_transform, [0.0; 3]);
+        let x =
+            (f64::from(b.half_extents[0].abs()) * 2.0 * trs.scale[0].abs() * 100.0).max(8.0) as f32;
+        let y =
+            (f64::from(b.half_extents[1].abs()) * 2.0 * trs.scale[1].abs() * 100.0).max(8.0) as f32;
+        let z =
+            (f64::from(b.half_extents[2].abs()) * 2.0 * trs.scale[2].abs() * 100.0).max(8.0) as f32;
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            box_elems.push(KBoxElem {
+                center: trs.location_cm,
+                rotation: trs.rotation_deg,
+                x,
+                y,
+                z,
+            });
+        }
+    }
+    if is_thin_post {
+        let z_lo_cm = f64::from(local_min_m[2].max(0.0)) * 100.0;
+        let z_hi_cm = f64::from(local_max_m[2]) * 100.0;
+        let height_cm = ((z_hi_cm - z_lo_cm).max(f64::from(THIN_POST_BOX_MIN_HEIGHT_CM))) as f32;
+        let center = box_elems
+            .iter()
+            .find(|e| e.x.max(e.y) <= 45.0)
+            .map_or([0.0, 0.0, z_lo_cm + f64::from(height_cm) * 0.5], |e| {
+                e.center
+            });
+        box_elems = vec![KBoxElem {
+            center,
+            rotation: [0.0, 0.0, 0.0],
+            x: THIN_POST_BOX_WIDTH_CM,
+            y: THIN_POST_BOX_WIDTH_CM,
+            z: height_cm,
+        }];
+    } else if box_elems.is_empty() {
+        let cx_cm = f64::midpoint(f64::from(local_min_m[0]), f64::from(local_max_m[0])) * 100.0;
+        let cy_cm = -f64::midpoint(f64::from(local_min_m[1]), f64::from(local_max_m[1])) * 100.0;
+        let cz_cm = f64::midpoint(f64::from(local_min_m[2]), f64::from(local_max_m[2])) * 100.0;
+        let x = ((local_max_m[0] - local_min_m[0]).abs() * 100.0).max(8.0);
+        let y = ((local_max_m[1] - local_min_m[1]).abs() * 100.0).max(8.0);
+        let z = ((local_max_m[2] - local_min_m[2]).abs() * 100.0).max(8.0);
+        box_elems.push(KBoxElem {
+            center: [cx_cm, cy_cm, cz_cm],
+            rotation: [0.0, 0.0, 0.0],
+            x,
+            y,
+            z,
+        });
+    }
+    BodySetupAggGeom {
+        box_elems,
+        collision_profile: "BlockAll".to_string(),
+        ..Default::default()
+    }
+}
+
+fn compute_uv_aligned_tangents_ue(
+    positions_ue: &[[f32; 3]],
+    normals_ue: &[Vec3],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+) -> Vec<[f32; 3]> {
+    let nverts = positions_ue.len();
+    let mut accum = vec![Vec3::ZERO; nverts];
+    for tri in indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= nverts || i1 >= nverts || i2 >= nverts {
+            continue;
+        }
+        let p0 = Vec3::from_array(positions_ue[i0]);
+        let p1 = Vec3::from_array(positions_ue[i1]);
+        let p2 = Vec3::from_array(positions_ue[i2]);
+        let uv0 = uvs[i0];
+        let uv1 = uvs[i1];
+        let uv2 = uvs[i2];
+        let du1 = uv1[0] - uv0[0];
+        let dv1 = uv1[1] - uv0[1];
+        let du2 = uv2[0] - uv0[0];
+        let dv2 = uv2[1] - uv0[1];
+        let det = du1 * dv2 - du2 * dv1;
+        if det.abs() <= 1e-8 || !det.is_finite() {
+            continue;
+        }
+        let inv_det = 1.0 / det;
+        let e1 = p1 - p0;
+        let e2 = p2 - p0;
+        let dp_du = (e1 * dv2 - e2 * dv1) * inv_det;
+        if dp_du.is_finite() {
+            accum[i0] += dp_du;
+            accum[i1] += dp_du;
+            accum[i2] += dp_du;
+        }
+    }
+    normals_ue
+        .iter()
+        .zip(accum.iter())
+        .map(|(&ue_n, &raw_t)| {
+            // Gram-Schmidt orthogonalize accumulated `dp/du` against the vertex normal;
+            // fall back to `up.cross(ue_n)` only when UV derivatives are degenerate.
+            let ortho = raw_t - ue_n * ue_n.dot(raw_t);
+            if ortho.length_squared() > 1e-10 {
+                ortho.normalize().to_array()
+            } else {
+                let up = if ue_n.z.abs() < 0.99 {
+                    Vec3::Z
+                } else {
+                    Vec3::X
+                };
+                up.cross(ue_n).normalize_or(Vec3::X).to_array()
+            }
+        })
+        .collect()
+}
+
+fn append_p3d_section_to_lod(
+    lod_builder: &mut StaticMeshLodBuilder,
+    sec: &P3dRenderSection,
+    local_min: &mut [f32; 3],
+    local_max: &mut [f32; 3],
+) -> u32 {
+    if sec.positions.is_empty() {
+        return 0;
+    }
+    let mut positions_ue = Vec::with_capacity(sec.positions.len());
+    let mut normals_ue = Vec::with_capacity(sec.positions.len());
+    let mut uvs = Vec::with_capacity(sec.positions.len());
+    for (i, &p) in sec.positions.iter().enumerate() {
+        for k in 0..3 {
+            local_min[k] = local_min[k].min(p[k]);
+            local_max[k] = local_max[k].max(p[k]);
+        }
+        positions_ue.push([p[0] * 100.0, -p[1] * 100.0, p[2] * 100.0]);
+        let raw_n = sec.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
+        normals_ue.push(Vec3::new(raw_n[0], -raw_n[1], raw_n[2]).normalize_or(Vec3::Z));
+        uvs.push(sec.uv0.get(i).copied().unwrap_or([0.0, 0.0]));
+    }
+    let tangents = compute_uv_aligned_tangents_ue(&positions_ue, &normals_ue, &uvs, &sec.indices);
+    let mut base_idx = None;
+    for i in 0..positions_ue.len() {
+        let idx = lod_builder.add_vertex(
+            positions_ue[i],
+            normals_ue[i].to_array(),
+            tangents[i],
+            uvs[i],
+        );
+        if base_idx.is_none() {
+            base_idx = Some(idx);
+        }
+    }
+    let Some(base) = base_idx else {
+        return 0;
+    };
+    let nverts = sec.positions.len() as u32;
+    let mut tris = 0u32;
+    for tri in sec.indices.as_chunks::<3>().0 {
+        if tri[0] < nverts && tri[1] < nverts && tri[2] < nverts {
+            // UE5 is left-handed CW: Y-negation flips RH CCW -> LH CW, so keep [0, 1, 2] unswapped.
+            lod_builder.add_triangle(base + tri[0], base + tri[1], base + tri[2]);
+            tris += 1;
+        }
+    }
+    tris
+}
+
+/// Minimum horizontal footprint (meters) for a prop to block standing crowds/marshals.
+const MIN_OBSTACLE_FOOTPRINT_M: f64 = 0.25;
+/// Minimum footprint & height (meters) to consider a prop as an open-sided walk-under canopy/arch.
+const CANOPY_MIN_SPAN_M: f64 = 1.5;
+const CANOPY_MIN_HEIGHT_M: f64 = 2.0;
+const CANOPY_MAX_WAIST_WALL_RATIO: f32 = 0.15;
+
+fn compute_waist_wall_ratio(
+    grouped_sections: &[(StaticMeshMaterialRef, Vec<P3dRenderSection>)],
+    local_min_m: [f32; 3],
+    local_max_m: [f32; 3],
+) -> f32 {
+    let dx = (local_max_m[0] - local_min_m[0]).max(0.0);
+    let dy = (local_max_m[1] - local_min_m[1]).max(0.0);
+    let z_lo = local_min_m[2] + 0.5;
+    let z_hi = local_min_m[2] + 1.7;
+    let band_h = z_hi - z_lo;
+    let perimeter_band = (2.0 * (dx + dy) * band_h).max(1e-3);
+    let mut wall_area = 0.0f32;
+    for (_, sections) in grouped_sections {
+        for sec in sections {
+            let nverts = sec.positions.len();
+            for tri in sec.indices.as_chunks::<3>().0 {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 >= nverts || i1 >= nverts || i2 >= nverts {
+                    continue;
+                }
+                let a = Vec3::from_array(sec.positions[i0]);
+                let b = Vec3::from_array(sec.positions[i1]);
+                let c = Vec3::from_array(sec.positions[i2]);
+                let t_min_z = a.z.min(b.z).min(c.z);
+                let t_max_z = a.z.max(b.z).max(c.z);
+                if t_max_z <= z_lo || t_min_z >= z_hi {
+                    continue;
+                }
+                let cross = (b - a).cross(c - a);
+                let twice_area = cross.length();
+                if twice_area <= 1e-6 || (cross.z.abs() / twice_area) >= 0.5 {
+                    continue;
+                }
+                let overlap = (t_max_z.min(z_hi) - t_min_z.max(z_lo)).max(0.0);
+                let frac = (overlap / (t_max_z - t_min_z).max(1e-3)).clamp(0.0, 1.0);
+                wall_area += 0.5 * twice_area * frac;
+            }
+        }
+    }
+    wall_area / perimeter_band
+}
+
+fn is_solid_rock_or_cliff_prop_token(psi_path: &str, node_name: &str) -> bool {
+    const ROCK_TOKENS: &[&str] = &["ROCK", "CLIFF", "BOULDER", "ROCHER"];
+    let hay = format!("{psi_path} {node_name}").to_ascii_uppercase();
+    ROCK_TOKENS.iter().any(|tok| hay.contains(tok))
+}
+
+fn is_non_solid_crowd_prop_token(psi_path: &str, node_name: &str) -> bool {
+    const NON_SOLID_TOKENS: &[&str] = &[
+        "CHAISE", "CHAIR", "BENCH", "BANC", "STOOL", "TABOURET", "CLOTH", "FLOWER", "FLEUR",
+        "GRASS", "HERBE", "BUSH", "DECAL", "PUDDLE", "WATER", "STICK", "STAKE", "TAPE", "RIBBON",
+        "RUBALISE", "FLAG", "DRAPEAU", "BALLOON", "BALLON", "CABLE", "WIRE",
+    ];
+    let hay = format!("{psi_path} {node_name}").to_ascii_uppercase();
+    NON_SOLID_TOKENS.iter().any(|tok| hay.contains(tok))
+}
+
+fn build_prop_obstacle_obb(
+    mesh: &CookedPropMeshInfo,
+    world_transform: Mat4,
+    dz_m: f32,
+    psi_path: &str,
+    node_name: &str,
+) -> Option<PropObstacleObb> {
+    if is_non_solid_crowd_prop_token(psi_path, node_name)
+        || is_static_curb_block_prop(node_name, psi_path)
+    {
+        return None;
+    }
+    let lmin = Vec3::from_array(mesh.local_min_m);
+    let lmax = Vec3::from_array(mesh.local_max_m);
+    let lc = (lmin + lmax) * 0.5;
+    let lh = (lmax - lmin) * 0.5;
+    let wc = world_transform.transform_point3(lc) + Vec3::new(0.0, 0.0, dz_m);
+    let ax = world_transform.transform_vector3(Vec3::X);
+    let ay = world_transform.transform_vector3(Vec3::Y);
+    let az = world_transform.transform_vector3(Vec3::Z);
+    let ux_raw = glam::Vec2::new(ax.x, ax.y);
+    let ux = if ux_raw.length_squared() > 1e-8 {
+        ux_raw.normalize()
+    } else {
+        glam::Vec2::X
+    };
+    let uy = glam::Vec2::new(-ux.y, ux.x);
+    let ax_xy = glam::Vec2::new(ax.x, ax.y);
+    let ay_xy = glam::Vec2::new(ay.x, ay.y);
+    let az_xy = glam::Vec2::new(az.x, az.y);
+    let hx = f64::from(
+        ax_xy.dot(ux).abs() * lh.x + ay_xy.dot(ux).abs() * lh.y + az_xy.dot(ux).abs() * lh.z,
+    );
+    let hy = f64::from(
+        ax_xy.dot(uy).abs() * lh.x + ay_xy.dot(uy).abs() * lh.y + az_xy.dot(uy).abs() * lh.z,
+    );
+    if (2.0 * hx).max(2.0 * hy) < MIN_OBSTACLE_FOOTPRINT_M {
+        return None;
+    }
+    let hz = f64::from(ax.z.abs() * lh.x + ay.z.abs() * lh.y + az.z.abs() * lh.z);
+    let min_z_m = f64::from(wc.z) - hz;
+    let max_z_m = f64::from(wc.z) + hz;
+    let world_min_span = (2.0 * hx).min(2.0 * hy);
+    if !is_solid_rock_or_cliff_prop_token(psi_path, node_name)
+        && world_min_span >= CANOPY_MIN_SPAN_M
+        && (max_z_m - min_z_m) >= CANOPY_MIN_HEIGHT_M
+        && mesh.waist_wall_ratio < CANOPY_MAX_WAIST_WALL_RATIO
+    {
+        return None;
+    }
+    Some(PropObstacleObb {
+        center_xy_m: [f64::from(wc.x), f64::from(wc.y)],
+        axis_x_xy: [f64::from(ux.x), f64::from(ux.y)],
+        axis_y_xy: [f64::from(uy.x), f64::from(uy.y)],
+        half_extents_m: [hx, hy],
+        min_z_m,
+        max_z_m,
+    })
+}
+
+struct PlacedPropActors {
+    static_actors: Vec<StaticMeshActorSpec>,
+    physics_actors: Vec<PhysicsActorSpec>,
+    clearance_excluded_indices: HashSet<usize>,
+    breakable_excluded_indices: HashSet<usize>,
+    prop_obstacles: Vec<PropObstacleObb>,
+    dynamic_ground_points_wrcg: Vec<[f32; 3]>,
+}
+
+struct PreparedPropPlacement<'a> {
+    idx: usize,
+    mesh: &'a CookedPropMeshInfo,
+    trs: UeTransformTrs,
+    stem: String,
+    clean: String,
+    w_origin_m: [f32; 3],
+    breakable: Option<BreakableSpec>,
+}
+
+struct PreparedPlacementsBatch<'a> {
+    prepared: Vec<PreparedPropPlacement<'a>>,
+    vis_props: Vec<StageVisibilityProp>,
+    clearance_excluded_indices: HashSet<usize>,
+    breakable_excluded_indices: HashSet<usize>,
+    prop_obstacles: Vec<PropObstacleObb>,
+    dynamic_ground_points_wrcg: Vec<[f32; 3]>,
+}
+
+fn gather_clearance_candidates<'a>(
+    input: &PropCookInput<'_>,
+    cooked_meshes: &'a HashMap<String, CookedPropMeshInfo>,
+) -> (
+    Vec<(usize, String, &'a CookedPropMeshInfo)>,
+    HashSet<String>,
+) {
+    let mut clearance_entries = Vec::new();
+    let mut placed_indices = Vec::new();
+    let mut excluded = HashSet::new();
+    for (idx, inst) in input.ir.prop_instances.iter().enumerate() {
+        if is_foliage_hism_prop(&inst.node_name, &inst.psi_path) {
+            continue;
+        }
+        if is_excluded_unanimated_or_floating_prop(&inst.node_name, &inst.psi_path, None) {
+            let key = format!("prop_{idx}_{}", inst.node_id);
+            excluded.insert(key.clone());
+            placed_indices.push((idx, key, cooked_meshes.get(&inst.psi_path)));
+            continue;
+        }
+        let Some(mesh) = cooked_meshes.get(&inst.psi_path) else {
+            continue;
+        };
+        let key = format!("prop_{idx}_{}", inst.node_id);
+        if is_excluded_unanimated_or_floating_prop(
+            &inst.node_name,
+            &inst.psi_path,
+            Some(mesh.local_min_m[2]),
+        ) {
+            excluded.insert(key.clone());
+            placed_indices.push((idx, key, Some(mesh)));
+            continue;
+        }
+        clearance_entries.push(PropClearanceEntry {
+            instance_key: key.clone(),
+            psi_path: inst.psi_path.clone(),
+            local_min_m: mesh.local_min_m,
+            local_max_m: mesh.local_max_m,
+            world_transform: inst.world_transform,
+        });
+        placed_indices.push((idx, key, Some(mesh)));
+    }
+    excluded.extend(excluded_prop_keys_by_clearance(
+        input.stage_cfg.route_clearance,
+        input.route,
+        &clearance_entries,
+        &input.stage_cfg.route_clearance_keep_paths,
+    ));
+    let retained_or_excluded = placed_indices
+        .into_iter()
+        .filter_map(|(idx, key, mesh_opt)| mesh_opt.map(|m| (idx, key, m)))
+        .collect();
+    (retained_or_excluded, excluded)
+}
+
+/// Tokens identifying continuous linear rail/barrier/wall/fence chains that must preserve
+/// their authored WRCG vertical continuity rather than receiving independent per-actor
+/// `shoulder_prop_dz_m` shifts.
+const CONTINUOUS_LINEAR_CHAIN_TOKENS: &[&str] = &[
+    "SMALLHIGHWAY",
+    "GUARDRAIL",
+    "WALL",
+    "BARRIER",
+    "STONEBARRIER",
+    "FENCE",
+    "RAIL",
+    "PARAPET",
+    "BRIDGE",
+];
+
+pub(crate) fn is_continuous_linear_prop(node_name: &str, psi_path: &str) -> bool {
+    let combined = format!("{node_name} {psi_path}");
+    if has_any_token(&combined, CONTINUOUS_LINEAR_CHAIN_TOKENS) {
+        return true;
+    }
+    let upper = combined.to_ascii_uppercase();
+    upper.contains("SMALLHIGHWAY") || upper.contains("STONEBARRIER") || upper.contains("GUARDRAIL")
+}
+
+fn compute_prop_shoulder_dz_m(
+    conformer: Option<&RoadShoulderConformer>,
+    node_name: &str,
+    psi_path: &str,
+    local_min_z_m: f32,
+    scale_z: f64,
+    w_origin: Vec3,
+) -> f32 {
+    let Some(sc) = conformer else {
+        return 0.0;
+    };
+    if local_min_z_m > 0.35 || is_continuous_linear_prop(node_name, psi_path) {
+        return 0.0;
+    }
+    let ground_z = w_origin.z + local_min_z_m.max(0.0) * (scale_z.abs() as f32);
+    sc.shoulder_prop_dz_m(w_origin.x, w_origin.y, ground_z)
+}
+
+/// Minimum hovering gap above conformed terrain before ground-level fences/posts snap down.
+const FENCE_POST_SNAP_MIN_GAP_M: f32 = 0.08;
+/// Maximum hovering gap above conformed terrain eligible for fence/post ground snapping
+/// (excludes elevated bridge rails, balcony fences, or retaining-wall-mounted fixtures).
+const FENCE_POST_SNAP_MAX_GAP_M: f32 = 0.70;
+/// Downward embed past the conformed terrain surface so snapped posts seat cleanly on banks.
+const FENCE_POST_SNAP_EMBED_M: f32 = 0.05;
+
+const FENCE_SNAP_EXCLUDE_TOKENS: &[&str] = &[
+    "BRIDGE",
+    "VIADUCT",
+    "OVERPASS",
+    "TUNNEL",
+    "ROOF",
+    "BALCONY",
+    "BUILDING",
+    "HOUSE",
+    "BARN",
+    "CABIN",
+    "CHALET",
+    "SHED",
+    "GARAGE",
+    "STADIUM",
+    "TRIBUNE",
+    "GRANDSTAND",
+    "TOWER",
+    "GANTRY",
+    "ARCH",
+    "LAMP",
+    "LIGHT",
+    "WIRE",
+    "CABLE",
+    "SIGN",
+    "BANNER",
+];
+
+fn is_ground_snappable_fence_or_post(node_name: &str, psi_path: &str) -> bool {
+    let combined = format!("{node_name} {psi_path}");
+    let upper = combined.to_ascii_uppercase();
+    if has_any_token(&combined, FENCE_SNAP_EXCLUDE_TOKENS)
+        || upper.contains("OVERHEAD")
+        || upper.contains("WALL_MOUNT")
+        || upper.contains("WALLMOUNT")
+    {
+        return false;
+    }
+    upper.contains("WALL_BAMBOO")
+        || upper.contains("BARRIER_WOOD")
+        || upper.contains("RANCH")
+        || has_any_token(&combined, &["FENCE", "POST"])
+}
+
+fn compute_fence_post_ground_snap_dz_m(
+    surface_sampler: Option<&TerrainSurfaceSampler>,
+    node_name: &str,
+    psi_path: &str,
+    local_min_m: [f32; 3],
+    local_max_m: [f32; 3],
+    world_transform: Mat4,
+) -> f32 {
+    let Some(sampler) = surface_sampler else {
+        return 0.0;
+    };
+    if !is_ground_snappable_fence_or_post(node_name, psi_path) {
+        return 0.0;
+    }
+    let xs = [local_min_m[0], local_max_m[0]];
+    let ys = [local_min_m[1], local_max_m[1]];
+    let zs = [local_min_m[2], local_max_m[2]];
+    let mut corners = Vec::with_capacity(8);
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                let wc = world_transform.transform_point3(Vec3::new(x, y, z));
+                if wc.is_finite() {
+                    corners.push(wc);
+                }
+            }
+        }
+    }
+    if corners.is_empty() {
+        return 0.0;
+    }
+    corners.sort_by(|a, b| a.z.total_cmp(&b.z));
+    let mut min_gap_m = f32::INFINITY;
+    for wc in corners.into_iter().take(4) {
+        if let Some(terrain_z) = sampler.sample_z(wc.x, wc.y) {
+            let gap = wc.z - terrain_z;
+            if gap.is_finite() {
+                min_gap_m = min_gap_m.min(gap);
+            }
+        }
+    }
+    if min_gap_m.is_finite()
+        && (FENCE_POST_SNAP_MIN_GAP_M..=FENCE_POST_SNAP_MAX_GAP_M).contains(&min_gap_m)
+    {
+        -(min_gap_m + FENCE_POST_SNAP_EMBED_M)
+    } else {
+        0.0
+    }
+}
+
+fn compute_prop_placement_dz_m(
+    input: &PropCookInput<'_>,
+    inst: &wrcg_formats::stage_extract::PlacedPropInstance,
+    local_min_m: [f32; 3],
+    local_max_m: [f32; 3],
+    scale_z: f64,
+    w_origin: Vec3,
+) -> f32 {
+    let curb_bias_m =
+        if is_static_curb_block_prop(&inst.node_name, &inst.psi_path) && local_min_m[2] <= 0.35 {
+            STATIC_CURB_Z_BIAS_M
+        } else {
+            0.0
+        };
+    let shoulder_dz_m = compute_prop_shoulder_dz_m(
+        input.shoulder_conformer,
+        &inst.node_name,
+        &inst.psi_path,
+        local_min_m[2],
+        scale_z,
+        w_origin,
+    );
+    let shifted_world_transform =
+        Mat4::from_translation(Vec3::new(0.0, 0.0, shoulder_dz_m)) * inst.world_transform;
+    let snap_dz_m = compute_fence_post_ground_snap_dz_m(
+        input.surface_sampler,
+        &inst.node_name,
+        &inst.psi_path,
+        local_min_m,
+        local_max_m,
+        shifted_world_transform,
+    );
+    shoulder_dz_m + snap_dz_m + curb_bias_m
+}
+
+fn collect_prepared_prop_placements<'a>(
+    input: &PropCookInput<'_>,
+    cooked_meshes: &'a HashMap<String, CookedPropMeshInfo>,
+) -> PreparedPlacementsBatch<'a> {
+    let (placed_indices, excluded) = gather_clearance_candidates(input, cooked_meshes);
+    let mut clearance_excluded_indices = HashSet::with_capacity(excluded.len());
+    for (idx, inst) in input.ir.prop_instances.iter().enumerate() {
+        if is_excluded_unanimated_or_floating_prop(&inst.node_name, &inst.psi_path, None) {
+            clearance_excluded_indices.insert(idx);
+        }
+    }
+    let mut breakable_excluded_indices = HashSet::new();
+    let mut prepared = Vec::with_capacity(placed_indices.len().saturating_sub(excluded.len()));
+    let mut vis_props = Vec::with_capacity(placed_indices.len().saturating_sub(excluded.len()));
+    let mut prop_obstacles = Vec::new();
+    let mut dynamic_ground_points_wrcg = Vec::new();
+
+    for (idx, key, mesh) in placed_indices {
+        if excluded.contains(&key) {
+            clearance_excluded_indices.insert(idx);
+            continue;
+        }
+        let inst = &input.ir.prop_instances[idx];
+        let mut trs = wrcg_transform_to_ue_trs(inst.world_transform, input.shift_m);
+        let w_origin = inst.world_transform.transform_point3(Vec3::ZERO);
+        let dz_m = compute_prop_placement_dz_m(
+            input,
+            inst,
+            mesh.local_min_m,
+            mesh.local_max_m,
+            trs.scale[2],
+            w_origin,
+        );
+        if dz_m != 0.0 {
+            trs.location_cm[2] += f64::from(dz_m) * 100.0;
+        }
+        if let Some(obb) = build_prop_obstacle_obb(
+            mesh,
+            inst.world_transform,
+            dz_m,
+            &inst.psi_path,
+            &inst.node_name,
+        ) {
+            prop_obstacles.push(obb);
+        }
+        let stem = Path::new(&inst.psi_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Prop")
+            .to_string();
+        let clean = sanitize_ue_asset_token(&stem);
+        let w_origin_m = [w_origin.x, w_origin.y, w_origin.z + dz_m];
+        let max_scale = trs.scale[0]
+            .abs()
+            .max(trs.scale[1].abs())
+            .max(trs.scale[2].abs())
+            .max(0.1);
+        let breakable = classify_breakable_prop(
+            &inst.node_name,
+            &inst.psi_path,
+            input.ir.is_prop_dynamic(inst),
+        );
+        if breakable.is_some() {
+            breakable_excluded_indices.insert(idx);
+            let ground_z =
+                w_origin_m[2] + mesh.local_min_m[2].max(0.0) * (trs.scale[2].abs() as f32);
+            dynamic_ground_points_wrcg.push([w_origin_m[0], w_origin_m[1], ground_z]);
+        }
+        vis_props.push(StageVisibilityProp {
+            stem: clean.clone(),
+            psi: inst.psi_path.clone(),
+            size_m: mesh.lod0_max_dim_m * max_scale,
+            world_pos_m: w_origin_m,
+            existing_draw_m: inst.max_visible_distance.unwrap_or(0.0),
+            far_lod_triangles: mesh.far_lod_triangles,
+        });
+        prepared.push(PreparedPropPlacement {
+            idx,
+            mesh,
+            trs,
+            stem,
+            clean,
+            w_origin_m,
+            breakable,
+        });
+    }
+    PreparedPlacementsBatch {
+        prepared,
+        vis_props,
+        clearance_excluded_indices,
+        breakable_excluded_indices,
+        prop_obstacles,
+        dynamic_ground_points_wrcg,
+    }
+}
+
+fn place_filtered_prop_actors(
+    input: &PropCookInput<'_>,
+    cooked_meshes: &HashMap<String, CookedPropMeshInfo>,
+    mat_cache: &mut PbrMaterialCache<'_>,
+) -> Result<PlacedPropActors> {
+    let batch = collect_prepared_prop_placements(input, cooked_meshes);
+    let route_pts_m: Vec<[f32; 3]> = input
+        .route
+        .iter()
+        .map(|rp| [rp.pos.x as f32, rp.pos.y as f32, rp.pos.z as f32])
+        .collect();
+    let draw_distances_cm = compute_stage_prop_draw_distances_cm(&batch.vis_props, &route_pts_m);
+
+    let has_water_prop = batch
+        .prepared
+        .iter()
+        .any(|item| input.ir.prop_instances[item.idx].is_water);
+    let frozen_water_material = if input.stage_cfg.is_snow() && has_water_prop {
+        let cooked = cook_frozen_lake_prop_material(
+            input.donors,
+            input.env_dir,
+            input.env_ue_base,
+            &input.stage_cfg.name,
+        )?;
+        if cooked.is_some() {
+            mat_cache.cloned_count += 1;
+        }
+        cooked
+    } else {
+        None
+    };
+    let tint_prefix = format!("MI_{}PropTint", input.stage_cfg.name);
+    let water_prefix = format!("MI_{}Water", input.stage_cfg.name);
+    let override_ctx = PropMaterialOverrideCtx {
+        water_prefix: &water_prefix,
+        tint_prefix: &tint_prefix,
+        tex_lookup: input.tex_lookup,
+        is_snow_stage: input.stage_cfg.is_snow(),
+        frozen_water_material: frozen_water_material.as_ref(),
+    };
+    let mut static_actors = Vec::with_capacity(batch.prepared.len());
+    let mut physics_actors = Vec::with_capacity(batch.breakable_excluded_indices.len());
+
+    for (item, &draw_cm) in batch.prepared.into_iter().zip(draw_distances_cm.iter()) {
+        let inst = &input.ir.prop_instances[item.idx];
+        let mut override_materials = Vec::new();
+        apply_prop_actor_material_override(
+            &mut override_materials,
+            inst,
+            item.mesh,
+            &item.stem,
+            &override_ctx,
+            mat_cache,
+        )?;
+        let _ = item.w_origin_m;
+        if let Some(brk) = item.breakable {
+            let actor_name = format!(
+                "WrcgBreakable_{:05}_{}",
+                item.idx,
+                &item.clean[..item.clean.len().min(32)]
+            );
+            let mut spec =
+                PhysicsActorSpec::new(actor_name, &item.mesh.pkg_path, &item.mesh.mesh_name);
+            spec.location = item.trs.location_cm;
+            spec.rotation = item.trs.rotation_deg;
+            spec.scale = item.trs.scale;
+            spec.max_draw_distance = draw_cm;
+            spec.override_materials = override_materials;
+            spec.mass_kg_override = Some(brk.mass_kg);
+            spec.phys_material = Some((
+                format!("{ACR_PHYSMAT_BASE}/{}", brk.physmat_name),
+                brk.physmat_name.to_string(),
+            ));
+            spec.receives_decals = false;
+            physics_actors.push(spec);
+        } else {
+            let actor_name = format!(
+                "WrcgProp_{:05}_{}",
+                item.idx,
+                &item.clean[..item.clean.len().min(32)]
+            );
+            let mut spec =
+                StaticMeshActorSpec::new(actor_name, &item.mesh.pkg_path, &item.mesh.mesh_name);
+            spec.location = item.trs.location_cm;
+            spec.rotation = item.trs.rotation_deg;
+            spec.scale = item.trs.scale;
+            spec.max_draw_distance = draw_cm;
+            spec.no_collision = true;
+            if should_disable_snowbank_shadow(&inst.node_name, &inst.psi_path, item.mesh.lod0_tris)
+            {
+                spec.cast_shadow = false;
+            }
+            spec.override_materials = override_materials;
+            static_actors.push(spec);
+        }
+    }
+
+    Ok(PlacedPropActors {
+        static_actors,
+        physics_actors,
+        clearance_excluded_indices: batch.clearance_excluded_indices,
+        breakable_excluded_indices: batch.breakable_excluded_indices,
+        prop_obstacles: batch.prop_obstacles,
+        dynamic_ground_points_wrcg: batch.dynamic_ground_points_wrcg,
+    })
+}
+
+const FROZEN_LAKE_ROUGHNESS_U8: u8 = 122; // ~0.48 matte frost-ice
+const FROZEN_LAKE_SPECULAR: f32 = 0.28;
+
+struct PropMaterialOverrideCtx<'a> {
+    water_prefix: &'a str,
+    tint_prefix: &'a str,
+    tex_lookup: &'a CookedTextureLookup,
+    is_snow_stage: bool,
+    frozen_water_material: Option<&'a (String, String)>,
+}
+
+/// Emit a frozen snow/ice-sheet `M_Simple` MIC (zero liquid waves) for `inst.is_water` props on
+/// `is_snow` stages, matching the stage water-plane frozen-lake parameters.
+fn cook_frozen_lake_prop_material(
+    donors: &DonorClonerPool,
+    env_dir: &Path,
+    env_ue_base: &str,
+    stage_name: &str,
+) -> Result<Option<(String, String)>> {
+    if !donors.has_any() {
+        return Ok(None);
+    }
+    let tex_dir = env_dir.join("Textures");
+    fs::create_dir_all(&tex_dir)?;
+    let mut albedo_rgba = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            let wave = (((x.wrapping_mul(3) ^ y.wrapping_mul(5)) & 7) as i16) - 3;
+            let r = (186i16 + wave).clamp(0, 255) as u8;
+            let g = (206i16 + wave).clamp(0, 255) as u8;
+            let b = (222i16 + wave / 2).clamp(0, 255) as u8;
+            albedo_rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    let b_obj = format!("T_{stage_name}PropFrozenLakeB");
+    let b_pkg = format!("{env_ue_base}/Textures/{b_obj}");
+    Texture2DAsset::new(
+        b_pkg.clone(),
+        b_obj.clone(),
+        PixelFormat::Dxt1,
+        16,
+        16,
+        true,
+        build_bc1_mip_chain(&albedo_rgba, 16, 16)?,
+    )
+    .with_never_stream(true)
+    .write_to_files(&tex_dir.join(format!("{b_obj}.uasset")))?;
+
+    let n_obj = format!("T_{stage_name}PropFrozenLakeN");
+    let n_pkg = format!("{env_ue_base}/Textures/{n_obj}");
+    Texture2DAsset::new(
+        n_pkg.clone(),
+        n_obj.clone(),
+        PixelFormat::Bc5,
+        16,
+        16,
+        false,
+        build_flat_normal_bc5()?,
+    )
+    .with_never_stream(true)
+    .write_to_files(&tex_dir.join(format!("{n_obj}.uasset")))?;
+
+    let l_obj = format!("T_{stage_name}PropFrozenLakeL");
+    let l_pkg = format!("{env_ue_base}/Textures/{l_obj}");
+    let orm_rgba = [255u8, FROZEN_LAKE_ROUGHNESS_U8, 0, 255].repeat(4 * 4);
+    Texture2DAsset::new(
+        l_pkg.clone(),
+        l_obj.clone(),
+        PixelFormat::Dxt1,
+        4,
+        4,
+        false,
+        build_bc1_mip_chain(&orm_rgba, 4, 4)?,
+    )
+    .with_never_stream(true)
+    .write_to_files(&tex_dir.join(format!("{l_obj}.uasset")))?;
+
+    let mat_obj = format!("MI_{stage_name}PropFrozenLake");
+    let mat_pkg = format!("{env_ue_base}/Props/Materials/{mat_obj}");
+    let mat_uasset = env_dir
+        .join("Props")
+        .join("Materials")
+        .join(format!("{mat_obj}.uasset"));
+    let req = TextureCloneRequest {
+        target_package_path: mat_pkg.clone(),
+        target_object_name: mat_obj.clone(),
+        diffuse: Some((b_pkg, b_obj)),
+        normal: Some((n_pkg.clone(), n_obj.clone())),
+        detail_normal: Some((n_pkg.clone(), n_obj.clone())),
+        global_normal_texture: Some((n_pkg, n_obj)),
+        orm: Some((l_pkg, l_obj)),
+        tint_rgba: Some([1.0, 1.0, 1.0, 1.0]),
+        global_color_intensity: Some(1.0),
+        detail_normal_strength: Some(0.0),
+        specular: Some(FROZEN_LAKE_SPECULAR),
+        ..Default::default()
+    };
+    if !donors.clone_and_write(DonorArchetype::TintedOpaque, &req, &mat_uasset)? {
+        return Ok(None);
+    }
+    Ok(Some((mat_pkg, mat_obj)))
+}
+
+fn apply_prop_actor_material_override(
+    override_materials: &mut Vec<(String, String)>,
+    inst: &wrcg_formats::stage_extract::PlacedPropInstance,
+    mesh: &CookedPropMeshInfo,
+    stem: &str,
+    ctx: &PropMaterialOverrideCtx<'_>,
+    mat_cache: &mut PbrMaterialCache<'_>,
+) -> Result<()> {
+    if inst.is_water {
+        let pair = if ctx.is_snow_stage {
+            ctx.frozen_water_material.cloned()
+        } else {
+            mat_cache.get_or_cook(&CachedMaterialSpec {
+                archetype: DonorArchetype::Water,
+                name_hint: stem,
+                prefix: ctx.water_prefix,
+                diffuse: None,
+                normal: None,
+                orm: None,
+                emissive: None,
+                emissive_color: None,
+                tint_rgba: None,
+                uv_tiling: None,
+            })?
+        };
+        if let Some(pair) = pair {
+            for _ in 0..mesh.material_slots.len().max(1) {
+                override_materials.push(pair.clone());
+            }
+        }
+    } else if let Some(tint) = inst.custom_color
+        && is_non_neutral_tint(tint)
+        && mesh.material_slots.iter().any(|s| s.is_tinted_instance)
+    {
+        let linear_tint = linearize_custom_color_tint(tint);
+        let mut replaced_any = false;
+        for slot in &mesh.material_slots {
+            if slot.is_tinted_instance
+                && let Some(ref base_mat) = slot.base_material
+                && let Some(pair) = cook_extracted_pbr_material(
+                    mat_cache,
+                    ctx.tex_lookup,
+                    base_mat,
+                    ctx.tint_prefix,
+                    ctx.is_snow_stage,
+                    false,
+                    Some(linear_tint),
+                )?
+            {
+                override_materials.push(pair);
+                replaced_any = true;
+            } else {
+                override_materials.push(slot.material_object_path.clone());
+            }
+        }
+        if !replaced_any {
+            override_materials.clear();
+        }
+    }
+    Ok(())
+}
+
+/// Build `8 m`-grid Chaos ground-support slabs oriented to the local terrain/road surface normal,
+/// with top faces sunk `-1.5 cm` below `z_surface_cm` so fallen `BC_PhysicsActor_C` props settle
+/// smoothly without ever falling through Kunos DM-only ground.
+#[must_use]
+pub(crate) fn build_chaos_support_slabs(
+    dynamic_points_wrcg: &[[f32; 3]],
+    surface_sampler: Option<&TerrainSurfaceSampler>,
+    shift_m: [f32; 3],
+) -> Vec<ChaosSupportSlab> {
+    if dynamic_points_wrcg.is_empty() {
+        return Vec::new();
+    }
+    let mut cells: BTreeMap<(i32, i32), (f64, usize)> = BTreeMap::new();
+    for p in dynamic_points_wrcg {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            continue;
+        }
+        let cx = (f64::from(p[0]) / CHAOS_SUPPORT_CELL_M).floor() as i32;
+        let cy = (f64::from(p[1]) / CHAOS_SUPPORT_CELL_M).floor() as i32;
+        let entry = cells.entry((cx, cy)).or_insert((0.0, 0));
+        entry.0 += f64::from(p[2]);
+        entry.1 += 1;
+    }
+
+    let half_thickness_cm = f64::from(CHAOS_SUPPORT_SLAB_SIZE_CM[2]) * 0.5;
+    let mut slabs = Vec::with_capacity(cells.len());
+    for ((cx, cy), (sum_z, cnt)) in cells {
+        let wx_m = (f64::from(cx) + 0.5) * CHAOS_SUPPORT_CELL_M;
+        let wy_m = (f64::from(cy) + 0.5) * CHAOS_SUPPORT_CELL_M;
+        let fallback_z_m = sum_z / (cnt.max(1) as f64);
+        let (wz_m, n_ue) = sample_support_surface_and_normal_ue(
+            surface_sampler,
+            wx_m as f32,
+            wy_m as f32,
+            fallback_z_m as f32,
+        );
+        let ref_axis = if n_ue.x.abs() < 0.9 {
+            DVec3::X
+        } else {
+            DVec3::Y
+        };
+        let u = (ref_axis - n_ue * ref_axis.dot(n_ue)).normalize_or(DVec3::X);
+        let v = n_ue.cross(u).normalize_or(DVec3::Y);
+        let rotation_deg = extract_ue_rotator_deg(u, v, n_ue);
+        let surf_ue = DVec3::new(
+            (wx_m - f64::from(shift_m[0])) * 100.0,
+            -(wy_m - f64::from(shift_m[1])) * 100.0,
+            (f64::from(wz_m) - f64::from(shift_m[2])) * 100.0,
+        );
+        let center = surf_ue - n_ue * (half_thickness_cm + CHAOS_SUPPORT_TOP_SINK_CM);
+        slabs.push(ChaosSupportSlab {
+            center_cm: center.to_array(),
+            rotation_deg,
+            size_cm: CHAOS_SUPPORT_SLAB_SIZE_CM,
+        });
+    }
+    slabs
+}
+
+fn sample_support_surface_and_normal_ue(
+    sampler: Option<&TerrainSurfaceSampler>,
+    wx_m: f32,
+    wy_m: f32,
+    fallback_z_m: f32,
+) -> (f32, DVec3) {
+    let Some(s) = sampler else {
+        return (fallback_z_m, DVec3::Z);
+    };
+    let zc = s.sample_z(wx_m, wy_m).unwrap_or(fallback_z_m);
+    let step = 1.0f32;
+    let zx_p = s.sample_z(wx_m + step, wy_m).unwrap_or(zc);
+    let zx_m = s.sample_z(wx_m - step, wy_m).unwrap_or(zc);
+    let zy_p = s.sample_z(wx_m, wy_m + step).unwrap_or(zc);
+    let zy_m = s.sample_z(wx_m, wy_m - step).unwrap_or(zc);
+    let dzdx = f64::from(zx_p - zx_m) / f64::from(2.0 * step);
+    let dzdy = f64::from(zy_p - zy_m) / f64::from(2.0 * step);
+    // WRCG normal `(-dzdx, -dzdy, 1)` -> UE5 Y-negated `(-dzdx, +dzdy, 1)`.
+    let n_ue = DVec3::new(-dzdx, dzdy, 1.0).normalize_or(DVec3::Z);
+    (zc, n_ue)
+}
+
+type SupportActorRef = (String, String, String);
+
+fn emit_chaos_support_actor(
+    input: &PropCookInput<'_>,
+    dynamic_points_wrcg: &[[f32; 3]],
+) -> Result<(Option<SupportActorRef>, usize)> {
+    let slabs =
+        build_chaos_support_slabs(dynamic_points_wrcg, input.surface_sampler, input.shift_m);
+    if slabs.is_empty() {
+        return Ok((None, 0));
+    }
+    let support_dir = input.env_dir.join("PhysicsSupport");
+    fs::create_dir_all(&support_dir)?;
+    let mesh_name = format!("SM_{}PhysicsSupport", input.stage_cfg.name);
+    let pkg_path = format!("{}/PhysicsSupport/{mesh_name}", input.env_ue_base);
+    let sm = build_chaos_support_slabs_mesh(&pkg_path, &mesh_name, &slabs)?;
+    sm.write_to_files(&support_dir.join(format!("{mesh_name}.uasset")))?;
+    let actor_name = format!("WrcgPhysicsSupport_{}", input.stage_cfg.name);
+    Ok((Some((actor_name, pkg_path, mesh_name)), slabs.len()))
+}
+
+fn is_non_neutral_tint(rgba: [f32; 4]) -> bool {
+    let finite = rgba[0].is_finite() && rgba[1].is_finite() && rgba[2].is_finite();
+    let non_black = rgba[0] + rgba[1] + rgba[2] > 0.05;
+    let non_white = (rgba[0] - 1.0).abs() > 0.02
+        || (rgba[1] - 1.0).abs() > 0.02
+        || (rgba[2] - 1.0).abs() > 0.02;
+    finite && non_black && non_white
+}
+
+struct DecalCookContext<'a> {
+    props_dir: &'a Path,
+    env_dir: &'a Path,
+    env_ue_base: &'a str,
+    stage_name: &'a str,
+    is_snow: bool,
+    is_wet: bool,
+    is_gravel_or_dirt: bool,
+    terrain_mean_linear_rgb: Option<[f32; 3]>,
+    shift_m: [f32; 3],
+    fallback_mat: (&'a str, &'a str),
+    shoulder_conformer: Option<&'a RoadShoulderConformer>,
+    wrcg_fs: &'a WrcgFs,
+    pkgs: Option<&'a PkgCollection>,
+}
+
+/// Full decal projection depth cap in meters (`half_depth_cm <= 20.0 cm`).
+const DECAL_MIN_DEPTH_M: f64 = 0.4;
+/// Maximum cropped decal atlas output dimension (keeps per-cell crops compact & fast to cook).
+const MAX_DECAL_CROP_DIM: u32 = 512;
+/// Opacity multiplier softening harsh dark `DirtTracks` / gravel decals on dusty gravel stages.
+const GRAVEL_DIRT_TRACK_ALPHA_SCALE: f32 = 0.45;
+/// Chroma blend weight pulling neutral dark gravel decals toward the stage `.PWS` mean terrain RGB.
+const GRAVEL_DECAL_CHROMA_BLEND: f32 = 0.45;
+/// Mean alpha-weighted sRGB threshold below which dark gravel decals receive a modest lift.
+const GRAVEL_DECAL_DARK_SRGB_THRESHOLD: f32 = 105.0;
+/// Target sRGB luminance for lifted ultra-dark gravel decals (e.g. dry puddles, gravel potholes).
+const GRAVEL_DECAL_DARK_TARGET_SRGB: f32 = 122.0;
+/// Linear gain cap keeping lifted ultra-dark gravel decals grounded and natural.
+const GRAVEL_DECAL_MAX_GAIN: f32 = 1.65;
+/// Maximum RGB saturation `(max - min) / max` for a `.PLM` decal tint to count as a
+/// neutral/dusty darkening multiplier rather than an intentionally colored painted marking.
+const NEUTRAL_DARKENING_DECAL_MAX_SAT: f32 = 0.25;
+/// Minimum UE5 `SortOrder` for painted road-line decals so they draw above pothole decals.
+const ROAD_LINE_MIN_SORT_ORDER: i32 = 10;
+/// Maximum UE5 `SortOrder` for pothole decals so they stay beneath painted lane markings.
+const POTHOLE_MAX_SORT_ORDER: i32 = 0;
+/// Linear ORM green-channel roughness for dry-stage puddle decals (`195/255 = 0.765`, dielectric).
+const DRY_PUDDLE_ROUGHNESS_U8: u8 = 195;
+/// Linear ORM green-channel roughness for wet-stage puddle decals (`26/255 = 0.10`, dielectric).
+const WET_PUDDLE_ROUGHNESS_U8: u8 = 26;
+
+/// Returns `true` when stage weather metadata explicitly selects rain/wet conditions.
+#[must_use]
+pub(crate) fn is_wet_stage(cfg: &StageBuildConfig) -> bool {
+    const WET_TOKENS: &[&str] = &["RAIN", "WET", "STORM", "SHOWER", "DOWNPOUR"];
+    [
+        cfg.weather_row.as_deref(),
+        cfg.weather_distribution.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|s| {
+        let up = s.to_ascii_uppercase();
+        WET_TOKENS.iter().any(|tok| up.contains(tok))
+    })
+}
+
+/// Linear ORM RGBA pixel (`R=AO`, `G=Roughness`, `B=Metallic`) for puddle decals.
+/// Dry stages stay matte/damp (`G=195`, `B=0`) to avoid mirror-chrome patches.
+#[must_use]
+pub(crate) fn puddle_orm_rgba_pixel(is_wet: bool) -> [u8; 4] {
+    let roughness = if is_wet {
+        WET_PUDDLE_ROUGHNESS_U8
+    } else {
+        DRY_PUDDLE_ROUGHNESS_U8
+    };
+    [255, roughness, 0, 255]
+}
+
+/// Resolve the `M_MasterDecals` `BaseColorMultiply` tint override from a `.PLM` decal tint,
+/// returning `None` for neutral white tints so materials stay shared.
+#[must_use]
+pub(crate) fn decal_material_tint_override(tint_rgba: [f32; 4]) -> Option<[f32; 4]> {
+    let tint = effective_decal_color_rgba(tint_rgba);
+    is_non_neutral_tint(tint).then_some([tint[0], tint[1], tint[2], 1.0])
+}
+
+/// Returns `true` when an effective decal tint is a low-saturation neutral/dusty darkening
+/// multiplier (such as WRCG `.PLM` gravel tireprint/pothole tints `0.41..0.76`) rather than an
+/// intentionally colored painted decal (red/blue/yellow/orange sponsor or warning markings).
+#[must_use]
+pub(crate) fn is_neutral_darkening_decal_tint(tint_rgba: [f32; 4]) -> bool {
+    if !tint_rgba[..3].iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    let max_c = tint_rgba[0].max(tint_rgba[1]).max(tint_rgba[2]);
+    let min_c = tint_rgba[0].min(tint_rgba[1]).min(tint_rgba[2]);
+    if max_c <= 0.05 || max_c > 1.02 {
+        return false;
+    }
+    (max_c - min_c) / max_c <= NEUTRAL_DARKENING_DECAL_MAX_SAT
+}
+
+/// Resolve the effective `M_MasterDecals` `BaseColorMultiply` override for a placed decal.
+///
+/// Dark gravel decals (`DE_GRAVEL_TIREPRINTS_*`, `GRAVEL_POTHOLE_*`, `GRAVEL_PEBBLES_*`,
+/// `DE_GRAVEL_TURN_CLEAR_*`) on gravel/dirt stages are harmonized toward the stage's `.PWS` mean
+/// terrain warmth & luma whenever the `.PLM` tint is either neutral white OR a low-saturation
+/// neutral/dusty darkening multiplier (`sat <= 0.25`). Genuinely colored decals keep their tint.
+#[must_use]
+pub(crate) fn resolve_decal_material_tint(
+    raw_tint_rgba: [f32; 4],
+    is_dark_gravel: bool,
+    terrain_mean_linear_rgb: Option<[f32; 3]>,
+    decal_mean_srgb: impl FnOnce() -> Option<f32>,
+) -> Option<[f32; 4]> {
+    let base_tint = decal_material_tint_override(raw_tint_rgba);
+    if is_dark_gravel
+        && base_tint.is_none_or(is_neutral_darkening_decal_tint)
+        && let Some(mean_rgb) = terrain_mean_linear_rgb
+        && let Some(harmonized) = gravel_decal_harmonized_tint(mean_rgb, decal_mean_srgb())
+    {
+        return Some(harmonized);
+    }
+    base_tint
+}
+
+fn is_gravel_or_dirt_stage(cfg: &StageBuildConfig) -> bool {
+    cfg.acr_surface.as_deref().is_some_and(|s| {
+        let up = s.to_ascii_uppercase();
+        up.contains("GRAVEL")
+            || up.contains("DIRT")
+            || up.contains("SAND")
+            || up.contains("MUD")
+            || up.contains("EARTH")
+    })
+}
+
+/// Returns `true` when `[uv_min, uv_max]` selects a strict sub-rect of a decal texture atlas.
+#[must_use]
+pub(crate) fn has_decal_uv_subrect(uv_min: [f32; 2], uv_max: [f32; 2]) -> bool {
+    let finite = uv_min.iter().chain(uv_max.iter()).all(|v| v.is_finite());
+    if !finite {
+        return false;
+    }
+    let du = uv_max[0] - uv_min[0];
+    let dv = uv_max[1] - uv_min[1];
+    if du <= 1e-3 || dv <= 1e-3 {
+        return false;
+    }
+    let is_full = uv_min[0].abs() < 1e-3
+        && uv_min[1].abs() < 1e-3
+        && (du - 1.0).abs() < 1e-3
+        && (dv - 1.0).abs() < 1e-3;
+    !is_full && (du < 0.999 || dv < 0.999)
+}
+
+fn quantize_uv_milli(v: f32) -> i32 {
+    (v.clamp(-16.0, 16.0) * 1000.0).round() as i32
+}
+
+#[must_use]
+fn decal_atlas_crop_key(diff_vp: &str, uv_min: [f32; 2], uv_max: [f32; 2]) -> String {
+    format!(
+        "{}|u{}..{}_v{}..{}",
+        normalize_vpath_key(diff_vp),
+        quantize_uv_milli(uv_min[0]),
+        quantize_uv_milli(uv_max[0]),
+        quantize_uv_milli(uv_min[1]),
+        quantize_uv_milli(uv_max[1]),
+    )
+}
+
+fn is_dark_dirt_track_decal(source_path: &str) -> bool {
+    let up = source_path.to_ascii_uppercase();
+    up.contains("DIRTTRACKS")
+        || up.contains("DIRT_TRACKS")
+        || up.contains("DIRT_TRACK")
+        || up.contains("TIREPRINTS")
+        || up.contains("TIRE_PRINTS")
+        || up.contains("GRAVEL_PUDDLE_DECALS_DRY")
+        || up.contains("GRAVELPOTHOLE")
+        || up.contains("GRAVEL_POTHOLE")
+        || up.contains("GRAVEL_PEBBLES")
+        || up.contains("DE_GRAVEL_TURN_CLEAR")
+}
+
+fn decal_matches_dark_gravel(decal: &PlacedDecalInstance) -> bool {
+    is_dark_dirt_track_decal(&decal.material.source_path)
+        || decal
+            .material
+            .diffuse_map
+            .as_deref()
+            .is_some_and(is_dark_dirt_track_decal)
+}
+
+fn is_road_line_decal(source_path: &str) -> bool {
+    let up = source_path.to_ascii_uppercase();
+    up.contains("TARMAC_LINES")
+        || up.contains("LINES_GENERIC")
+        || up.contains("ROAD_LINE")
+        || up.contains("SOLID_LINE")
+        || up.contains("DASHED_LINE")
+        || up.contains("MARKING")
+        || up.contains("ROAD_CAUTION")
+        || up.contains("WHITE_LINE")
+}
+
+fn is_pothole_decal(source_path: &str) -> bool {
+    source_path.to_ascii_uppercase().contains("POTHOLE")
+}
+
+/// Ensure painted road-line decals always sort strictly above pothole decals so dark potholes
+/// never poke through white lane markings (e.g. `jp_08` `WrcgDecal_01022`).
+#[must_use]
+pub(crate) fn effective_decal_sort_order(decal: &PlacedDecalInstance) -> i32 {
+    let mat_src = decal.material.source_path.as_str();
+    let diff_src = decal.material.diffuse_map.as_deref().unwrap_or("");
+    if is_road_line_decal(mat_src) || is_road_line_decal(diff_src) {
+        decal.sort_priority.max(ROAD_LINE_MIN_SORT_ORDER)
+    } else if is_pothole_decal(mat_src) || is_pothole_decal(diff_src) {
+        decal.sort_priority.min(POTHOLE_MAX_SORT_ORDER)
+    } else {
+        decal.sort_priority
+    }
+}
+
+fn mean_alpha_weighted_srgb(rgba: &[u8]) -> Option<f32> {
+    let mut sum = 0.0f64;
+    let mut weight = 0.0f64;
+    for px in rgba.as_chunks::<4>().0 {
+        let a = f64::from(px[3]);
+        if a < 16.0 {
+            continue;
+        }
+        let l = 0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]);
+        sum += l * a;
+        weight += a;
+    }
+    (weight > 0.0).then_some((sum / weight) as f32)
+}
+
+fn cached_decal_mean_srgb(
+    diff_vp: &str,
+    uv_rect: Option<([f32; 2], [f32; 2])>,
+    ctx: &DecalCookContext<'_>,
+    luma_cache: &mut HashMap<String, Option<f32>>,
+) -> Option<f32> {
+    let key = uv_rect.map_or_else(
+        || normalize_vpath_key(diff_vp),
+        |(uv_min, uv_max)| decal_atlas_crop_key(diff_vp, uv_min, uv_max),
+    );
+    if let Some(&hit) = luma_cache.get(&key) {
+        return hit;
+    }
+    let mean = (|| {
+        let raw = ctx.wrcg_fs.read_bytes_with_pkg(diff_vp, ctx.pkgs).ok()?;
+        let ptx = read_ptx(&raw).ok()?;
+        let rgba = if let Some((uv_min, uv_max)) = uv_rect {
+            let m0 = ptx.mips.first()?;
+            let src_rgba = decode_surface_rgba8(ptx.format, m0.width, m0.height, &m0.data).ok()?;
+            crop_and_resize_rgba(&src_rgba, m0.width, m0.height, uv_min, uv_max)?.2
+        } else {
+            let mip = ptx
+                .mips
+                .iter()
+                .rev()
+                .find(|m| m.width.max(m.height) >= 32)
+                .or_else(|| ptx.mips.first())?;
+            decode_surface_rgba8(ptx.format, mip.width, mip.height, &mip.data).ok()?
+        };
+        mean_alpha_weighted_srgb(&rgba)
+    })();
+    luma_cache.insert(key, mean);
+    mean
+}
+
+/// Compute a subtle warm terrain-harmonized `BaseColorMultiply` linear RGB tint for neutral-tinted
+/// dark gravel decals, blending ~45% toward the stage's own `.PWS` mean terrain chromaticity and
+/// modestly lifting ultra-dark (`sRGB < 105`) decal diffuses toward dusty gravel brightness.
+#[must_use]
+pub(crate) fn gravel_decal_harmonized_tint(
+    terrain_mean_linear_rgb: [f32; 3],
+    mean_srgb: Option<f32>,
+) -> Option<[f32; 4]> {
+    if !terrain_mean_linear_rgb.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let tr = terrain_mean_linear_rgb[0].max(0.0);
+    let tg = terrain_mean_linear_rgb[1].max(0.0);
+    let tb = terrain_mean_linear_rgb[2].max(0.0);
+    let terr_luma = 0.2126 * tr + 0.7152 * tg + 0.0722 * tb;
+    if terr_luma <= 1e-5 {
+        return None;
+    }
+    let lift = match mean_srgb {
+        Some(s) if s.is_finite() && s > 5.0 && s < GRAVEL_DECAL_DARK_SRGB_THRESHOLD => {
+            let cur_lin = srgb_to_linear(s / 255.0);
+            let target_lin = srgb_to_linear(GRAVEL_DECAL_DARK_TARGET_SRGB / 255.0);
+            (target_lin / cur_lin).clamp(1.0, GRAVEL_DECAL_MAX_GAIN)
+        }
+        _ => 1.0,
+    };
+    let keep = 1.0 - GRAVEL_DECAL_CHROMA_BLEND;
+    let tint = [
+        (keep + (tr / terr_luma) * GRAVEL_DECAL_CHROMA_BLEND) * lift,
+        (keep + (tg / terr_luma) * GRAVEL_DECAL_CHROMA_BLEND) * lift,
+        (keep + (tb / terr_luma) * GRAVEL_DECAL_CHROMA_BLEND) * lift,
+        1.0,
+    ];
+    is_non_neutral_tint(tint).then_some(tint)
+}
+
+/// Crop `src_rgba` (`src_w x src_h`) to normalized `[uv_min, uv_max]` (wrapping UVs cleanly) and
+/// resample bilinearly to power-of-two `(dst_w, dst_h)` in `4..=MAX_DECAL_CROP_DIM`.
+fn crop_and_resize_rgba(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
+) -> Option<(u32, u32, Vec<u8>)> {
+    if src_w == 0 || src_h == 0 || src_rgba.len() != (src_w as usize) * (src_h as usize) * 4 {
+        return None;
+    }
+    let du = (uv_max[0] - uv_min[0]).abs();
+    let dv = (uv_max[1] - uv_min[1]).abs();
+    if du <= 1e-3 || dv <= 1e-3 {
+        return None;
+    }
+    let raw_w = (du * (src_w as f32)).round().max(4.0) as u32;
+    let raw_h = (dv * (src_h as f32)).round().max(4.0) as u32;
+    let dst_w = raw_w.next_power_of_two().clamp(4, MAX_DECAL_CROP_DIM);
+    let dst_h = raw_h.next_power_of_two().clamp(4, MAX_DECAL_CROP_DIM);
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let sw = src_w as f32;
+    let sh = src_h as f32;
+    for y in 0..dst_h {
+        let fy = (y as f32 + 0.5) / (dst_h as f32);
+        let v = (uv_min[1] + fy * dv).rem_euclid(1.0);
+        let sy = (v * sh).floor().clamp(0.0, sh - 1.0) as usize;
+        for x in 0..dst_w {
+            let fx = (x as f32 + 0.5) / (dst_w as f32);
+            let u = (uv_min[0] + fx * du).rem_euclid(1.0);
+            let sx = (u * sw).floor().clamp(0.0, sw - 1.0) as usize;
+            let s_off = (sy * (src_w as usize) + sx) * 4;
+            let d_off = ((y as usize) * (dst_w as usize) + (x as usize)) * 4;
+            out[d_off..d_off + 4].copy_from_slice(&src_rgba[s_off..s_off + 4]);
+        }
+    }
+    Some((dst_w, dst_h, out))
+}
+
+fn encode_bc4_alpha_block(alphas: &[u8; 16]) -> [u8; 8] {
+    let min_a = *alphas.iter().min().unwrap_or(&0);
+    let max_a = *alphas.iter().max().unwrap_or(&0);
+    let mut out = [0u8; 8];
+    out[0] = max_a;
+    out[1] = min_a;
+    if max_a == min_a {
+        return out;
+    }
+    let range = u32::from(max_a - min_a);
+    let mut bits = 0u64;
+    for (i, &a) in alphas.iter().enumerate() {
+        // 8-value linear BC4 palette: 0=max, 1=min, 2..=7=(7-k)*max+(k-1)*min / 7.
+        let t = (u32::from(max_a - a) * 7 + range / 2) / range;
+        let code = match t {
+            0 => 0u64,
+            7 => 1u64,
+            k => u64::from(k + 1),
+        };
+        bits |= code << (i * 3);
+    }
+    out[2..8].copy_from_slice(&bits.to_le_bytes()[..6]);
+    out
+}
+
+fn pack_bc3_source_alpha_blocks(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let bx_cnt = (width as usize).div_ceil(4);
+    let by_cnt = (height as usize).div_ceil(4);
+    let w = width as usize;
+    let h = height as usize;
+    let mut src_bc3 = vec![0u8; bx_cnt * by_cnt * 16];
+    for by in 0..by_cnt {
+        for bx in 0..bx_cnt {
+            let mut alphas = [0u8; 16];
+            for py in 0..4 {
+                let sy = (by * 4 + py).min(h - 1);
+                for px in 0..4 {
+                    let sx = (bx * 4 + px).min(w - 1);
+                    alphas[py * 4 + px] = rgba[(sy * w + sx) * 4 + 3];
+                }
+            }
+            let off = (by * bx_cnt + bx) * 16;
+            src_bc3[off..off + 8].copy_from_slice(&encode_bc4_alpha_block(&alphas));
+        }
+    }
+    src_bc3
+}
+
+fn downsample_2x_rgba(rgba: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    for y in 0..nh {
+        let y0 = (y * 2).min(h - 1) as usize;
+        let y1 = (y * 2 + 1).min(h - 1) as usize;
+        for x in 0..nw {
+            let x0 = (x * 2).min(w - 1) as usize;
+            let x1 = (x * 2 + 1).min(w - 1) as usize;
+            let sw = w as usize;
+            let p00 = (y0 * sw + x0) * 4;
+            let p10 = (y0 * sw + x1) * 4;
+            let p01 = (y1 * sw + x0) * 4;
+            let p11 = (y1 * sw + x1) * 4;
+            let dst = ((y as usize) * (nw as usize) + (x as usize)) * 4;
+            for c in 0..4 {
+                let sum = u32::from(rgba[p00 + c])
+                    + u32::from(rgba[p10 + c])
+                    + u32::from(rgba[p01 + c])
+                    + u32::from(rgba[p11 + c]);
+                out[dst + c] = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+    (nw, nh, out)
+}
+
+fn build_bc3_mip_chain_from_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<Texture2DMip>> {
+    let mut mips = Vec::new();
+    let mut cw = width;
+    let mut ch = height;
+    let mut cur = rgba.to_vec();
+    loop {
+        let src_bc3 = pack_bc3_source_alpha_blocks(&cur, cw, ch);
+        let data = encode_rgba_to_bc3_with_source_alpha(&cur, cw, ch, &src_bc3)?;
+        mips.push(Texture2DMip {
+            size_x: cw as i32,
+            size_y: ch as i32,
+            size_z: 1,
+            data,
+            storage: MipStorage::Inline,
+        });
+        if cw == 1 && ch == 1 {
+            break;
+        }
+        let (nw, nh, next) = downsample_2x_rgba(&cur, cw, ch);
+        cw = nw;
+        ch = nh;
+        cur = next;
+    }
+    Ok(mips)
+}
+
+fn ensure_cropped_decal_texture(
+    diff_vp: &str,
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
+    ctx: &DecalCookContext<'_>,
+    crop_cache: &mut HashMap<String, Option<(String, String)>>,
+) -> Option<(String, String)> {
+    let key = decal_atlas_crop_key(diff_vp, uv_min, uv_max);
+    if let Some(hit) = crop_cache.get(&key) {
+        return hit.clone();
+    }
+    let result = (|| {
+        let raw = ctx.wrcg_fs.read_bytes_with_pkg(diff_vp, ctx.pkgs).ok()?;
+        let ptx = read_ptx(&raw).ok()?;
+        let m0 = ptx.mips.first()?;
+        let src_rgba = decode_surface_rgba8(ptx.format, m0.width, m0.height, &m0.data).ok()?;
+        let (cw, ch, cropped) =
+            crop_and_resize_rgba(&src_rgba, m0.width, m0.height, uv_min, uv_max)?;
+        let mips = build_bc3_mip_chain_from_rgba(&cropped, cw, ch).ok()?;
+        let stem = Path::new(diff_vp)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Decal");
+        let clean: String = sanitize_ue_asset_token(stem).chars().take(32).collect();
+        let rect_tag = format!(
+            "u{}_{}_v{}_{}",
+            quantize_uv_milli(uv_min[0]).abs(),
+            quantize_uv_milli(uv_max[0]).abs(),
+            quantize_uv_milli(uv_min[1]).abs(),
+            quantize_uv_milli(uv_max[1]).abs()
+        );
+        let obj_name = format!("T_{clean}_{rect_tag}");
+        let pkg_path = format!("{}/Textures/DecalCrops/{obj_name}", ctx.env_ue_base);
+        let out_dir = ctx.env_dir.join("Textures").join("DecalCrops");
+        fs::create_dir_all(&out_dir).ok()?;
+        let tex = Texture2DAsset::new(
+            pkg_path.clone(),
+            obj_name.clone(),
+            PixelFormat::Dxt5,
+            cw as i32,
+            ch as i32,
+            true,
+            mips,
+        );
+        tex.write_to_files(&out_dir.join(format!("{obj_name}.uasset")))
+            .ok()?;
+        Some((pkg_path, obj_name))
+    })();
+    crop_cache.insert(key, result.clone());
+    result
+}
+
+fn ensure_puddle_orm(ctx: &DecalCookContext<'_>) -> Result<(String, String)> {
+    let suffix = if ctx.is_wet { "GlossL" } else { "MatteL" };
+    let obj_name = format!("T_{}Puddle{suffix}", ctx.stage_name);
+    let pkg_path = format!("{}/Textures/{obj_name}", ctx.env_ue_base);
+    let out_dir = ctx.env_dir.join("Textures");
+    let out_uasset = out_dir.join(format!("{obj_name}.uasset"));
+    if !out_uasset.is_file() {
+        fs::create_dir_all(&out_dir)?;
+        let rgba = puddle_orm_rgba_pixel(ctx.is_wet).repeat(16);
+        let mips = build_bc1_mip_chain(&rgba, 4, 4)?;
+        let tex = Texture2DAsset::new(
+            pkg_path.clone(),
+            obj_name.clone(),
+            PixelFormat::Dxt1,
+            4,
+            4,
+            false,
+            mips,
+        );
+        tex.write_to_files(&out_uasset)?;
+    }
+    Ok((pkg_path, obj_name))
+}
+
+/// Resolve the effective sub-rect `[uv_min, uv_max]` for a placed decal.
+///
+/// Checks `.PLM` `UV min`/`UV max` first, then falls back to `.PMA` `TileUV`
+/// (`[scale_u, scale_v, off_u, off_v]`), where WRCG actually encodes atlas crops such as
+/// `JAPAN_ROAD_CAUTION` (`[0.17, 0.282, 0.502, 0.054]`) and `TARMAC_POTHOLE_01..03`.
+#[must_use]
+pub(crate) fn effective_decal_uv_rect(decal: &PlacedDecalInstance) -> Option<([f32; 2], [f32; 2])> {
+    if has_decal_uv_subrect(decal.uv_min, decal.uv_max) {
+        return Some((decal.uv_min, decal.uv_max));
+    }
+    let [su, sv, ou, ov] = decal.material.uv_tiling;
+    if su.is_finite()
+        && sv.is_finite()
+        && ou.is_finite()
+        && ov.is_finite()
+        && su > 1e-3
+        && sv > 1e-3
+    {
+        let pma_min = [ou, ov];
+        let pma_max = [ou + su, ov + sv];
+        if has_decal_uv_subrect(pma_min, pma_max) {
+            return Some((pma_min, pma_max));
+        }
+    }
+    None
+}
+
+fn cook_and_place_decals(
+    decals: &[PlacedDecalInstance],
+    mat_cache: &mut PbrMaterialCache<'_>,
+    tex_lookup: &CookedTextureLookup,
+    ctx: &DecalCookContext<'_>,
+) -> Result<Vec<DecalActorSpec>> {
+    if decals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let decal_prefix = format!("MI_{}Decal", ctx.stage_name);
+    let mut actors = Vec::with_capacity(decals.len());
+    let mut crop_cache: HashMap<String, Option<(String, String)>> = HashMap::new();
+    let mut luma_cache: HashMap<String, Option<f32>> = HashMap::new();
+    let mut puddle_orm: Option<(String, String)> = None;
+
+    for (idx, decal) in decals.iter().enumerate() {
+        if decal.opacity < 0.02 || decal.material.diffuse_map.is_none() {
+            continue;
+        }
+        let uv_rect = effective_decal_uv_rect(decal);
+        let cropped_diff = if let Some((uv_min, uv_max)) = uv_rect
+            && let Some(diff_vp) = decal.material.diffuse_map.as_deref()
+        {
+            ensure_cropped_decal_texture(diff_vp, uv_min, uv_max, ctx, &mut crop_cache)
+        } else {
+            None
+        };
+        let orm_override = if decal.is_puddle {
+            if puddle_orm.is_none() {
+                puddle_orm = Some(ensure_puddle_orm(ctx)?);
+            }
+            puddle_orm.as_ref().map(|(p, o)| (p.as_str(), o.as_str()))
+        } else {
+            None
+        };
+        let is_dark_gravel = ctx.is_gravel_or_dirt && decal_matches_dark_gravel(decal);
+        let tint_override = resolve_decal_material_tint(
+            decal.tint_rgba,
+            is_dark_gravel,
+            ctx.terrain_mean_linear_rgb,
+            || {
+                decal.material.diffuse_map.as_deref().and_then(|diff_vp| {
+                    cached_decal_mean_srgb(diff_vp, uv_rect, ctx, &mut luma_cache)
+                })
+            },
+        );
+        let Some((mat_pkg, mat_obj)) = cook_extracted_pbr_material_with_options(
+            mat_cache,
+            tex_lookup,
+            &decal.material,
+            &MaterialCookOptions {
+                prefix: &decal_prefix,
+                is_snow_stage: ctx.is_snow,
+                force_decal: true,
+                tint_override,
+                archetype_override: None,
+                diffuse_override: cropped_diff.as_ref().map(|(p, o)| (p.as_str(), o.as_str())),
+                orm_override,
+            },
+        )?
+        else {
+            continue;
+        };
+        let mut spec = build_decal_actor_spec(idx, decal, mat_pkg, mat_obj, ctx.shift_m);
+        if is_dark_gravel {
+            let mut color = spec.decal_color.unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            color[3] = (color[3] * GRAVEL_DIRT_TRACK_ALPHA_SCALE).clamp(0.05, 1.0);
+            spec.decal_color = Some(color);
+        }
+        actors.push(spec);
+    }
+
+    Ok(actors)
+}
+
+/// Convert a `.PLM` [`PlacedDecalInstance`] (1 m x 1 m WRCG Z-up decal plane) into a real UE 5.6
+/// `DecalActor` + `DecalComponent` specification projecting cleanly onto the road/terrain below.
+///
+/// UE5 `UDecalComponent` projects along local `+X` (standard downward road decal has `Pitch = -90°`,
+/// mapping local `+X -> -Z_world`, `+Y -> +Y_world`, `+Z -> +X_world`). We transform the WRCG decal
+/// basis `(e_x, e_y, e_z)` into `(d_x = -e_z, d_y = e_y, d_z = e_x)` (`det = +1`) and clamp full
+/// projection depth to `<= 0.4 m` (`half_depth_cm` in `10..20 cm`) so decals never smear onto
+/// vertical walls, cliffs, or barriers.
+pub(crate) fn build_decal_actor_spec(
+    idx: usize,
+    decal: &PlacedDecalInstance,
+    mat_pkg: String,
+    mat_obj: String,
+    shift_m: [f32; 3],
+) -> DecalActorSpec {
+    let trs = wrcg_transform_to_ue_trs(decal.world_transform, shift_m);
+    let r_ue = ue_rotator_deg_to_mat3(trs.rotation_deg);
+    let d_x = -r_ue.z_axis;
+    let d_y = r_ue.y_axis;
+    let d_z = r_ue.x_axis;
+    let rotation = extract_ue_rotator_deg(d_x, d_y, d_z);
+
+    // Full depth clamped to `0.32..=0.40 m` (`half_depth_cm` in `16..=20 cm`) so sloped road
+    // decals never clip sharply while preventing vertical wall smear.
+    let max_half_depth_cm = DECAL_MIN_DEPTH_M * 50.0;
+    let half_depth_cm = (trs.scale[2].abs() * 50.0).clamp(16.0, max_half_depth_cm);
+    let half_y_cm = (trs.scale[1].abs() * 50.0).max(5.0);
+    let half_z_cm = (trs.scale[0].abs() * 50.0).max(5.0);
+
+    let mut spec = DecalActorSpec::new(format!("WrcgDecal_{idx:05}"), mat_pkg, mat_obj);
+    spec.location = trs.location_cm;
+    spec.rotation = rotation;
+    spec.scale = [1.0, 1.0, 1.0];
+    spec.decal_size_cm = Some([half_depth_cm, half_y_cm, half_z_cm]);
+    spec.sort_order = effective_decal_sort_order(decal);
+    spec.fade_screen_size = Some(0.0005);
+
+    let tint = effective_decal_color_rgba(decal.tint_rgba);
+    let eff_alpha = (tint[3] * decal.opacity).clamp(0.05, 1.0);
+    // When RGB tint is baked into `MI_*`'s `BaseColorMultiply`, keep `DecalColor` RGB at
+    // `[1.0, 1.0, 1.0]` (preserving alpha) so no shader double-multiplies RGB.
+    let baked_rgb = decal_material_tint_override(decal.tint_rgba).is_some();
+    if eff_alpha < 0.99 || (!baked_rgb && is_non_neutral_tint(tint)) {
+        let rgb = if baked_rgb {
+            [1.0, 1.0, 1.0]
+        } else {
+            [tint[0], tint[1], tint[2]]
+        };
+        spec.decal_color = Some([rgb[0], rgb[1], rgb[2], eff_alpha]);
+    }
+    spec
+}
+
+/// Resolve the effective UE `DecalColor` RGBA multiplier from `.PLM` `Tint Color`.
+///
+/// WRCG/KT `.PLM` stores a `2x` signed tint where `127..128 / 255` (`~0.498..0.502`) represents
+/// `1.0x` neutral luminance, while some decals store direct `1.0` white tints. Scale RGB by `2.0`
+/// only when all channels are `<= 0.55`, clamping to `[0.0, 1.0]` so neutral leaves and road
+/// markings recover authentic `1.0x` luminance without blowing out explicit white tints.
+#[must_use]
+pub(crate) fn effective_decal_color_rgba(tint_rgba: [f32; 4]) -> [f32; 4] {
+    let max_rgb = tint_rgba[0].max(tint_rgba[1]).max(tint_rgba[2]);
+    let gain = if max_rgb.is_finite() && max_rgb <= 0.55 {
+        2.0
+    } else {
+        1.0
+    };
+    [
+        (tint_rgba[0] * gain).clamp(0.0, 1.0),
+        (tint_rgba[1] * gain).clamp(0.0, 1.0),
+        (tint_rgba[2] * gain).clamp(0.0, 1.0),
+        tint_rgba[3].clamp(0.0, 1.0),
+    ]
+}
+
+/// Cook extracted `.PLM` `Cloth` fences (`DE_FENCE` yellow spectator safety mesh &
+/// `TAPE_STRIPED` rally tape) into two-sided `MaskedTwoSided` (`MI_ChainlinkFenceANet`,
+/// `NoCollision`, `T_<Stage>DefaultMatteL` matte fallback, world-space UV ribbon) `StaticMeshAsset`s
+/// and `.umap` actors.
+fn cook_and_place_cloth_fences(
+    cloth_fences: &[ClothFenceIr],
+    mat_cache: &mut PbrMaterialCache<'_>,
+    tex_lookup: &CookedTextureLookup,
+    ctx: &DecalCookContext<'_>,
+) -> Result<(Vec<StaticMeshActorSpec>, usize)> {
+    if cloth_fences.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let prefix = format!("MI_{}Cloth", ctx.stage_name);
+    let mut actors = Vec::with_capacity(cloth_fences.len());
+    let mut meshes_written = 0usize;
+
+    for (idx, fence) in cloth_fences.iter().enumerate() {
+        if fence.points_wrcg_m.len() < 2 || fence.height_m <= 0.01 {
+            continue;
+        }
+        let mat_pair = if let Some(ref pbr) = fence.material {
+            let diff = pbr
+                .diffuse_map
+                .as_deref()
+                .and_then(|vp| tex_lookup.resolve(vp));
+            let nrm = pbr
+                .normal_map
+                .as_deref()
+                .and_then(|vp| tex_lookup.resolve(vp));
+            let orm = pbr.ior_map.as_deref().and_then(|vp| tex_lookup.resolve(vp));
+            let stem = Path::new(&pbr.source_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&fence.kind);
+            mat_cache.get_or_cook(&CachedMaterialSpec {
+                archetype: DonorArchetype::MaskedTwoSided,
+                name_hint: stem,
+                prefix: &prefix,
+                diffuse: diff,
+                normal: nrm,
+                orm,
+                emissive: None,
+                emissive_color: None,
+                tint_rgba: Some([1.0, 1.0, 1.0, 1.0]),
+                uv_tiling: None,
+            })?
+        } else {
+            None
+        };
+        let (mat_pkg, mat_obj) = mat_pair.unwrap_or_else(|| {
+            (
+                ctx.fallback_mat.0.to_string(),
+                ctx.fallback_mat.1.to_string(),
+            )
+        });
+        let mat_ref = StaticMeshMaterialRef {
+            package_path: mat_pkg,
+            asset_name: mat_obj,
+            slot_name: "ClothMat".to_string(),
+            class_name: MaterialImportClass::MaterialInstanceConstant,
+        };
+        let kind_tok = sanitize_ue_asset_token(&fence.kind);
+        let mesh_name = format!("SM_{}Cloth_{idx:03}_{kind_tok}", ctx.stage_name);
+        let pkg_path = format!("{}/Props/{mesh_name}", ctx.env_ue_base);
+        let adjusted_fence;
+        let fence_ref = if let Some(sc) = ctx.shoulder_conformer {
+            let mut cloned = fence.clone();
+            for p in &mut cloned.points_wrcg_m {
+                p[2] += sc.shoulder_prop_dz_m(p[0], p[1], p[2]);
+            }
+            adjusted_fence = cloned;
+            &adjusted_fence
+        } else {
+            fence
+        };
+        let Some((sm, origin_cm)) = build_cloth_fence_ribbon_static_mesh(
+            &pkg_path,
+            &mesh_name,
+            &mat_ref,
+            fence_ref,
+            ctx.shift_m,
+        ) else {
+            continue;
+        };
+        sm.write_to_files(&ctx.props_dir.join(format!("{mesh_name}.uasset")))?;
+        meshes_written += 1;
+
+        let mut spec = StaticMeshActorSpec::new(
+            format!("WrcgCloth_{idx:03}_{kind_tok}"),
+            &pkg_path,
+            &mesh_name,
+        );
+        spec.location = origin_cm;
+        spec.max_draw_distance = 35_000.0;
+        spec.cast_shadow = false;
+        spec.no_collision = true;
+        actors.push(spec);
+    }
+
+    Ok((actors, meshes_written))
+}
+
+fn cloth_fence_origin_cm(pts_ue: &[[f64; 3]]) -> [f64; 3] {
+    let mut min_p = [f64::INFINITY; 3];
+    let mut max_p = [f64::NEG_INFINITY; 3];
+    for p in pts_ue {
+        for k in 0..3 {
+            min_p[k] = min_p[k].min(p[k]);
+            max_p[k] = max_p[k].max(p[k]);
+        }
+    }
+    [
+        f64::midpoint(min_p[0], max_p[0]),
+        f64::midpoint(min_p[1], max_p[1]),
+        min_p[2],
+    ]
+}
+
+fn cloth_fence_uv_params(fence: &ClothFenceIr) -> (f32, f32, f32, f32) {
+    let panel_w_m = if fence.panel_width_m.is_finite() && fence.panel_width_m > 0.25 {
+        fence.panel_width_m
+    } else {
+        3.0
+    };
+    let (u_tile, v_tile, v_off) = fence.material.as_ref().map_or((1.0, 1.0, 0.0), |m| {
+        let su = if m.uv_tiling[0].is_finite() && m.uv_tiling[0].abs() > 1e-3 {
+            m.uv_tiling[0]
+        } else {
+            1.0
+        };
+        let sv = if m.uv_tiling[1].is_finite() && m.uv_tiling[1].abs() > 1e-3 {
+            m.uv_tiling[1]
+        } else {
+            1.0
+        };
+        let ov = if m.uv_tiling[3].is_finite() {
+            m.uv_tiling[3]
+        } else {
+            0.0
+        };
+        (su, sv, ov)
+    });
+    (panel_w_m, u_tile, v_off, v_off + v_tile)
+}
+
+/// Build a local-centered, `NoCollision` vertical ribbon `StaticMeshAsset` from a `.PLM`
+/// [`ClothFenceIr`] anchor polyline (`points_wrcg_m`, rising `z .. z + height_m`) with world-space
+/// UV repeat along the ribbon length and atlas V-strip tiling from `fence.material.uv_tiling`.
+///
+/// Returns `(StaticMeshAsset, origin_cm)` or `None` if all segments are degenerate.
+pub(crate) fn build_cloth_fence_ribbon_static_mesh(
+    package_path: &str,
+    object_name: &str,
+    mat_ref: &StaticMeshMaterialRef,
+    fence: &ClothFenceIr,
+    shift_m: [f32; 3],
+) -> Option<(StaticMeshAsset, [f64; 3])> {
+    if fence.points_wrcg_m.len() < 2 || !fence.height_m.is_finite() || fence.height_m <= 0.01 {
+        return None;
+    }
+
+    let pts_ue: Vec<[f64; 3]> = fence
+        .points_wrcg_m
+        .iter()
+        .map(|p| {
+            [
+                (f64::from(p[0]) - f64::from(shift_m[0])) * 100.0,
+                -(f64::from(p[1]) - f64::from(shift_m[1])) * 100.0,
+                (f64::from(p[2]) - f64::from(shift_m[2])) * 100.0,
+            ]
+        })
+        .collect();
+    let origin_cm = cloth_fence_origin_cm(&pts_ue);
+    let (panel_w_m, u_tile, v_top, v_bot) = cloth_fence_uv_params(fence);
+    let height_cm = fence.height_m * 100.0;
+
+    let mut lod_builder = StaticMeshLodBuilder::new(1);
+    let mut u_accum = 0.0f32;
+    let mut tri_count = 0u32;
+
+    for seg in pts_ue.windows(2) {
+        let p0 = seg[0];
+        let p1 = seg[1];
+        let dx_cm = (p1[0] - p0[0]) as f32;
+        let dy_cm = (p1[1] - p0[1]) as f32;
+        let dz_cm = (p1[2] - p0[2]) as f32;
+        let seg_len_cm = (dx_cm * dx_cm + dy_cm * dy_cm + dz_cm * dz_cm).sqrt();
+        if seg_len_cm < 1.0 {
+            continue;
+        }
+        let u0 = u_accum;
+        let u1 = u_accum + (seg_len_cm / 100.0) / panel_w_m * u_tile;
+        u_accum = u1;
+
+        let tangent = Vec3::new(dx_cm, dy_cm, dz_cm).normalize_or(Vec3::X);
+        let normal = Vec3::new(-tangent.y, tangent.x, 0.0).normalize_or(Vec3::Y);
+        let b0 = [
+            (p0[0] - origin_cm[0]) as f32,
+            (p0[1] - origin_cm[1]) as f32,
+            (p0[2] - origin_cm[2]) as f32,
+        ];
+        let b1 = [
+            (p1[0] - origin_cm[0]) as f32,
+            (p1[1] - origin_cm[1]) as f32,
+            (p1[2] - origin_cm[2]) as f32,
+        ];
+        let t0 = [b0[0], b0[1], b0[2] + height_cm];
+        let t1 = [b1[0], b1[1], b1[2] + height_cm];
+
+        let n_arr = normal.to_array();
+        let t_arr = tangent.to_array();
+        let v0 = lod_builder.add_vertex(b0, n_arr, t_arr, [u0, v_bot]);
+        let v1 = lod_builder.add_vertex(b1, n_arr, t_arr, [u1, v_bot]);
+        let v2 = lod_builder.add_vertex(t1, n_arr, t_arr, [u1, v_top]);
+        let v3 = lod_builder.add_vertex(t0, n_arr, t_arr, [u0, v_top]);
+        lod_builder.add_triangle(v0, v1, v2);
+        lod_builder.add_triangle(v0, v2, v3);
+        tri_count += 2;
+    }
+
+    if tri_count == 0 {
+        return None;
+    }
+    lod_builder.add_section(0, 0, tri_count, false, false);
+    let lod = lod_builder.build();
+    // Strictly `NoCollision` (`BodySetupAggGeom::default()` has 0 collision shapes).
+    Some((
+        StaticMeshAsset::new(
+            package_path,
+            object_name,
+            vec![mat_ref.clone()],
+            vec![lod],
+            BodySetupAggGeom::default(),
+        ),
+        origin_cm,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{Quat, Vec3};
+    use wrcg_formats::stage_extract::PmaNormalSpace;
+
+    fn assert_trs_roundtrip(xf: Mat4, shift_m: [f32; 3], label: &str) {
+        let trs = wrcg_transform_to_ue_trs(xf, shift_m);
+        let rot_mat = ue_rotator_deg_to_mat3(trs.rotation_deg);
+        let loc = DVec3::from_array(trs.location_cm);
+        let scale = DVec3::from_array(trs.scale);
+
+        let test_points = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.5, 0.0, 0.0),
+            Vec3::new(0.0, 2.25, 0.0),
+            Vec3::new(0.0, 0.0, 3.75),
+            Vec3::new(-1.2, 4.3, -2.1),
+            Vec3::new(5.5, -3.4, 2.8),
+        ];
+
+        for p_wrcg in test_points {
+            let wp_wrcg = xf.transform_point3(p_wrcg);
+            let expected_ue = DVec3::new(
+                (f64::from(wp_wrcg.x) - f64::from(shift_m[0])) * 100.0,
+                -(f64::from(wp_wrcg.y) - f64::from(shift_m[1])) * 100.0,
+                (f64::from(wp_wrcg.z) - f64::from(shift_m[2])) * 100.0,
+            );
+
+            // UE5 FTransform application: scale -> rotate -> translate on local UE vertex.
+            let local_ue = DVec3::new(
+                f64::from(p_wrcg.x) * 100.0,
+                -f64::from(p_wrcg.y) * 100.0,
+                f64::from(p_wrcg.z) * 100.0,
+            );
+            let actual_ue = rot_mat * (local_ue * scale) + loc;
+            let err = (actual_ue - expected_ue).length();
+            assert!(
+                err < 1e-2,
+                "[{label}] point {p_wrcg:?} roundtrip mismatch: expected {expected_ue:?}, got {actual_ue:?} (err={err:.6} cm, trs={trs:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn wrcg_transform_to_ue_trs_exact_roundtrip_rotations_scales_and_mirrors() {
+        let shift = [120.5, -88.25, 42.0];
+
+        // 1. Arbitrary 3D rotation + non-uniform scale + translation.
+        let rot = Quat::from_euler(glam::EulerRot::ZYX, 0.73, -0.41, 1.18);
+        let xf_general = Mat4::from_scale_rotation_translation(
+            Vec3::new(1.5, 0.75, 2.2),
+            rot,
+            Vec3::new(310.0, -45.0, 12.5),
+        );
+        assert_trs_roundtrip(xf_general, shift, "general_3d_non_uniform");
+
+        // 2. Negative/mirrored scale on X (det < 0).
+        let xf_mirror_x = Mat4::from_scale_rotation_translation(
+            Vec3::new(-1.3, 0.9, 1.1),
+            Quat::from_euler(glam::EulerRot::ZYX, -1.2, 0.35, -0.6),
+            Vec3::new(50.0, 60.0, 5.0),
+        );
+        assert_trs_roundtrip(xf_mirror_x, shift, "mirror_x");
+
+        // 3. Negative/mirrored scale on Y (det < 0).
+        let xf_mirror_y = Mat4::from_scale_rotation_translation(
+            Vec3::new(1.0, -2.0, 0.8),
+            Quat::from_euler(glam::EulerRot::ZYX, 2.4, -0.55, 0.9),
+            Vec3::new(-10.0, 22.0, 80.0),
+        );
+        assert_trs_roundtrip(xf_mirror_y, shift, "mirror_y");
+
+        // 4. Pitch gimbal lock (+90 deg and -90 deg).
+        let xf_gimbal_up = Mat4::from_scale_rotation_translation(
+            Vec3::new(1.2, 1.2, 1.2),
+            Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2) * Quat::from_rotation_z(0.85),
+            Vec3::new(10.0, -20.0, 30.0),
+        );
+        assert_trs_roundtrip(xf_gimbal_up, shift, "gimbal_up");
+
+        let xf_gimbal_down = Mat4::from_scale_rotation_translation(
+            Vec3::new(0.8, 1.4, 1.0),
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2) * Quat::from_rotation_z(-1.4),
+            Vec3::new(-40.0, 15.0, 2.0),
+        );
+        assert_trs_roundtrip(xf_gimbal_down, shift, "gimbal_down");
+    }
+
+    #[test]
+    fn foliage_filter_matches_real_trees_and_never_false_matches_alpine_or_structures() {
+        assert_eq!(
+            classify_foliage_hism_species("PINE_LARGE_01", "DATA:/PROPS/VEGETATION/PINE_01.PSI"),
+            Some("pine")
+        );
+        assert_eq!(
+            classify_foliage_hism_species("OakTree_03", "DATA:/PROPS/OAK_03.PSI"),
+            Some("oak")
+        );
+        assert_eq!(
+            classify_foliage_hism_species("BushCluster02", "DATA:/PROPS/SHRUB_02.PSI"),
+            Some("shrub")
+        );
+        // Linear roadside hedges and giant forest billboard curtains must cook as static props.
+        assert_eq!(
+            classify_foliage_hism_species("BUSH_VEGETABLE_01", "DATA:/PROPS/BUSH_VEGETABLE_01.PSI"),
+            None
+        );
+        assert_eq!(
+            classify_foliage_hism_species_key(
+                "BUSH_VEGETABLE_01",
+                "DATA:/PROPS/BUSH_VEGETABLE_01.PSI"
+            ),
+            None
+        );
+        for (node, psi) in [
+            ("PINE_BILLBOARD_01", "FI_FINLAND/PINE_BILLBOARD_01.PSI"),
+            ("TREE_BILLBOARD_02", "DATA:/VEG/TREE_BILLBOARD_02.PSI"),
+            ("FOREST_BILLBOARD_03", "DATA:/VEG/FOREST_BILLBOARD_03.PSI"),
+        ] {
+            assert_eq!(classify_foliage_hism_species(node, psi), None, "{node}");
+            assert_eq!(classify_foliage_hism_species_key(node, psi), None, "{node}");
+            assert!(!is_foliage_hism_prop(node, psi), "{node}");
+        }
+
+        // Must NEVER false-match "ALPINE", "PINEAPPLE", or man-made structures with tree names!
+        assert!(!is_foliage_hism_prop(
+            "ALPINE_CHALET_01",
+            "DATA:/PROPS/BUILDINGS/ALPINE_HOUSE.PSI"
+        ));
+        assert!(!is_foliage_hism_prop(
+            "AlpineRoof_02",
+            "DATA:/PROPS/ALPINE_BARN.PSI"
+        ));
+        assert!(!is_foliage_hism_prop(
+            "WOODEN_FENCE_PINE_01",
+            "DATA:/PROPS/FENCES/PINE_FENCE.PSI"
+        ));
+        assert!(!is_foliage_hism_prop(
+            "SIGN_OAK_VALLEY",
+            "DATA:/PROPS/SIGNS/OAK_SIGN.PSI"
+        ));
+    }
+
+    #[test]
+    fn route_clearance_filters_road_blocking_barrier_and_keeps_overhead_arch() {
+        let route: Vec<RoutePoint> = (0..=50)
+            .map(|i| RoutePoint {
+                s_m: f64::from(i),
+                pos: DVec3::new(f64::from(i), 0.0, 10.0),
+            })
+            .collect();
+
+        let entries = vec![
+            // Crowd barrier sitting directly across the driving lane at road height -> EXCLUDED
+            PropClearanceEntry {
+                instance_key: "barrier_blocking".into(),
+                psi_path: "DATA:\\GRAPH\\PROPS\\BARRIER_CROWD_01.PSI".into(),
+                local_min_m: [-0.5, -1.0, 0.0],
+                local_max_m: [0.5, 1.0, 1.2],
+                world_transform: Mat4::from_translation(Vec3::new(20.0, 0.2, 10.0)),
+            },
+            // Overhead start/sponsor arch spanning the road above CAR_BODY_MAX_Z_M (1.85 m) -> KEPT
+            PropClearanceEntry {
+                instance_key: "overhead_arch".into(),
+                psi_path: "DATA:\\GRAPH\\PROPS\\BARRIER_CROWD_ARCH.PSI".into(),
+                local_min_m: [-0.5, -4.0, 3.2],
+                local_max_m: [0.5, 4.0, 5.5],
+                world_transform: Mat4::from_translation(Vec3::new(25.0, 0.0, 10.0)),
+            },
+            // Parked service vehicle safely 5 m off the road centerline -> KEPT
+            PropClearanceEntry {
+                instance_key: "van_offroad".into(),
+                psi_path: "DATA:/GRAPH/PROPS/VEHICLES/SERVICE_VAN.PSI".into(),
+                local_min_m: [-2.0, -1.0, 0.0],
+                local_max_m: [2.0, 1.0, 2.2],
+                world_transform: Mat4::from_translation(Vec3::new(30.0, 6.0, 10.0)),
+            },
+        ];
+
+        let excluded = excluded_prop_keys_by_clearance(true, &route, &entries, &[]);
+        assert!(excluded.contains("barrier_blocking"));
+        assert!(!excluded.contains("overhead_arch"));
+        assert!(!excluded.contains("van_offroad"));
+    }
+
+    #[test]
+    fn terrain_tile_plan_uses_road_geometry_for_road_tiles_and_compact_non_road_tiles() {
+        let route: Vec<RoutePoint> = (0..=100)
+            .map(|i| RoutePoint {
+                s_m: f64::from(i),
+                pos: DVec3::new(f64::from(i), 50.0, 0.0),
+            })
+            .collect();
+
+        // Road slab in tile (0, 0) only, plus a secondary apron in tile (2, 1) (not on route).
+        let road_tris: Vec<WorldTri> = vec![
+            ([10.0, 50.0, 0.0], [40.0, 50.0, 0.0], [40.0, 57.0, 0.0]),
+            (
+                [260.0, 160.0, 0.0],
+                [300.0, 160.0, 0.0],
+                [300.0, 170.0, 0.0],
+            ),
+        ];
+        let tiles = vec![(0, 0), (2, 1), (0, 1), (0, 3), (0, 5)];
+
+        // Default 4096 road resolution: only road-touching tiles get 4096.
+        let plan = plan_terrain_tile_albedo_resolutions(&tiles, &route, &road_tris, 4096);
+        assert_eq!(plan[&(0, 0)], 4096, "primary road tile must be 4096");
+        assert_eq!(
+            plan[&(2, 1)],
+            4096,
+            "secondary apron tile off the route centerline must still be 4096"
+        );
+        assert_eq!(plan[&(0, 1)], 512, "near non-road tile must be 512");
+        assert_eq!(
+            plan[&(0, 3)],
+            512,
+            "mid non-road tile (<=450 m) must be 512"
+        );
+        assert_eq!(plan[&(0, 5)], 256, "far non-road tile (>450 m) must be 256");
+
+        // Configurable/CLI road resolution override applies to every road-touching tile.
+        let plan_2048 = plan_terrain_tile_albedo_resolutions(&tiles, &route, &road_tris, 2048);
+        assert_eq!(plan_2048[&(0, 0)], 2048);
+        assert_eq!(plan_2048[&(2, 1)], 2048);
+        assert_eq!(plan_2048[&(0, 1)], 512);
+        assert_eq!(plan_2048[&(0, 5)], 256);
+    }
+
+    #[test]
+    fn donor_archetype_routing_handles_decal_masked_snow_and_opaque() {
+        assert_eq!(
+            classify_donor_archetype(MaterialArchetypeHints {
+                name_hint: "ROAD_SKID_DECAL_01",
+                ..Default::default()
+            }),
+            DonorArchetype::Decal
+        );
+        assert_eq!(
+            classify_donor_archetype(MaterialArchetypeHints {
+                name_hint: "SMALL_CHAINLINK_FENCE_NET",
+                ..Default::default()
+            }),
+            DonorArchetype::MaskedTwoSided
+        );
+        assert_eq!(
+            classify_donor_archetype(MaterialArchetypeHints {
+                name_hint: "STONE_WALL_01",
+                is_snow_stage: true,
+                ..Default::default()
+            }),
+            DonorArchetype::Snow
+        );
+        assert_eq!(
+            classify_donor_archetype(MaterialArchetypeHints {
+                name_hint: "DRAPEAU_03_BELGIUM",
+                ..Default::default()
+            }),
+            DonorArchetype::MaskedTwoSided
+        );
+        assert_eq!(
+            classify_donor_archetype(MaterialArchetypeHints {
+                name_hint: "ROAD_ASPHALT",
+                material_class: Some(WrcgMaterialClass::RoadAsphalt),
+                ..Default::default()
+            }),
+            DonorArchetype::AsphaltRoad
+        );
+        assert_eq!(
+            classify_donor_archetype(MaterialArchetypeHints {
+                name_hint: "ROAD_GRAVEL",
+                material_class: Some(WrcgMaterialClass::RoadGravel),
+                ..Default::default()
+            }),
+            DonorArchetype::GravelRoad
+        );
+        assert_eq!(
+            classify_donor_archetype(MaterialArchetypeHints {
+                name_hint: "RIVER_STREAM_01",
+                material_class: Some(WrcgMaterialClass::Water),
+                ..Default::default()
+            }),
+            DonorArchetype::Water
+        );
+        assert_eq!(
+            classify_donor_archetype(MaterialArchetypeHints {
+                name_hint: "STREETLAMP_HEAD_01",
+                material_class: Some(WrcgMaterialClass::Emissive),
+                ..Default::default()
+            }),
+            DonorArchetype::Emissive
+        );
+        assert_eq!(
+            classify_donor_archetype(MaterialArchetypeHints {
+                name_hint: "STONE_WALL_01",
+                is_snow_stage: false,
+                ..Default::default()
+            }),
+            DonorArchetype::Opaque
+        );
+    }
+
+    #[test]
+    fn cooked_texture_lookup_resolves_data_win32_and_orm_stem_variants() {
+        let mut lookup = CookedTextureLookup::default();
+        lookup.insert(
+            Some("WIN32/GRAPH/PROPS/STONE_WALL_DIFF.PTX"),
+            "/Game/Env/Textures/T_STONE_WALL_DIFF",
+            "T_STONE_WALL_DIFF",
+        );
+        lookup.insert(
+            Some("WIN32/GRAPH/PROPS/STONE_WALL_IOR.PTX"),
+            "/Game/Env/Textures/T_STONE_WALL_IOR_L",
+            "T_STONE_WALL_IOR_L",
+        );
+
+        assert_eq!(
+            lookup.resolve("DATA:/Graph/Props/Stone_Wall_Diff.ptx"),
+            Some(("/Game/Env/Textures/T_STONE_WALL_DIFF", "T_STONE_WALL_DIFF"))
+        );
+        assert_eq!(
+            lookup.resolve("GRAPH\\PROPS\\STONE_WALL_IOR.PTX"),
+            Some((
+                "/Game/Env/Textures/T_STONE_WALL_IOR_L",
+                "T_STONE_WALL_IOR_L"
+            ))
+        );
+        assert_eq!(
+            lookup.resolve("OTHER/DIR/STONE_WALL_DIFF.PTX"),
+            Some(("/Game/Env/Textures/T_STONE_WALL_DIFF", "T_STONE_WALL_DIFF"))
+        );
+    }
+
+    #[test]
+    fn prop_and_decal_static_meshes_emit_multi_section_ue5_cw_winding() {
+        let sec_a = P3dRenderSection {
+            node_name: "WallBody".into(),
+            pma_path: Some("WALL.PMA".into()),
+            positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uv0: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2],
+        };
+        let sec_b = P3dRenderSection {
+            node_name: "FenceNet".into(),
+            pma_path: Some("NET.PMA".into()),
+            positions: vec![[0.0, 0.0, 1.0], [2.0, 0.0, 1.0], [0.0, 2.0, 1.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uv0: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2],
+        };
+        let mat_a = StaticMeshMaterialRef {
+            package_path: "/Game/Test/MI_Wall".into(),
+            asset_name: "MI_Wall".into(),
+            slot_name: "Slot_Wall".into(),
+            class_name: MaterialImportClass::MaterialInstanceConstant,
+        };
+        let mat_b = StaticMeshMaterialRef {
+            package_path: "/Game/Test/MI_Net".into(),
+            asset_name: "MI_Net".into(),
+            slot_name: "Slot_Net".into(),
+            class_name: MaterialImportClass::MaterialInstanceConstant,
+        };
+        let lod1_sec = P3dRenderSection {
+            node_name: "WallBody_LOD1".into(),
+            pma_path: Some("WALL.PMA".into()),
+            positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uv0: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2],
+        };
+        let (sm, lmin, lmax) = build_prop_static_mesh_with_lods(
+            "/Game/Test/SM_Prop",
+            "SM_Prop",
+            &[(mat_a.clone(), vec![sec_a]), (mat_b, vec![sec_b])],
+            &[vec![(0, vec![lod1_sec])]],
+            None,
+        )
+        .expect("prop static mesh");
+        assert_eq!(sm.material_imports.len(), 2);
+        assert_eq!(sm.lods.len(), 2, "expected LOD0 (2 tris) + LOD1 (1 tri)");
+        assert_eq!(sm.lods[0].sections.len(), 2);
+        assert_eq!(sm.lods[0].sections[0].material_index, 0);
+        assert_eq!(sm.lods[0].sections[1].material_index, 1);
+        assert_eq!(lmin, [0.0, 0.0, 0.0]);
+        assert_eq!(lmax, [2.0, 2.0, 1.0]);
+        for tri in sm.lods[0].indices.as_chunks::<3>().0 {
+            let p0 = Vec3::from_array(sm.lods[0].positions[tri[0] as usize]);
+            let p1 = Vec3::from_array(sm.lods[0].positions[tri[1] as usize]);
+            let p2 = Vec3::from_array(sm.lods[0].positions[tri[2] as usize]);
+            assert!(
+                (p1 - p0).cross(p2 - p0).z < 0.0,
+                "Prop upward triangle must have cross.z < 0 for UE5 LH CW winding"
+            );
+        }
+    }
+
+    #[test]
+    fn decal_actor_spec_projects_downward_and_preserves_yaw_and_extents() {
+        // Real UE5 DecalActorSpec: projects along local +X = -Z_world (`Pitch = -90°`),
+        // preserves yaw & footprint half-extents (`DecalSize`) with generous depth.
+        let dummy_mat = ExtractedPbrMaterial {
+            source_path: "DECAL.PMA".into(),
+            shader: "DECAL".into(),
+            class: WrcgMaterialClass::Decal,
+            diffuse_map: Some("DECAL_DIFF.PTX".into()),
+            normal_map: None,
+            ior_map: None,
+            emissive_map: None,
+            alpha_map: None,
+            tint_rgba: [1.0, 1.0, 1.0, 1.0],
+            uv_tiling: [1.0, 1.0, 0.0, 0.0],
+            alpha_tested: false,
+            two_sided: false,
+            has_blend: false,
+            blend_bytes: Vec::new(),
+            normal_space: PmaNormalSpace::Tangent,
+        };
+        let flat_decal = PlacedDecalInstance {
+            name: "RoadPatch".into(),
+            world_transform: Mat4::from_scale_rotation_translation(
+                Vec3::new(6.0, 10.0, 0.5),
+                Quat::from_rotation_z(0.5),
+                Vec3::new(10.0, -20.0, 5.0),
+            ),
+            material: dummy_mat,
+            opacity: 0.75,
+            sort_priority: 4,
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            tint_rgba: [1.0, 1.0, 1.0, 1.0],
+            max_visible_distance: Some(200.0),
+            is_puddle: false,
+        };
+        let spec = build_decal_actor_spec(
+            7,
+            &flat_decal,
+            "/Game/Test/MI_Decal".into(),
+            "MI_Decal".into(),
+            [0.0, 0.0, 0.0],
+        );
+        let d_mat = ue_rotator_deg_to_mat3(spec.rotation);
+        // Projection axis (local +X) MUST point straight down `-Z_world`.
+        assert!(
+            (d_mat.x_axis - DVec3::new(0.0, 0.0, -1.0)).length() < 1e-6,
+            "DecalActor must project along -Z_world, got {:?}",
+            d_mat.x_axis
+        );
+        // Local +Z aligns with rotated WRCG +X in UE LH coords (`yaw = -0.5 rad`).
+        let (s, c) = (-0.5f64).sin_cos();
+        assert!(
+            (d_mat.z_axis - DVec3::new(c, s, 0.0)).length() < 1e-5,
+            "DecalActor yaw axis mismatch: got {:?}",
+            d_mat.z_axis
+        );
+        let sz = spec.decal_size_cm.expect("decal_size_cm");
+        assert!((sz[0] - 20.0).abs() < 1e-3);
+        assert!((sz[1] - 500.0).abs() < 1e-3);
+        assert!((sz[2] - 300.0).abs() < 1e-3);
+        assert_eq!(spec.sort_order, 4);
+        assert_eq!(spec.fade_screen_size, Some(0.0005));
+        assert!(spec.decal_color.is_some_and(|c| (c[3] - 0.75).abs() < 1e-5));
+    }
+
+    #[test]
+    fn decal_plm_signed_half_tint_remaps_to_unit_neutral_without_blowout() {
+        // KT `127/255 ~= 0.498` neutral signed tint recovers ~1.0x luminance (no muddy brown crush).
+        let neutral = effective_decal_color_rgba([0.498, 0.498, 0.498, 1.0]);
+        assert!(
+            (neutral[0] - 0.996).abs() < 1e-4
+                && (neutral[1] - 0.996).abs() < 1e-4
+                && (neutral[2] - 0.996).abs() < 1e-4
+                && (neutral[3] - 1.0).abs() < 1e-6,
+            "0.498 neutral signed tint must remap to ~1.0, got {neutral:?}"
+        );
+        assert!(!is_non_neutral_tint(neutral));
+
+        // Explicit 1.0 white tint must stay 1.0 (never blow out to 2.0 white boxes).
+        let white = effective_decal_color_rgba([1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(white, [1.0, 1.0, 1.0, 1.0]);
+
+        // Slightly warm signed tints (<= 0.55) double cleanly and clamp at 1.0.
+        let warm = effective_decal_color_rgba([0.52, 0.50, 0.45, 0.8]);
+        assert!(
+            (warm[0] - 1.0).abs() < 1e-6
+                && (warm[1] - 1.0).abs() < 1e-6
+                && (warm[2] - 0.90).abs() < 1e-6
+                && (warm[3] - 0.8).abs() < 1e-6,
+            "warm signed tint mismatch: {warm:?}"
+        );
+
+        // Dark tire/skid signed tints scale 2x without a synthetic 0.55 floor.
+        let dark = effective_decal_color_rgba([0.218_75; 4]);
+        assert!(
+            (dark[0] - 0.437_5).abs() < 1e-6 && (dark[3] - 0.218_75).abs() < 1e-6,
+            "dark signed tint mismatch: {dark:?}"
+        );
+
+        // Explicit non-signed colored tints (max > 0.55) pass through unscaled.
+        let colored = effective_decal_color_rgba([0.8, 0.4, 0.2, 1.0]);
+        assert_eq!(colored, [0.8, 0.4, 0.2, 1.0]);
+    }
+
+    #[test]
+    fn tarmac_puddle_decal_cooks_with_matte_roughness_not_gloss_clamp() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("workspace root");
+        let pool = DonorClonerPool::open(root);
+        if pool.cloner_for(DonorArchetype::Decal).is_none() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join("acr_builder_puddle_matte_roughness_test");
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        let mut cache = PbrMaterialCache::new(
+            &pool,
+            tmp.clone(),
+            "/Game/Environments/Test/Materials".to_string(),
+        );
+        let (_, obj) = cache
+            .get_or_cook(&CachedMaterialSpec {
+                archetype: DonorArchetype::Decal,
+                name_hint: "TARMAC_DECAL_PUDDLE_01",
+                prefix: "MI_TestDecal",
+                diffuse: Some((
+                    "/Game/Environments/Test/Textures/T_TARMAC_DECAL_PUDDLE_01_DIFF",
+                    "T_TARMAC_DECAL_PUDDLE_01_DIFF",
+                )),
+                normal: None,
+                orm: None,
+                emissive: None,
+                emissive_color: None,
+                tint_rgba: None,
+                uv_tiling: None,
+            })
+            .expect("cook puddle decal MIC")
+            .expect("puddle decal MIC pair");
+        let rt = MaterialInstanceCloner::open_donor(&tmp.join(format!("{obj}.uasset")))
+            .expect("reparse puddle decal MIC");
+        let params = rt.inspect_parameters();
+        let r_max = match params.get("RoughnessMax") {
+            Some(ue_asset::material::MaterialParamValue::Scalar { value, .. }) => *value,
+            other => panic!("puddle decal MIC missing RoughnessMax: {other:?}"),
+        };
+        assert!(
+            r_max >= 0.85,
+            "TARMAC_DECAL_PUDDLE_01 must cook with matte RoughnessMax >= 0.85 (not 0.18), got {r_max}"
+        );
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+    }
+
+    #[test]
+    fn cloth_fence_ribbon_static_mesh_builds_no_collision_world_uv_ribbon() {
+        let fence = ClothFenceIr {
+            name: "DE_FENCE_01".into(),
+            kind: "NetCloth".into(),
+            material_pma: "WIN32/GRAPH/RAILCLONE/NET_TAPE/PMA/DE_FENCE.PMA".into(),
+            material: Some(ExtractedPbrMaterial {
+                source_path: "WIN32/GRAPH/RAILCLONE/NET_TAPE/PMA/DE_FENCE.PMA".into(),
+                shader: "CLOTH".into(),
+                class: WrcgMaterialClass::PropMaskedTwoSided,
+                diffuse_map: Some("WIN32/GRAPH/RAILCLONE/NET_TAPE/PTX/DE_NET_DIFF.PTX".into()),
+                normal_map: None,
+                ior_map: None,
+                emissive_map: None,
+                alpha_map: None,
+                tint_rgba: [1.0, 1.0, 1.0, 1.0],
+                uv_tiling: [1.0, 0.12, 1.0, 0.15],
+                alpha_tested: true,
+                two_sided: true,
+                has_blend: false,
+                blend_bytes: Vec::new(),
+                normal_space: PmaNormalSpace::Tangent,
+            }),
+            points_wrcg_m: vec![[0.0, 0.0, 10.0], [3.0, 0.0, 10.0], [6.0, 0.0, 10.2]],
+            height_m: 1.2,
+            panel_width_m: 3.0,
+            panel_count: 2,
+        };
+        let mat_ref = StaticMeshMaterialRef {
+            package_path: "/Game/Test/MI_Cloth".into(),
+            asset_name: "MI_Cloth".into(),
+            slot_name: "ClothMat".into(),
+            class_name: MaterialImportClass::MaterialInstanceConstant,
+        };
+        let (sm, origin_cm) = build_cloth_fence_ribbon_static_mesh(
+            "/Game/Test/SM_Cloth",
+            "SM_Cloth",
+            &mat_ref,
+            &fence,
+            [0.0, 0.0, 0.0],
+        )
+        .expect("cloth ribbon mesh");
+        assert!((origin_cm[0] - 300.0).abs() < 1e-3);
+        assert_eq!(sm.lods[0].indices.len(), 12); // 2 panels * 2 tris * 3 indices
+        assert!(
+            !sm.lods[0].sections[0]
+                .flags
+                .contains(ue_asset::static_mesh::StaticMeshSectionFlags::ENABLE_COLLISION)
+        );
+        assert_eq!(sm.body_setup.box_elems.len(), 0);
+        assert_eq!(sm.body_setup.sphyl_elems.len(), 0);
+        // Check vertical rise (120 cm) and atlas V-strip [0.15 .. 0.27] + U repeat [0 .. 2.0].
+        assert!((sm.lods[0].positions[3][2] - sm.lods[0].positions[0][2] - 120.0).abs() < 1e-3);
+        assert!((sm.lods[0].uvs[0][0][1] - 0.27).abs() < 1e-4);
+        assert!((sm.lods[0].uvs[3][0][1] - 0.15).abs() < 1e-4);
+        assert!((sm.lods[0].uvs[5][0][0] - 2.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn pbr_material_cache_binds_default_matte_orm_when_orm_is_none() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("workspace root");
+        let pool = DonorClonerPool::open(root);
+        if !pool.has_any() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join("acr_builder_matte_orm_fallback_test");
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let default_orm = (
+            "/Game/Environments/Test/Textures/T_TestDefaultMatteL".to_string(),
+            "T_TestDefaultMatteL".to_string(),
+        );
+        let mut cache = PbrMaterialCache::new(
+            &pool,
+            tmp.clone(),
+            "/Game/Environments/Test/Materials".to_string(),
+        )
+        .with_default_matte_orm(Some(default_orm.clone()));
+
+        let (_, obj) = cache
+            .get_or_cook(&CachedMaterialSpec {
+                archetype: DonorArchetype::MaskedTwoSided,
+                name_hint: "FLAG_NO_ORM",
+                prefix: "MI_Test",
+                diffuse: Some(("/Game/Environments/Test/Textures/T_FlagDiff", "T_FlagDiff")),
+                normal: None,
+                orm: None,
+                emissive: None,
+                emissive_color: None,
+                tint_rgba: None,
+                uv_tiling: None,
+            })
+            .expect("clone flag MIC")
+            .expect("flag MIC pair");
+
+        let rt = MaterialInstanceCloner::open_donor(&tmp.join(format!("{obj}.uasset")))
+            .expect("reparse flag MIC");
+        let params = rt.inspect_parameters();
+        let has_default_orm = params.values().any(|v| {
+            matches!(
+                v,
+                ue_asset::material::MaterialParamValue::Texture { object_name, .. }
+                    if object_name == "T_TestDefaultMatteL"
+            )
+        });
+        assert!(
+            has_default_orm,
+            "flag/fence MIC with orm=None MUST bind T_TestDefaultMatteL instead of dark donor _L; params={params:?}"
+        );
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+    }
+
+    #[test]
+    fn official_donor_cloner_pool_clones_all_four_archetypes_when_repo_donors_present() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("workspace root");
+        let pool = DonorClonerPool::open(root);
+        if !pool.has_any() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join("acr_builder_donor_pool_test");
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        for (tag, arch) in [
+            ("Opaque", DonorArchetype::Opaque),
+            ("TintedOpaque", DonorArchetype::TintedOpaque),
+            ("Masked", DonorArchetype::MaskedTwoSided),
+            ("Decal", DonorArchetype::Decal),
+            ("Snow", DonorArchetype::Snow),
+            ("AsphaltRoad", DonorArchetype::AsphaltRoad),
+            ("GravelRoad", DonorArchetype::GravelRoad),
+            ("Water", DonorArchetype::Water),
+            ("Emissive", DonorArchetype::Emissive),
+        ] {
+            let obj = format!("MI_Test_{tag}");
+            let pkg = format!("/Game/Environments/Test/Materials/{obj}");
+            let tint = if arch == DonorArchetype::TintedOpaque {
+                Some([1.0, 0.839, 0.090, 1.0])
+            } else {
+                None
+            };
+            let req = TextureCloneRequest {
+                target_package_path: pkg,
+                target_object_name: obj.clone(),
+                diffuse: Some((
+                    "/Game/Environments/Test/Textures/T_Diff".into(),
+                    "T_Diff".into(),
+                )),
+                normal: Some((
+                    "/Game/Environments/Test/Textures/T_Nrm".into(),
+                    "T_Nrm".into(),
+                )),
+                orm: Some((
+                    "/Game/Environments/Test/Textures/T_Orm_L".into(),
+                    "T_Orm_L".into(),
+                )),
+                tint_rgba: tint,
+                ..Default::default()
+            };
+            let out = tmp.join(format!("{obj}.uasset"));
+            let written = pool
+                .clone_and_write(arch, &req, &out)
+                .expect("clone official donor");
+            assert!(written, "expected donor write for {tag}");
+            assert!(out.is_file(), "missing .uasset for {tag}");
+            assert!(
+                out.with_extension("uexp").is_file(),
+                "missing .uexp for {tag}"
+            );
+            if arch == DonorArchetype::TintedOpaque {
+                let rt = MaterialInstanceCloner::open_donor(&out).expect("reparse tinted MIC");
+                let params = rt.inspect_parameters();
+                assert!(
+                    matches!(
+                        params.get("Simple_BaseColorTintMultiply"),
+                        Some(ue_asset::material::MaterialParamValue::Vector { value, .. })
+                            if (value[0] - 1.0).abs() < 1e-3
+                                && (value[1] - 0.839).abs() < 1e-3
+                                && (value[2] - 0.090).abs() < 1e-3
+                    ),
+                    "TintedOpaque must preserve vivid tent Simple_BaseColorTintMultiply, got {:?}",
+                    params.get("Simple_BaseColorTintMultiply")
+                );
+                assert!(
+                    matches!(
+                        params.get("Global_ColorIntensity"),
+                        Some(ue_asset::material::MaterialParamValue::Scalar { value, .. })
+                            if (*value - 1.0).abs() < 1e-4
+                    ),
+                    "TintedOpaque must normalize Global_ColorIntensity to 1.0, got {:?}",
+                    params.get("Global_ColorIntensity")
+                );
+            }
+        }
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+    }
+
+    #[test]
+    fn excluded_static_props_strip_frozen_humans_and_wrcg_grass_cards_and_wide_sign_snaps_on_slope()
+    {
+        assert!(is_foliage_hism_prop(
+            "MARSHAL_WOMAN_01",
+            "WIN32/GRAPH/MARSHAL_WOMAN_01.PSI"
+        ));
+        assert!(is_foliage_hism_prop(
+            "PLOT_PUBLIC",
+            "WIN32/GRAPH/PLOT_PUBLIC.PSI"
+        ));
+        assert!(is_foliage_hism_prop(
+            "CUTGRASS01",
+            "WIN32/GRAPH/CUTGRASS_MIDDLEPATCH02.PSI"
+        ));
+        assert!(is_foliage_hism_prop(
+            "MEADOWGRASS",
+            "WIN32/GRAPH/WILDGRASS_MIDDLEPATCH_01.PSI"
+        ));
+        // Real sponsor signs/barriers/tents must NEVER be excluded!
+        assert!(!is_foliage_hism_prop(
+            "DE_BANNER_EIBACH",
+            "WIN32/GRAPH/DE_BANNER_EIBACH.PSI"
+        ));
+        assert!(!is_foliage_hism_prop(
+            "GENERIC_TENT_BELL",
+            "WIN32/GRAPH/GENERIC_TENT_BELL.PSI"
+        ));
+
+        // Wide 3 m billboard on a sloped terrain (`z = 10 + 0.1*x`): left end at x=1 (z=10.1),
+        // right end at x=4 (z=10.4), placed at center z=10.25 -> snaps down to 10.1 - 0.04 = 10.06 m!
+        let pos = [[0.0f32, 0.0, 10.0], [10.0, 0.0, 11.0], [0.0, 10.0, 10.0]];
+        let sampler = TerrainSurfaceSampler::build(&pos, &[[0, 1, 2]], &[0]);
+        let xf = Mat4::from_translation(Vec3::new(2.5, 1.0, 10.25));
+        let snapped = snap_wide_roadside_prop_z_cm(
+            &sampler,
+            xf,
+            [-1.5, -0.1, -0.24],
+            [1.5, 0.1, 1.35],
+            0.0,
+            1025.0,
+        );
+        assert!(
+            (snapped - 1006.0).abs() < 1e-2,
+            "expected wide sign to anchor to lower slope end -4 cm (1006 cm), got {snapped}"
+        );
+    }
+
+    fn make_quad_section(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> P3dRenderSection {
+        P3dRenderSection {
+            node_name: "wall".to_string(),
+            pma_path: None,
+            positions: vec![a, b, c, d],
+            normals: vec![[0.0, 1.0, 0.0]; 4],
+            uv0: vec![[0.0, 0.0]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        }
+    }
+
+    fn synthetic_prop_mesh_info(
+        local_min_m: [f32; 3],
+        local_max_m: [f32; 3],
+        waist_wall_ratio: f32,
+    ) -> CookedPropMeshInfo {
+        CookedPropMeshInfo {
+            pkg_path: String::new(),
+            mesh_name: String::new(),
+            local_min_m,
+            local_max_m,
+            lod0_tris: 0,
+            lod0_max_dim_m: (local_max_m[0] - local_min_m[0])
+                .max(local_max_m[1] - local_min_m[1])
+                .max(local_max_m[2] - local_min_m[2])
+                .into(),
+            far_lod_triangles: None,
+            waist_wall_ratio,
+            material_slots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn build_prop_obstacle_obb_filters_canopies_chairs_sticks_and_keeps_solid_buildings() {
+        let dummy_mat = StaticMeshMaterialRef {
+            package_path: "/Game/Test/M".to_string(),
+            asset_name: "M".to_string(),
+            slot_name: "M".to_string(),
+            class_name: MaterialImportClass::MaterialInstanceConstant,
+        };
+        // Open 3x3x2.6 m canopy: roof slab at z=2.2..2.6 and 2 thin 0.04 m front legs -> ratio < 0.15.
+        let canopy_secs = vec![
+            make_quad_section(
+                [-1.5, -1.5, 2.4],
+                [1.5, -1.5, 2.4],
+                [1.5, 1.5, 2.4],
+                [-1.5, 1.5, 2.4],
+            ),
+            make_quad_section(
+                [-1.5, -1.5, 0.0],
+                [-1.46, -1.5, 0.0],
+                [-1.46, -1.5, 2.4],
+                [-1.5, -1.5, 2.4],
+            ),
+            make_quad_section(
+                [1.46, -1.5, 0.0],
+                [1.5, -1.5, 0.0],
+                [1.5, -1.5, 2.4],
+                [1.46, -1.5, 2.4],
+            ),
+        ];
+        let canopy_ratio = compute_waist_wall_ratio(
+            &[(dummy_mat.clone(), canopy_secs)],
+            [-1.5, -1.5, 0.0],
+            [1.5, 1.5, 2.6],
+        );
+        assert!(
+            canopy_ratio < CANOPY_MAX_WAIST_WALL_RATIO,
+            "ratio={canopy_ratio}"
+        );
+        let canopy_mesh =
+            synthetic_prop_mesh_info([-1.5, -1.5, 0.0], [1.5, 1.5, 2.6], canopy_ratio);
+        assert!(
+            build_prop_obstacle_obb(&canopy_mesh, Mat4::IDENTITY, 0.0, "CANOPY.PSI", "Canopy")
+                .is_none()
+        );
+
+        // Closed 4x4x6 m building with full-height 2-tri walls spanning z=0..6 (centroid z=3 > 1.7!).
+        let bldg_secs = vec![
+            make_quad_section(
+                [-2.0, -2.0, 0.0],
+                [2.0, -2.0, 0.0],
+                [2.0, -2.0, 6.0],
+                [-2.0, -2.0, 6.0],
+            ),
+            make_quad_section(
+                [2.0, -2.0, 0.0],
+                [2.0, 2.0, 0.0],
+                [2.0, 2.0, 6.0],
+                [2.0, -2.0, 6.0],
+            ),
+        ];
+        let bldg_ratio = compute_waist_wall_ratio(
+            &[(dummy_mat, bldg_secs)],
+            [-2.0, -2.0, 0.0],
+            [2.0, 2.0, 6.0],
+        );
+        assert!(
+            bldg_ratio >= 0.45,
+            "full-height building walls overlapping waist band must score >= 0.45, got {bldg_ratio}"
+        );
+        let bldg_mesh = synthetic_prop_mesh_info([-2.0, -2.0, 0.0], [2.0, 2.0, 6.0], bldg_ratio);
+        let rot = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let obb = build_prop_obstacle_obb(&bldg_mesh, rot, 0.2, "BUILDING.PSI", "Bldg").unwrap();
+        assert!((obb.min_z_m - 0.2).abs() < 1e-4 && (obb.max_z_m - 6.2).abs() < 1e-4);
+        assert!(
+            (obb.half_extents_m[0] - 2.0).abs() < 1e-4
+                && (obb.half_extents_m[1] - 2.0).abs() < 1e-4
+        );
+        assert!(
+            build_prop_obstacle_obb(&bldg_mesh, Mat4::IDENTITY, 0.0, "CHAISE_1.PSI", "Chair")
+                .is_none()
+        );
+        assert!(
+            build_prop_obstacle_obb(&bldg_mesh, Mat4::IDENTITY, 0.0, "STICK02.PSI", "Stick")
+                .is_none()
+        );
+        let tiny_mesh = synthetic_prop_mesh_info([-0.08, -0.08, 0.0], [0.08, 0.08, 1.0], 1.0);
+        assert!(
+            build_prop_obstacle_obb(&tiny_mesh, Mat4::IDENTITY, 0.0, "MARKER.PSI", "Marker")
+                .is_none()
+        );
+        // Tall sloped solid rocks/cliffs/boulders stay in prop_obstacles even with low waist wall ratio.
+        let cliff_mesh = synthetic_prop_mesh_info([-2.5, -2.5, 0.0], [2.5, 2.5, 4.0], 0.04);
+        for (psi, node) in [
+            ("MEDITERRANEAN_NORDIC_CLIFF_03_01.PSI", "CLIFF_03"),
+            ("RIVER_ROCK01.PSI", "RIVER_ROCK"),
+            ("BOULDER_BIG.PSI", "BOULDER"),
+        ] {
+            assert!(
+                build_prop_obstacle_obb(&cliff_mesh, Mat4::IDENTITY, 0.0, psi, node).is_some(),
+                "solid rock/cliff '{psi}' must remain in prop_obstacles"
+            );
+        }
+    }
+
+    #[test]
+    fn breakable_classification_thin_post_box_and_chaos_support_slab_alignment() {
+        let stick = classify_breakable_prop("STICK02_01", "DATA:/PROPS/STICK02.PSI", false)
+            .expect("STICK02 must be breakable");
+        assert_eq!(
+            (stick.mass_kg, stick.physmat_name, stick.is_thin_post),
+            (2.5, "PM_WallWood", true)
+        );
+        // Giant hay bales stay solid StaticMeshActors in BakedData (PM_DynamicHay), never dynamic.
+        for (node, psi) in [
+            ("HAYSTACK_04", "DATA:/PROPS/HAYSTACK.PSI"),
+            ("CMN_HAYSTACK_ADAC", "DATA:/PROPS/CMN_HAYSTACK_ADAC.PSI"),
+            (
+                "CMN_WHITE_PLASTIC_HAYBALL",
+                "DATA:/PROPS/CMN_WHITE_PLASTIC_HAYBALL.PSI",
+            ),
+            ("HAYBALL_01", "DATA:/PROPS/HAYBALL_01.PSI"),
+            ("HAYBALE_02", "DATA:/PROPS/HAYBALE_02.PSI"),
+        ] {
+            assert_eq!(
+                classify_breakable_prop(node, psi, true),
+                None,
+                "{node} must remain solid in BakedData"
+            );
+        }
+        // 7 m metal flagpoles (`FLAG_01_METAL_*`) must never convert into 5 kg breakables.
+        assert_eq!(
+            classify_breakable_prop("FLAG_01_METAL_BE", "DATA:/PROPS/FLAG_01_METAL_BE.PSI", true),
+            None,
+            "FLAG_01_METAL_* must remain static, never breakable"
+        );
+        let flag = classify_breakable_prop(
+            "FLAG_BEACH_SMALL_BE",
+            "DATA:/PROPS/FLAG_BEACH_SMALL_BE.PSI",
+            true,
+        )
+        .expect("lightweight beach FLAG must be breakable");
+        assert_eq!(
+            (flag.mass_kg, flag.physmat_name, flag.is_thin_post),
+            (5.0, "PM_WallMetalPole", true)
+        );
+        let arrow = classify_breakable_prop(
+            "SIGN_REDWHITE_ARROW_BRK",
+            "DATA:/PROPS/SIGN_REDWHITE_ARROW_BRK.PSI",
+            true,
+        )
+        .expect("arrow post must be breakable");
+        assert_eq!(
+            (arrow.mass_kg, arrow.physmat_name, arrow.is_thin_post),
+            (6.0, "PM_WallMetalPole", true)
+        );
+        // Static landmarks/structures must NEVER become dynamic even if flagged dynamic.
+        for (node, psi) in [
+            ("HOUSE_01", "DATA:/BUILDINGS/HOUSE_01.PSI"),
+            ("SMALL_WALL_STONE_02", "DATA:/PROPS/SMALL_WALL_STONE_02.PSI"),
+            ("SMALLHIGHWAY", "DATA:/PROPS/SMALLHIGHWAY.PSI"),
+            ("BRIDGE_01", "DATA:/PROPS/BRIDGE_01.PSI"),
+            ("CMN_COMBI_01", "DATA:/VEHICLES/CMN_COMBI.PSI"),
+            ("MOUNTAIN_ROCK_05", "DATA:/PROPS/MOUNTAIN_ROCK_05.PSI"),
+            (
+                "SM_ADVERTISINGBALLOON",
+                "DATA:/PROPS/ADVERTISINGBALLOON.PSI",
+            ),
+            ("SM_ARCH_START_DE", "DATA:/PROPS/ARCH_START_DE.PSI"),
+            ("SM_TENT_01_05", "DATA:/PROPS/TENT_01_05.PSI"),
+        ] {
+            assert!(
+                classify_breakable_prop(node, psi, true).is_none(),
+                "{node} ({psi}) must stay static"
+            );
+        }
+
+        // Thin post converts wide intact box into 16x16 cm pole box.
+        let wide_box = P3dLocalBox {
+            local_transform: Mat4::from_translation(Vec3::new(0.0, 0.0, 0.8)),
+            half_extents: [0.6, 0.4, 0.8],
+        };
+        let post_body =
+            build_breakable_body_setup(&[wide_box], [-0.6, -0.4, 0.0], [0.6, 0.4, 1.6], true);
+        assert_eq!(post_body.collision_profile, "BlockAll");
+        assert_eq!(post_body.box_elems.len(), 1);
+        assert_eq!(
+            (post_body.box_elems[0].x, post_body.box_elems[0].y),
+            (16.0, 16.0)
+        );
+        assert!((post_body.box_elems[0].z - 160.0).abs() < 1e-3);
+
+        // Non-post intact box converts WRCG m -> UE5 cm (full lengths, Y negated).
+        let banner_body =
+            build_breakable_body_setup(&[wide_box], [-0.6, -0.4, 0.0], [0.6, 0.4, 1.6], false);
+        assert_eq!(banner_body.collision_profile, "BlockAll");
+        assert!((banner_body.box_elems[0].x - 120.0).abs() < 1e-3);
+        assert!((banner_body.box_elems[0].y - 80.0).abs() < 1e-3);
+        assert!((banner_body.box_elems[0].z - 160.0).abs() < 1e-3);
+
+        // Empty intact boxes fall back to mesh AABB.
+        let fallback_body =
+            build_breakable_body_setup(&[], [-1.0, 0.0, 0.0], [1.0, 0.5, 1.0], false);
+        assert_eq!(fallback_body.box_elems.len(), 1);
+        assert!((fallback_body.box_elems[0].center[1] + 25.0).abs() < 1e-3);
+
+        // Chaos support slab groups same 8 m cell and sinks top face 1.5 cm beneath surface.
+        let slabs =
+            build_chaos_support_slabs(&[[1.0, 2.0, 10.0], [3.0, 4.0, 10.0]], None, [0.0; 3]);
+        assert_eq!(slabs.len(), 1);
+        assert_eq!(slabs[0].size_cm, [1_000.0, 1_000.0, 50.0]);
+        assert!((slabs[0].center_cm[2] - (1000.0 - 25.0 - 1.5)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn exotic_plm_flora_routes_to_native_keys_while_walls_and_eu_trees_stay_unchanged() {
+        for (node, psi, expected) in [
+            (
+                "CACTUS_MX_01_01",
+                "WIN32/GRAPH/VEGETATIONS/CACTUS_MX_01_01.PSI",
+                "native_flora:CACTUS_MX_01_01",
+            ),
+            (
+                "MESQUITE_01",
+                "WIN32/GRAPH/VEGETATIONS/MESQUITE_01.PSI",
+                "native_flora:MESQUITE_01",
+            ),
+            ("Acacia_03", "WIN32/TREE/ACACIA.PSI", "native_flora:ACACIA"),
+            ("Baobab_01", "WIN32/TREE/BAOBAB.PSI", "native_flora:BAOBAB"),
+            (
+                "EUPHORBE_CANDELABRE_02",
+                "WIN32/TREE/EUPHORBIAINGENS.PSI",
+                "native_flora:EUPHORBIAINGENS",
+            ),
+            (
+                "Tipuana_01",
+                "WIN32/TREE/TIPUANA_01.PSI",
+                "native_flora:TIPUANA_01",
+            ),
+            ("OAK_01", "DATA:/PROPS/OAK_01.PSI", "oak"),
+            ("PINE_02", "DATA:/PROPS/PINE_02.PSI", "pine"),
+            ("SPRUCE_03", "DATA:/PROPS/SPRUCE_03.PSI", "pine"),
+        ] {
+            assert_eq!(
+                classify_foliage_hism_species_key(node, psi).as_deref(),
+                Some(expected),
+                "{node} ({psi})"
+            );
+            assert!(is_foliage_hism_prop(node, psi), "{node} must route to HISM");
+        }
+
+        // Kenya bamboo walls are man-made structures, never native flora.
+        assert_eq!(
+            classify_foliage_hism_species_key(
+                "WALL_BAMBOO_01_MIDDLE01",
+                "WIN32/PROPS/WALL_BAMBOO_01_MIDDLE01.PSI"
+            ),
+            None
+        );
+        assert!(!is_foliage_hism_prop(
+            "WALL_BAMBOO_01_MIDDLE01",
+            "WIN32/PROPS/WALL_BAMBOO_01_MIDDLE01.PSI"
+        ));
+    }
+
+    #[test]
+    fn native_flora_material_routing_billboard_lod_skip_and_ue_bounds() {
+        let bark = ExtractedPbrMaterial {
+            source_path: "WIN32/VEG/FOLIAGE/ACACIA_BARK.PMA".into(),
+            shader: "VegetationBark".into(),
+            class: WrcgMaterialClass::Foliage,
+            alpha_tested: false,
+            two_sided: true,
+            diffuse_map: None,
+            normal_map: None,
+            ior_map: None,
+            emissive_map: None,
+            alpha_map: None,
+            tint_rgba: [1.0; 4],
+            uv_tiling: [1.0; 4],
+            has_blend: false,
+            blend_bytes: Vec::new(),
+            normal_space: PmaNormalSpace::Tangent,
+        };
+        let leaves = ExtractedPbrMaterial {
+            source_path: "WIN32/VEG/FOLIAGE/ACACIA_LEAVES.PMA".into(),
+            shader: "VegetationLeaves".into(),
+            class: WrcgMaterialClass::Foliage,
+            alpha_tested: true,
+            two_sided: true,
+            diffuse_map: None,
+            normal_map: None,
+            ior_map: None,
+            emissive_map: None,
+            alpha_map: None,
+            tint_rgba: [1.0; 4],
+            uv_tiling: [1.0; 4],
+            has_blend: false,
+            blend_bytes: Vec::new(),
+            normal_space: PmaNormalSpace::BillboardSphere,
+        };
+        assert_eq!(
+            classify_native_flora_material_archetype(&bark),
+            DonorArchetype::Opaque
+        );
+        assert_eq!(
+            classify_native_flora_material_archetype(&leaves),
+            DonorArchetype::FoliageTwoSided
+        );
+
+        let make_sec = |tri_count: usize| P3dRenderSection {
+            node_name: "flora".into(),
+            pma_path: None,
+            positions: vec![[0.0, 0.0, 0.0]; 3],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uv0: vec![[0.0, 0.0]; 3],
+            indices: vec![0, 1, 2]
+                .into_iter()
+                .cycle()
+                .take(tri_count * 3)
+                .collect(),
+        };
+        let kept = filter_native_flora_extra_lods(vec![vec![make_sec(48)], vec![make_sec(2)]]);
+        assert_eq!(kept.len(), 1, "2-tri billboard LOD must be skipped");
+        assert_eq!(kept[0][0].indices.len() / 3, 48);
+
+        let (small_bounds, small_is_large) =
+            compute_native_flora_bounds([-0.5, -0.4, 0.0], [0.5, 0.8, 1.2]);
+        assert!(!small_is_large);
+        assert!((small_bounds.origin.y - (-20.0)).abs() < 1e-3);
+        assert!((small_bounds.box_extent.z - 60.0).abs() < 1e-3);
+
+        let (tree_bounds, tree_is_large) =
+            compute_native_flora_bounds([-3.0, -2.5, 0.0], [3.0, 2.5, 8.0]);
+        assert!(tree_is_large);
+        assert!((tree_bounds.origin.z - 400.0).abs() < 1e-3);
+        assert!((tree_bounds.box_extent.z - 400.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ground_snap_seats_hovering_fence_posts_and_skips_elevated_bridges() {
+        let positions = vec![
+            [0.0, 0.0, 10.0],
+            [20.0, 0.0, 10.0],
+            [20.0, 20.0, 10.0],
+            [0.0, 20.0, 10.0],
+        ];
+        let triangles = vec![[0, 1, 2], [0, 2, 3]];
+        let layers = vec![0u8, 0u8];
+        let sampler = TerrainSurfaceSampler::build(&positions, &triangles, &layers);
+
+        // Fence post hovering 35 cm above conformed terrain snaps 5 cm into the ground (-0.40 m).
+        let post_min = [-0.1, -0.1, 0.0];
+        let post_max = [0.1, 0.1, 1.5];
+        let dz_fence = compute_fence_post_ground_snap_dz_m(
+            Some(&sampler),
+            "KE_RANCH_FENCE_POST_01",
+            "DATA:/PROPS/WOOD_FENCE.PSI",
+            post_min,
+            post_max,
+            Mat4::from_translation(Vec3::new(10.0, 10.0, 10.35)),
+        );
+        assert!((dz_fence - (-0.40)).abs() < 1e-4, "got dz={dz_fence}");
+
+        // Reed bamboo wall and wood barrier also snap when hovering within 0.08..=0.70 m.
+        let dz_bamboo = compute_fence_post_ground_snap_dz_m(
+            Some(&sampler),
+            "WALL_BAMBOO_01_MIDDLE01",
+            "DATA:/PROPS/WALL_BAMBOO_01.PSI",
+            [-1.0, -0.05, -0.10],
+            [1.0, 0.05, 1.2],
+            Mat4::from_translation(Vec3::new(10.0, 10.0, 10.30)),
+        );
+        assert!((dz_bamboo - (-0.25)).abs() < 1e-4, "got dz={dz_bamboo}");
+
+        // Already-seated post (2 cm gap) and embedded post (-10 cm) stay untouched.
+        assert_eq!(
+            compute_fence_post_ground_snap_dz_m(
+                Some(&sampler),
+                "WOOD_POST_01",
+                "DATA:/PROPS/POST.PSI",
+                post_min,
+                post_max,
+                Mat4::from_translation(Vec3::new(10.0, 10.0, 10.02)),
+            ),
+            0.0
+        );
+        assert_eq!(
+            compute_fence_post_ground_snap_dz_m(
+                Some(&sampler),
+                "WOOD_POST_01",
+                "DATA:/PROPS/POST.PSI",
+                post_min,
+                post_max,
+                Mat4::from_translation(Vec3::new(10.0, 10.0, 9.90)),
+            ),
+            0.0
+        );
+
+        // Elevated bridge rail 3.0 m above terrain (and even a bridge rail 0.35 m up) stay untouched.
+        assert_eq!(
+            compute_fence_post_ground_snap_dz_m(
+                Some(&sampler),
+                "BRIDGE_FENCE_01",
+                "DATA:/PROPS/BRIDGE_RAIL.PSI",
+                post_min,
+                post_max,
+                Mat4::from_translation(Vec3::new(10.0, 10.0, 13.0)),
+            ),
+            0.0
+        );
+        assert_eq!(
+            compute_fence_post_ground_snap_dz_m(
+                Some(&sampler),
+                "BRIDGE_RAIL_01",
+                "DATA:/PROPS/BRIDGE_FENCE.PSI",
+                post_min,
+                post_max,
+                Mat4::from_translation(Vec3::new(10.0, 10.0, 10.35)),
+            ),
+            0.0
+        );
+        assert_eq!(
+            compute_fence_post_ground_snap_dz_m(
+                Some(&sampler),
+                "OVERHEAD_SIGN_POST",
+                "DATA:/PROPS/SIGN_POST.PSI",
+                post_min,
+                post_max,
+                Mat4::from_translation(Vec3::new(10.0, 10.0, 10.35)),
+            ),
+            0.0
+        );
+        assert_eq!(
+            compute_fence_post_ground_snap_dz_m(
+                Some(&sampler),
+                "BARRIER_WOOD_01",
+                "DATA:/PROPS/BARRIER_WOOD_01.PSI",
+                post_min,
+                post_max,
+                Mat4::from_translation(Vec3::new(10.0, 10.0, 13.0)),
+            ),
+            0.0
+        );
+    }
+
+    #[test]
+    fn ground_snap_uses_rotated_aabb_corners_for_pitched_and_flipped_fences() {
+        let positions = vec![
+            [0.0, 0.0, 10.0],
+            [20.0, 0.0, 10.0],
+            [20.0, 20.0, 10.0],
+            [0.0, 20.0, 10.0],
+        ];
+        let triangles = vec![[0, 1, 2], [0, 2, 3]];
+        let layers = vec![0u8, 0u8];
+        let sampler = TerrainSurfaceSampler::build(&positions, &triangles, &layers);
+
+        // 6 m fence centered at its pivot, pitched 5 deg with its low corner resting flush on
+        // ground (z = 10.0), must stay at dz = 0.0 instead of snapping underground.
+        let pitch_rad = 5.0_f32.to_radians();
+        let fence_min = [-3.0, -0.1, 0.0];
+        let fence_max = [3.0, 0.1, 1.5];
+        let pitched_rot = Quat::from_rotation_y(pitch_rad);
+        let low_corner_offset_z = pitched_rot
+            .mul_vec3(Vec3::new(fence_max[0], 0.0, fence_min[2]))
+            .z
+            .min(
+                pitched_rot
+                    .mul_vec3(Vec3::new(fence_min[0], 0.0, fence_min[2]))
+                    .z,
+            );
+        let pitched_transform = Mat4::from_rotation_translation(
+            pitched_rot,
+            Vec3::new(10.0, 10.0, 10.0 - low_corner_offset_z),
+        );
+        assert_eq!(
+            compute_fence_post_ground_snap_dz_m(
+                Some(&sampler),
+                "KE_RANCH_FENCE_01",
+                "DATA:/PROPS/WOOD_FENCE.PSI",
+                fence_min,
+                fence_max,
+                pitched_transform,
+            ),
+            0.0
+        );
+
+        // A 180-deg flipped post whose lowest corner rests flush on ground also stays at 0.0.
+        let post_min = [-0.1, -0.1, 0.0];
+        let post_max = [0.1, 0.1, 1.5];
+        let flipped_transform = Mat4::from_rotation_translation(
+            Quat::from_rotation_x(std::f32::consts::PI),
+            Vec3::new(10.0, 10.0, 10.0 + post_max[2]),
+        );
+        assert_eq!(
+            compute_fence_post_ground_snap_dz_m(
+                Some(&sampler),
+                "WOOD_POST_FLIPPED_01",
+                "DATA:/PROPS/POST.PSI",
+                post_min,
+                post_max,
+                flipped_transform,
+            ),
+            0.0
+        );
+
+        // Truly hovering pitched fence (low corner 0.35 m above ground) snaps cleanly -0.40 m.
+        let hovering_pitched = Mat4::from_rotation_translation(
+            pitched_rot,
+            Vec3::new(10.0, 10.0, 10.35 - low_corner_offset_z),
+        );
+        let dz_hover = compute_fence_post_ground_snap_dz_m(
+            Some(&sampler),
+            "KE_RANCH_FENCE_01",
+            "DATA:/PROPS/WOOD_FENCE.PSI",
+            fence_min,
+            fence_max,
+            hovering_pitched,
+        );
+        assert!((dz_hover - (-0.40)).abs() < 1e-4, "got dz={dz_hover}");
+    }
+
+    #[test]
+    fn continuous_linear_props_skip_shoulder_conformer_while_standalone_conform() {
+        for (node, psi) in [
+            ("SMALLHIGHWAY_MID_05599", "DATA:/PROPS/SMALLHIGHWAY_MID.PSI"),
+            ("SmallHighwayMid", "DATA:/PROPS/RAIL.PSI"),
+            ("MS_JP_WALL_01_04091", "DATA:/PROPS/MS_JP_WALL_01.PSI"),
+            (
+                "JP_WALL_12_MIDDLE_07838",
+                "DATA:/PROPS/JP_WALL_12_MIDDLE.PSI",
+            ),
+            ("STONEBARRIER_01", "DATA:/PROPS/STONEBARRIER_01.PSI"),
+            ("DAM_BARRIER_01", "DATA:/PROPS/DAM_BARRIER_01.PSI"),
+            (
+                "JAPAN_METAL_BARRIER_02_MIDDLE",
+                "DATA:/PROPS/JAPAN_METAL_BARRIER_02_MIDDLE.PSI",
+            ),
+            ("GUARDRAIL_01", "DATA:/PROPS/GUARDRAIL_01.PSI"),
+            (
+                "CONCRETE_METAL_FENCE_2_MIDDLE",
+                "DATA:/PROPS/CONCRETE_METAL_FENCE_2_MIDDLE.PSI",
+            ),
+            ("PARAPET_03", "DATA:/PROPS/PARAPET_03.PSI"),
+            ("BRIDGE_SEG_01", "DATA:/PROPS/BRIDGE_01.PSI"),
+        ] {
+            assert!(
+                is_continuous_linear_prop(node, psi),
+                "{node} ({psi}) must skip per-actor shoulder conformance"
+            );
+        }
+        for (node, psi) in [
+            ("ROCK_BOULDER_01", "DATA:/PROPS/BOULDER_01.PSI"),
+            ("HAYBALE_02", "DATA:/PROPS/HAYBALE_02.PSI"),
+            ("SIGN_STOP_01", "DATA:/PROPS/SIGN_STOP_01.PSI"),
+            ("TIRESSTACK_01", "DATA:/PROPS/TIRESSTACK_01.PSI"),
+            ("POST_01", "DATA:/PROPS/POST_01.PSI"),
+        ] {
+            assert!(
+                !is_continuous_linear_prop(node, psi),
+                "{node} ({psi}) must remain eligible for shoulder conformance"
+            );
+        }
+
+        // Verify placement helper: road slab at z = 1.0 m spanning x = 0..20, y = -2..2.
+        // A prop sitting 1.0 m outside the edge (y = 3.0 m) at z = 1.25 m gets conformed
+        // downward ONLY when it is not a continuous linear rail/wall.
+        let road_tris = vec![
+            ([0.0, -2.0, 1.0], [20.0, -2.0, 1.0], [20.0, 2.0, 1.0]),
+            ([0.0, -2.0, 1.0], [20.0, 2.0, 1.0], [0.0, 2.0, 1.0]),
+        ];
+        let conformer = RoadShoulderConformer::build(&road_tris);
+        assert!(
+            conformer.shoulder_prop_dz_m(10.0, 3.0, 1.25) < -0.05,
+            "test setup requires non-zero shoulder dz at y=3.0 m"
+        );
+        let origin = Vec3::new(10.0, 3.0, 1.25);
+        let dz_rail = compute_prop_shoulder_dz_m(
+            Some(&conformer),
+            "SMALLHIGHWAY_MID_01",
+            "DATA:/PROPS/SMALLHIGHWAY_MID.PSI",
+            0.0,
+            1.0,
+            origin,
+        );
+        let dz_wall = compute_prop_shoulder_dz_m(
+            Some(&conformer),
+            "MS_JP_WALL_01",
+            "DATA:/PROPS/MS_JP_WALL_01.PSI",
+            0.0,
+            1.0,
+            origin,
+        );
+        let dz_boulder = compute_prop_shoulder_dz_m(
+            Some(&conformer),
+            "ROCK_BOULDER_01",
+            "DATA:/PROPS/BOULDER_01.PSI",
+            0.0,
+            1.0,
+            origin,
+        );
+        assert_eq!(dz_rail, 0.0, "SMALLHIGHWAY_MID must preserve authored Z");
+        assert_eq!(dz_wall, 0.0, "MS_JP_WALL_01 must preserve authored Z");
+        assert!(
+            dz_boulder < -0.05,
+            "standalone ROCK_BOULDER_01 must conform toward road edge, got {dz_boulder}"
+        );
+    }
+
+    #[test]
+    fn water_archetype_ignores_filename_substrings_and_routes_glass_and_foliage() {
+        for name in [
+            "ROCK_RIVER_ROUGH_MEDIUM001",
+            "WATER_TOWER",
+            "WATER_TROUGH",
+            "RIVER_FORD",
+        ] {
+            assert_eq!(
+                classify_donor_archetype(MaterialArchetypeHints {
+                    name_hint: name,
+                    material_class: Some(WrcgMaterialClass::PropOpaque),
+                    ..Default::default()
+                }),
+                DonorArchetype::Opaque,
+                "{name} must not falsely route to Water"
+            );
+        }
+        assert_eq!(
+            classify_donor_archetype(MaterialArchetypeHints {
+                name_hint: "RIVERMATERIAL_02",
+                material_class: Some(WrcgMaterialClass::Water),
+                ..Default::default()
+            }),
+            DonorArchetype::Water
+        );
+        assert_eq!(
+            classify_donor_archetype(MaterialArchetypeHints {
+                name_hint: "GLASSGENERIC",
+                material_class: Some(WrcgMaterialClass::Glass),
+                ..Default::default()
+            }),
+            DonorArchetype::Glass
+        );
+        assert_eq!(
+            classify_donor_archetype(MaterialArchetypeHints {
+                name_hint: "MESQUITE_01_LEAVES",
+                material_class: Some(WrcgMaterialClass::Foliage),
+                is_alpha_tested: true,
+                ..Default::default()
+            }),
+            DonorArchetype::FoliageTwoSided
+        );
+    }
+
+    #[test]
+    fn excluded_unanimated_and_floating_props_filter_airborne_wildlife_and_poleless_flags() {
+        assert!(is_excluded_unanimated_or_floating_prop(
+            "CMN_HELICOPTER_MEDIA_FLYING",
+            "DATA:/PROPS/CMN_HELICOPTER_MEDIA_FLYING.PSI",
+            Some(0.0)
+        ));
+        assert!(is_excluded_unanimated_or_floating_prop(
+            "DRONE_01",
+            "DATA:/PROPS/DRONE.PSI",
+            Some(0.0)
+        ));
+        assert!(is_excluded_unanimated_or_floating_prop(
+            "OBJ_BIRD_FLYING_02",
+            "DATA:/PROPS/OBJ_BIRD_FLYING.PSI",
+            Some(5.0)
+        ));
+        for animal in ["ELEPHANT_01", "GIRAFFE_02", "HORSE_03"] {
+            assert!(is_excluded_unanimated_or_floating_prop(
+                animal,
+                &format!("DATA:/PROPS/{animal}.PSI"),
+                Some(0.0)
+            ));
+        }
+        // Pole-less bone-animated flag (`min_z > 2.0`) is excluded; grounded flag stays.
+        assert!(is_excluded_unanimated_or_floating_prop(
+            "FLAG_01_METAL_BE",
+            "DATA:/PROPS/FLAG_01_METAL_BE.PSI",
+            Some(5.35)
+        ));
+        assert!(!is_excluded_unanimated_or_floating_prop(
+            "FLAG_01_METAL_BE",
+            "DATA:/PROPS/FLAG_01_METAL_BE.PSI",
+            Some(-0.20)
+        ));
+        // Signs/sawhorses mentioning excluded words remain static props.
+        assert!(!is_excluded_unanimated_or_floating_prop(
+            "SIGN_HORSE_CROSSING",
+            "DATA:/PROPS/SIGN_HORSE_CROSSING.PSI",
+            Some(0.0)
+        ));
+        assert!(!is_excluded_unanimated_or_floating_prop(
+            "SAWHORSE_01",
+            "DATA:/PROPS/SAWHORSE_01.PSI",
+            Some(0.0)
+        ));
+    }
+
+    #[test]
+    fn append_p3d_section_computes_uv_aligned_tangents_on_tilted_quad() {
+        // Quad rotated 45 deg in XY and pitched 30 deg around local Y so `+U` (`dp/du`) has
+        // nonzero Z and is genuinely distinct from horizontal `up.cross(n)`.
+        let rot =
+            Quat::from_rotation_z(45f32.to_radians()) * Quat::from_rotation_y(30f32.to_radians());
+        let corners_local = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(2.0, 2.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        ];
+        let positions: Vec<[f32; 3]> = corners_local
+            .iter()
+            .map(|&p| (rot * p).to_array())
+            .collect();
+        let n_wrcg = (rot * Vec3::Z).normalize();
+        let sec = P3dRenderSection {
+            node_name: "TiltedQuad".into(),
+            pma_path: None,
+            positions,
+            normals: vec![n_wrcg.to_array(); 4],
+            uv0: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        let mut lod = StaticMeshLodBuilder::new(1);
+        let mut lmin = [f32::INFINITY; 3];
+        let mut lmax = [f32::NEG_INFINITY; 3];
+        assert_eq!(
+            append_p3d_section_to_lod(&mut lod, &sec, &mut lmin, &mut lmax),
+            2
+        );
+        let built = lod.build();
+        let e_u_wrcg = (rot * Vec3::X).normalize();
+        let expected_ue_t = Vec3::new(e_u_wrcg.x, -e_u_wrcg.y, e_u_wrcg.z).normalize();
+        let expected_ue_n = Vec3::new(n_wrcg.x, -n_wrcg.y, n_wrcg.z).normalize();
+        let bogus_up_cross = Vec3::Z.cross(expected_ue_n).normalize();
+        for v in 0..4 {
+            let t = Vec3::new(
+                f32::from(built.tangents_x[v][0]) / 127.0,
+                f32::from(built.tangents_x[v][1]) / 127.0,
+                f32::from(built.tangents_x[v][2]) / 127.0,
+            )
+            .normalize();
+            assert!(
+                t.dot(expected_ue_t) > 0.99,
+                "vertex {v} tangent {t:?} must align with dp/du {expected_ue_t:?}"
+            );
+            assert!(
+                t.dot(bogus_up_cross).abs() < 0.95,
+                "vertex {v} tangent {t:?} collapsed to bogus up.cross(n) {bogus_up_cross:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alpha_coverage_detects_cutouts_and_skips_rotor_blur_while_keeping_lines() {
+        let mut cutout_rgba = [0u8, 120, 40, 255].repeat(8);
+        cutout_rgba.extend_from_slice(&[0u8, 0, 0, 0].repeat(8));
+        let cutout = AlphaCoverageStats::from_rgba(&cutout_rgba);
+        assert!(cutout.has_meaningful_cutout());
+        assert!(!cutout.is_zero_opaque_blur());
+
+        let zero_op = AlphaCoverageStats::from_rgba(&[0u8, 0, 0, 24].repeat(16));
+        assert!(zero_op.is_zero_opaque_blur());
+        let rotor_mat = ExtractedPbrMaterial {
+            source_path: "WIN32/HELI/PALE_ROTATE.PMA".into(),
+            shader: "GENERIC.PFX".into(),
+            class: WrcgMaterialClass::PropOpaque,
+            diffuse_map: Some("PAL_ROTATION_DIFF.PTX".into()),
+            normal_map: None,
+            ior_map: None,
+            emissive_map: None,
+            alpha_map: None,
+            tint_rgba: [1.0; 4],
+            uv_tiling: [1.0; 4],
+            alpha_tested: false,
+            two_sided: false,
+            has_blend: true,
+            blend_bytes: vec![4, 1, 5, 0, 0],
+            normal_space: PmaNormalSpace::Tangent,
+        };
+        assert!(should_skip_translucent_blur_section(
+            &rotor_mat,
+            Some(zero_op)
+        ));
+
+        // Semi-translucent painted road line (`o85 = 0.45, s200 = 0.004`) must NOT be skipped.
+        let line_stats = AlphaCoverageStats {
+            transparent: 0.55,
+            opaque: 0.45,
+            solid: 0.004,
+        };
+        let line_mat = ExtractedPbrMaterial {
+            source_path: "WIN32/ROADS/SOLID.PMA".into(),
+            diffuse_map: Some("LINES_GENERIC_CLEAN_DIFF.PTX".into()),
+            ..rotor_mat
+        };
+        assert!(!should_skip_translucent_blur_section(
+            &line_mat,
+            Some(line_stats)
+        ));
+    }
+
+    #[test]
+    fn decal_subrect_crop_and_depth_clamp_and_dirt_track_detection() {
+        assert!(!has_decal_uv_subrect([0.0, 0.0], [1.0, 1.0]));
+        assert!(has_decal_uv_subrect([0.25, 0.0], [0.5, 0.5]));
+        // 4x4 atlas: red top-left, green top-right, blue bottom-left, white bottom-right.
+        let mut atlas = vec![0u8; 8 * 8 * 4];
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let off = (y * 8 + x) * 4;
+                let px = match (x >= 4, y >= 4) {
+                    (false, false) => [255, 0, 0, 255],
+                    (true, false) => [0, 255, 0, 255],
+                    (false, true) => [0, 0, 255, 128],
+                    (true, true) => [255, 255, 255, 255],
+                };
+                atlas[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        let (cw, ch, cropped) =
+            crop_and_resize_rgba(&atlas, 8, 8, [0.5, 0.0], [1.0, 0.5]).expect("crop top-right");
+        assert_eq!((cw, ch), (4, 4));
+        assert!(
+            cropped
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px == &[0, 255, 0, 255])
+        );
+        let mips = build_bc3_mip_chain_from_rgba(&cropped, cw, ch).expect("bc3 mips");
+        assert_eq!(mips.len(), 3); // 4x4, 2x2, 1x1
+        assert!(is_dark_dirt_track_decal("MI_DirtDecal_DirtTracks"));
+        assert!(is_dark_dirt_track_decal("T_DE_GRAVEL_TIREPRINTS_01_01"));
+        assert!(is_dark_dirt_track_decal("MI_Gravel_Tire_Prints_02"));
+        assert!(is_dark_dirt_track_decal(
+            "DATA:/DECALS/GRAVEL_PUDDLE_DECALS_DRY_DIFF.PTX"
+        ));
+        assert!(is_dark_dirt_track_decal(
+            "DATA:/DECALS/T_DG_GRAVELPOTHOLE_ROUND_S_FINE_01_DIFF.PTX"
+        ));
+        assert!(is_dark_dirt_track_decal("MI_Gravel_Pothole_01"));
+        assert!(is_dark_dirt_track_decal("GRAVEL_PEBBLES_SURFACE_01"));
+        assert!(is_dark_dirt_track_decal(
+            "DATA:/DECALS/T_DE_GRAVEL_TURN_CLEAR_01_DIFF.PTX"
+        ));
+        assert!(!is_dark_dirt_track_decal("ASPHALT_PUDDLE_WET"));
+
+        // WRCG encodes atlas decal sub-rects in `.PMA` `TileUV` (`[su, sv, ou, ov]`) when `.PLM`
+        // keeps `Override UV = 0` (`[0,0]..[1,1]`).
+        let mk_decal =
+            |plm_min: [f32; 2], plm_max: [f32; 2], tile_uv: [f32; 4]| PlacedDecalInstance {
+                name: "test".into(),
+                world_transform: Mat4::IDENTITY,
+                material: ExtractedPbrMaterial {
+                    source_path: "WIN32/GRAPH/DECALS/ASPHALT/JAPAN_ROAD_CAUTION.PMA".into(),
+                    shader: "GENERIC.PFX".into(),
+                    class: WrcgMaterialClass::Decal,
+                    diffuse_map: Some("DATA:/DECALS/ATLAS.PTX".into()),
+                    normal_map: None,
+                    ior_map: None,
+                    emissive_map: None,
+                    alpha_map: None,
+                    tint_rgba: [1.0; 4],
+                    uv_tiling: tile_uv,
+                    alpha_tested: false,
+                    two_sided: false,
+                    has_blend: true,
+                    blend_bytes: Vec::new(),
+                    normal_space: PmaNormalSpace::Tangent,
+                },
+                opacity: 1.0,
+                sort_priority: 0,
+                uv_min: plm_min,
+                uv_max: plm_max,
+                tint_rgba: [1.0; 4],
+                max_visible_distance: None,
+                is_puddle: false,
+            };
+        assert_eq!(
+            effective_decal_uv_rect(&mk_decal(
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [0.17, 0.282, 0.502, 0.054]
+            )),
+            Some(([0.502, 0.054], [0.502 + 0.17, 0.054 + 0.282]))
+        );
+        assert_eq!(
+            effective_decal_uv_rect(&mk_decal([0.0, 0.0], [1.0, 1.0], [0.5, 0.5, 0.5, 0.0])),
+            Some(([0.5, 0.0], [1.0, 0.5]))
+        );
+        assert_eq!(
+            effective_decal_uv_rect(&mk_decal(
+                [0.25, 0.0],
+                [0.5, 0.5],
+                [0.17, 0.282, 0.502, 0.054]
+            )),
+            Some(([0.25, 0.0], [0.5, 0.5]))
+        );
+        assert_eq!(
+            effective_decal_uv_rect(&mk_decal([0.0, 0.0], [1.0, 1.0], [1.0, 1.0, 0.0, 0.0])),
+            None
+        );
+        assert_eq!(
+            effective_decal_uv_rect(&mk_decal([0.0, 0.0], [1.0, 1.0], [1.0, 1.0, 1.0, 1.0])),
+            None
+        );
+    }
+
+    #[test]
+    fn bananaplant_leaves_without_alpha_test_route_to_foliage_two_sided_when_cutout() {
+        let banana_leaves = ExtractedPbrMaterial {
+            source_path: "WIN32/GRAPH/PROPS/CITY_ITEMS/FLOWER_POTS/PMA/LEAVES.PMA".into(),
+            shader: "DATA:/ENGINE/EFFECTS/SURFACES/PBR/GENERIC.PFX".into(),
+            class: WrcgMaterialClass::PropOpaque,
+            diffuse_map: Some(
+                "DATA:/GRAPH/PROPS/CITY_ITEMS/FLOWER_POTS/TEXTURES/ATLAS_BANANAPLANT_01_DIFF.PTX"
+                    .into(),
+            ),
+            normal_map: None,
+            ior_map: None,
+            emissive_map: None,
+            alpha_map: None,
+            tint_rgba: [1.0; 4],
+            uv_tiling: [1.0; 4],
+            alpha_tested: false,
+            two_sided: false,
+            has_blend: false,
+            blend_bytes: Vec::new(),
+            normal_space: PmaNormalSpace::Tangent,
+        };
+        let cutout = AlphaCoverageStats {
+            transparent: 0.316,
+            opaque: 0.683,
+            solid: 0.650,
+        };
+        let solid = AlphaCoverageStats {
+            transparent: 0.0,
+            opaque: 1.0,
+            solid: 1.0,
+        };
+        assert_eq!(
+            classify_native_flora_material_archetype_with_alpha(&banana_leaves, Some(cutout)),
+            DonorArchetype::FoliageTwoSided
+        );
+        assert_eq!(
+            classify_native_flora_material_archetype_with_alpha(&banana_leaves, Some(solid)),
+            DonorArchetype::Opaque
+        );
+        let bark = ExtractedPbrMaterial {
+            source_path: "WIN32/GRAPH/PROPS/CITY_ITEMS/FLOWER_POTS/PMA/TRUNK.PMA".into(),
+            diffuse_map: Some("BANANASTALK_DIFF.PTX".into()),
+            ..banana_leaves
+        };
+        assert_eq!(
+            classify_native_flora_material_archetype_with_alpha(&bark, Some(solid)),
+            DonorArchetype::Opaque
+        );
+    }
+
+    #[test]
+    fn donor_pool_discovers_foliage_two_sided_and_glass_donors_from_repo() {
+        let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3) else {
+            panic!("expected repo root three levels above acr-builder");
+        };
+        let pool = DonorClonerPool::open(repo_root);
+        assert!(
+            pool.has_foliage_two_sided(),
+            "expected MI_Olivetree01OliveleafMat in work/acr/acr07-donors"
+        );
+        assert!(
+            pool.has_glass(),
+            "expected MI_MonBolHotelAGlass or MI_LightPoleBGlass in work/acr/acr07-donors"
+        );
+    }
+
+    #[test]
+    fn alpha_tested_plant_hedge_routes_to_foliage_two_sided_and_drops_bare_core_lod() {
+        let bush_cards = ExtractedPbrMaterial {
+            source_path: "WIN32/GRAPH/PROPS/VEG/PMA/BUSH_VEGETABLE_01_TRANSPARENT.PMA".into(),
+            shader: "VEGETATION".into(),
+            class: WrcgMaterialClass::Foliage,
+            diffuse_map: Some("BUSH_VEGETABLE_01_TRANSPARENT_DIFF.PTX".into()),
+            alpha_map: None,
+            normal_map: Some("BUSH_VEGETABLE_01_NRM.PTX".into()),
+            ior_map: None,
+            emissive_map: None,
+            tint_rgba: [1.0; 4],
+            uv_tiling: [1.0; 4],
+            alpha_tested: true,
+            two_sided: true,
+            has_blend: false,
+            blend_bytes: Vec::new(),
+            normal_space: PmaNormalSpace::Tangent,
+        };
+        assert_eq!(
+            classify_prop_section_archetype_override(&bush_cards, None),
+            Some(DonorArchetype::FoliageTwoSided)
+        );
+        let fence = ExtractedPbrMaterial {
+            source_path: "WIN32/GRAPH/PROPS/FENCES/CHAINLINK_NET.PMA".into(),
+            shader: "STANDARD".into(),
+            class: WrcgMaterialClass::PropMaskedTwoSided,
+            diffuse_map: Some("CHAINLINK_NET_DIFF.PTX".into()),
+            normal_map: None,
+            ..bush_cards
+        };
+        assert_eq!(classify_prop_section_archetype_override(&fence, None), None);
+
+        // Hedge with solid core (mat=0) + 752 leaf-card tris (mat=1):
+        assert!(!should_keep_foliage_extra_lod(true, 752, 0));
+        assert!(!should_keep_foliage_extra_lod(true, 752, 375));
+        assert!(should_keep_foliage_extra_lod(true, 752, 376));
+        assert!(should_keep_foliage_extra_lod(false, 752, 200));
+        assert!(should_keep_foliage_extra_lod(true, 0, 0));
+    }
+
+    #[test]
+    fn static_curb_exclusion_snowbank_shadow_flag_and_high_poly_lod_threshold() {
+        let curb_mesh = synthetic_prop_mesh_info([-0.5, -0.15, -0.01], [0.5, 0.15, 0.10], 0.5);
+        assert!(is_static_curb_block_prop(
+            "CURB_01",
+            "DATA:/PROPS/CURB_CEMENT_01_MIDDLE_01.PSI"
+        ));
+        assert!(is_static_curb_block_prop(
+            "BORDER",
+            "DATA:/PROPS/CONCRETE_BORDER.PSI"
+        ));
+        assert!(
+            build_prop_obstacle_obb(
+                &curb_mesh,
+                Mat4::IDENTITY,
+                0.0,
+                "DATA:/PROPS/CURB_CEMENT_01_MIDDLE_01.PSI",
+                "CURB_01"
+            )
+            .is_none()
+        );
+        assert!(
+            build_prop_obstacle_obb(
+                &curb_mesh,
+                Mat4::IDENTITY,
+                0.0,
+                "DATA:/PROPS/CONCRETE_BORDER.PSI",
+                "BORDER"
+            )
+            .is_none()
+        );
+
+        for (node, psi) in [
+            ("SNOW_01", "DATA:/PROPS/SNOWBLOCK_05.PSI"),
+            ("EMB_01", "DATA:/PROPS/SNOW_EMBARKMENT_05.PSI"),
+            ("EMB_02", "DATA:/PROPS/SNOW_EMBANKMENT_04.PSI"),
+            ("BANK", "DATA:/PROPS/SNOW_BANK_01.PSI"),
+            ("DRIFT", "DATA:/PROPS/SNOWDRIFT_02.PSI"),
+        ] {
+            assert!(is_snowbank_prop(node, psi), "{psi} must match snowbank");
+        }
+        assert!(!is_snowbank_prop("ROCK_01", "DATA:/PROPS/SNOW_ROCK_01.PSI"));
+        // Selective snowbank shadows: mega-poly (> 4k tris) disable shadows, smaller banks keep them.
+        assert!(should_disable_snowbank_shadow(
+            "SNOW_01",
+            "DATA:/PROPS/SNOWBLOCK_05.PSI",
+            14_091
+        ));
+        assert!(should_disable_snowbank_shadow(
+            "EMB_01",
+            "DATA:/PROPS/SNOW_EMBARKMENT_05.PSI",
+            8_207
+        ));
+        assert!(should_disable_snowbank_shadow(
+            "EMB_02",
+            "DATA:/PROPS/SNOW_EMBANKMENT_04.PSI",
+            10_123
+        ));
+        assert!(!should_disable_snowbank_shadow(
+            "SNOW_04",
+            "DATA:/PROPS/SNOWBLOCK_04.PSI",
+            1_411
+        ));
+        assert!(!should_disable_snowbank_shadow(
+            "SNOW_02",
+            "DATA:/PROPS/SNOWBLOCK_02_BLUE.PSI",
+            3_510
+        ));
+        assert!(!should_disable_snowbank_shadow(
+            "SNOW_02",
+            "DATA:/PROPS/SNOWBLOCK_02_BLUE.PSI",
+            4_000
+        ));
+        assert!(!should_disable_snowbank_shadow(
+            "ROCK_01",
+            "DATA:/PROPS/SNOW_ROCK_01.PSI",
+            15_000
+        ));
+
+        assert!(should_use_aggressive_lod_screen_sizes(14_091, 2_439));
+        assert!(should_use_aggressive_lod_screen_sizes(4_000, 50));
+        assert!(!should_use_aggressive_lod_screen_sizes(3_999, 500));
+        assert!(!should_use_aggressive_lod_screen_sizes(14_091, 49));
+    }
+
+    #[test]
+    fn decal_tint_override_and_dry_puddle_orm_contract() {
+        assert_eq!(
+            decal_material_tint_override([0.89, 0.58, 0.30, 1.0]),
+            Some([0.89, 0.58, 0.30, 1.0])
+        );
+        // 2x signed WRCG tint scales back up cleanly.
+        let signed =
+            decal_material_tint_override([0.445, 0.29, 0.15, 0.7]).expect("non-white signed tint");
+        assert!((signed[0] - 0.89).abs() < 1e-4);
+        assert!((signed[1] - 0.58).abs() < 1e-4);
+        assert!((signed[2] - 0.30).abs() < 1e-4);
+        assert_eq!(signed[3], 1.0);
+        // Neutral white and neutral 2x signed tints stay un-overridden.
+        assert_eq!(decal_material_tint_override([1.0, 1.0, 1.0, 1.0]), None);
+        assert_eq!(decal_material_tint_override([0.5, 0.5, 0.5, 1.0]), None);
+
+        let dry_px = puddle_orm_rgba_pixel(false);
+        assert!(dry_px[1] >= 180, "dry puddle must be matte: {dry_px:?}");
+        assert_eq!(dry_px[2], 0, "dry puddle must be dielectric");
+        let wet_px = puddle_orm_rgba_pixel(true);
+        assert!(wet_px[1] < 64, "wet puddle must stay glossy: {wet_px:?}");
+        assert_eq!(wet_px[2], 0, "wet puddle must be dielectric");
+
+        let dry_cfg: StageBuildConfig = serde_json::from_str(
+            r#"{"slug":"de_sss","name":"WrcgDe","wrcg_level":"SSS_DE_PANZERPLATTE","weather_row":"Alsace"}"#,
+        )
+        .expect("parse dry cfg");
+        let wet_cfg: StageBuildConfig = serde_json::from_str(
+            r#"{"slug":"gb_wet","name":"WrcgGbWet","wrcg_level":"GB_WALESGB","weather_distribution":"HeavyRain"}"#,
+        )
+        .expect("parse wet cfg");
+        assert!(!is_wet_stage(&dry_cfg));
+        assert!(is_wet_stage(&wet_cfg));
+
+        // Neutral dark gravel decal tint harmonizes toward warm ochre terrain chroma and lifts
+        // ultra-dark (<105 sRGB) diffuses without lifting neutral-bright (~108 sRGB) tireprints.
+        let mx_terrain = [0.305f32, 0.178, 0.082];
+        let tire_tint = gravel_decal_harmonized_tint(mx_terrain, Some(108.0)).expect("tire tint");
+        assert!(
+            tire_tint[0] > tire_tint[1] && tire_tint[1] > tire_tint[2],
+            "expected warm tint order: {tire_tint:?}"
+        );
+        let puddle_tint =
+            gravel_decal_harmonized_tint(mx_terrain, Some(88.0)).expect("puddle tint");
+        assert!(
+            puddle_tint[0] > tire_tint[0] * 1.2,
+            "expected ultra-dark decal lift: puddle={puddle_tint:?} vs tire={tire_tint:?}"
+        );
+        assert_eq!(
+            gravel_decal_harmonized_tint([0.0, 0.0, 0.0], Some(90.0)),
+            None
+        );
+
+        // Road-line decals must sort strictly above pothole decals even if WRCG authors higher
+        // priority on the pothole.
+        let mk_sort_decal = |path: &str, sort_priority: i32| PlacedDecalInstance {
+            name: "sort_test".into(),
+            world_transform: Mat4::IDENTITY,
+            material: ExtractedPbrMaterial {
+                source_path: path.into(),
+                shader: "DECAL".into(),
+                class: WrcgMaterialClass::Decal,
+                diffuse_map: None,
+                normal_map: None,
+                ior_map: None,
+                emissive_map: None,
+                alpha_map: None,
+                tint_rgba: [1.0; 4],
+                uv_tiling: [1.0; 4],
+                alpha_tested: false,
+                two_sided: false,
+                has_blend: false,
+                blend_bytes: Vec::new(),
+                normal_space: PmaNormalSpace::Tangent,
+            },
+            opacity: 1.0,
+            sort_priority,
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            tint_rgba: [1.0; 4],
+            max_visible_distance: None,
+            is_puddle: false,
+        };
+        assert!(
+            effective_decal_sort_order(&mk_sort_decal("TARMAC_LINES_SOLID.PMA", 0))
+                > effective_decal_sort_order(&mk_sort_decal("TARMAC_DECAL_POTHOLE_08.PMA", 12))
+        );
+    }
+
+    #[test]
+    fn dark_gravel_plm_neutral_darkening_tints_harmonize_while_colored_stay_put() {
+        let mx_terrain = [0.305f32, 0.178, 0.082];
+        // Dark gravel decals authored with WRCG `.PLM` neutral/dusty darkening tints
+        // (`[0.596..0.758]`) must harmonize instead of bypassing `gravel_decal_harmonized_tint`.
+        let tireprint_harm =
+            resolve_decal_material_tint([0.596, 0.569, 0.537, 1.0], true, Some(mx_terrain), || {
+                Some(108.4)
+            })
+            .expect("neutral dark tireprint tint harmonized");
+        assert!(
+            tireprint_harm[0] > tireprint_harm[1]
+                && tireprint_harm[1] > tireprint_harm[2]
+                && tireprint_harm[0] > 1.0,
+            "expected warm lifted gravel tireprint tint, got {tireprint_harm:?}"
+        );
+        let pothole_harm =
+            resolve_decal_material_tint([0.631, 0.584, 0.557, 1.0], true, Some(mx_terrain), || {
+                Some(88.0)
+            })
+            .expect("neutral dark pothole tint harmonized");
+        assert!(
+            pothole_harm[0] > tireprint_harm[0] * 1.2,
+            "expected dark pothole lift above tireprint: {pothole_harm:?} vs {tireprint_harm:?}"
+        );
+        let turn_harm =
+            resolve_decal_material_tint([0.758, 0.684, 0.610, 1.0], true, Some(mx_terrain), || {
+                Some(108.0)
+            })
+            .expect("dusty neutral gravel turn tint harmonized");
+        assert!((turn_harm[0] - tireprint_harm[0]).abs() < 1e-4);
+        assert!(!is_neutral_darkening_decal_tint([0.89, 0.25, 0.18, 1.0]));
+        assert!(!is_neutral_darkening_decal_tint([0.18, 0.42, 0.90, 1.0]));
+        assert!(!is_neutral_darkening_decal_tint([0.95, 0.84, 0.15, 1.0]));
+        // Genuinely colored painted decals keep their authored tint even if flagged dark gravel.
+        for colored in [
+            [0.89, 0.25, 0.18, 1.0],
+            [0.18, 0.42, 0.90, 1.0],
+            [0.95, 0.84, 0.15, 1.0],
+        ] {
+            assert_eq!(
+                resolve_decal_material_tint(colored, true, Some(mx_terrain), || Some(90.0)),
+                Some(colored),
+                "colored painted decal must preserve its tint"
+            );
+        }
+    }
+
+    #[test]
+    fn thin_decal_clamp_and_opaque_hedge_matte_contract() {
+        // Thin sloped road decal lifts half-depth from 11.5 cm up to 16.0 cm (still <= 20 cm cap).
+        let thin_decal = PlacedDecalInstance {
+            name: "ThinRoadDecal".into(),
+            world_transform: Mat4::from_scale_rotation_translation(
+                Vec3::new(4.0, 6.0, 0.23),
+                Quat::IDENTITY,
+                Vec3::ZERO,
+            ),
+            material: ExtractedPbrMaterial {
+                source_path: "DECAL.PMA".into(),
+                shader: "DECAL".into(),
+                class: WrcgMaterialClass::Decal,
+                diffuse_map: Some("DECAL_DIFF.PTX".into()),
+                normal_map: None,
+                ior_map: None,
+                emissive_map: None,
+                alpha_map: None,
+                tint_rgba: [0.89, 0.58, 0.30, 1.0],
+                uv_tiling: [1.0; 4],
+                alpha_tested: false,
+                two_sided: false,
+                has_blend: false,
+                blend_bytes: Vec::new(),
+                normal_space: PmaNormalSpace::Tangent,
+            },
+            opacity: 1.0,
+            sort_priority: 128,
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            tint_rgba: [0.89, 0.58, 0.30, 1.0],
+            max_visible_distance: Some(150.0),
+            is_puddle: false,
+        };
+        let thin_spec = build_decal_actor_spec(
+            0,
+            &thin_decal,
+            "/Game/Test/MI_Decal".into(),
+            "MI_Decal".into(),
+            [0.0; 3],
+        );
+        let thin_sz = thin_spec.decal_size_cm.expect("decal_size_cm");
+        assert!((thin_sz[0] - 16.0).abs() < 1e-3, "got {thin_sz:?}");
+        assert_eq!(
+            thin_spec.decal_color, None,
+            "baked RGB tint with opaque alpha must not duplicate RGB on DecalColor"
+        );
+        let mut tinted_alpha_decal = thin_decal.clone();
+        tinted_alpha_decal.tint_rgba = [0.89, 0.58, 0.30, 0.8];
+        tinted_alpha_decal.opacity = 0.5;
+        let tinted_alpha_spec = build_decal_actor_spec(
+            1,
+            &tinted_alpha_decal,
+            "/Game/Test/MI_Decal".into(),
+            "MI_Decal".into(),
+            [0.0; 3],
+        );
+        let c = tinted_alpha_spec.decal_color.expect("alpha preserved");
+        assert_eq!([c[0], c[1], c[2]], [1.0, 1.0, 1.0]);
+        assert!((c[3] - 0.4).abs() < 1e-5, "got {c:?}");
+
+        let hedge_solid = ExtractedPbrMaterial {
+            source_path: "WIN32/GRAPH/PROPS/VEG/PMA/BUSH_MOUND_01.PMA".into(),
+            shader: "STANDARD".into(),
+            class: WrcgMaterialClass::PropOpaque,
+            diffuse_map: Some("BUSH_MOUND_01_DIFF.PTX".into()),
+            alpha_map: None,
+            normal_map: None,
+            ior_map: Some("BUSH_MOUND_01_IOR.PTX".into()),
+            emissive_map: None,
+            tint_rgba: [1.0; 4],
+            uv_tiling: [1.0; 4],
+            alpha_tested: false,
+            two_sided: false,
+            has_blend: false,
+            blend_bytes: Vec::new(),
+            normal_space: PmaNormalSpace::Tangent,
+        };
+        assert!(is_opaque_bush_or_hedge_material(&hedge_solid, None));
+        assert!(!is_opaque_bush_or_hedge_material(
+            &hedge_solid,
+            Some(DonorArchetype::FoliageTwoSided)
+        ));
+        let hedge_cards = ExtractedPbrMaterial {
+            alpha_tested: true,
+            ..hedge_solid
+        };
+        assert!(!is_opaque_bush_or_hedge_material(&hedge_cards, None));
+    }
+
+    #[test]
+    fn speedtree_ao_and_water_donor_roundtrip() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("workspace root");
+        let pool = DonorClonerPool::open(root);
+        let tmp = std::env::temp_dir().join("acr_builder_speedtree_ao_water_test");
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        let mut cache = PbrMaterialCache::new(
+            &pool,
+            tmp.clone(),
+            "/Game/Environments/Test/Materials".to_string(),
+        );
+        if pool.has_foliage_two_sided() {
+            let (_, obj) = cache
+                .get_or_cook(&CachedMaterialSpec {
+                    archetype: DonorArchetype::FoliageTwoSided,
+                    name_hint: "ACACIA_LEAVES",
+                    prefix: "MI_TestFol",
+                    diffuse: Some(("/Game/Test/T_Acacia", "T_Acacia")),
+                    normal: None,
+                    orm: None,
+                    emissive: None,
+                    emissive_color: None,
+                    tint_rgba: None,
+                    uv_tiling: None,
+                })
+                .expect("cook foliage MIC")
+                .expect("foliage MIC pair");
+            let rt = MaterialInstanceCloner::open_donor(&tmp.join(format!("{obj}.uasset")))
+                .expect("reparse foliage MIC");
+            let params = rt.inspect_parameters();
+            let ao_min = match params.get("AO Min") {
+                Some(ue_asset::material::MaterialParamValue::Scalar { value, .. }) => *value,
+                other => panic!("missing AO Min: {other:?}"),
+            };
+            let ao_max = match params.get("AO Max") {
+                Some(ue_asset::material::MaterialParamValue::Scalar { value, .. }) => *value,
+                other => panic!("missing AO Max: {other:?}"),
+            };
+            assert!((ao_min - 0.58).abs() < 1e-4, "got AO Min {ao_min}");
+            assert!((ao_max - 1.0).abs() < 1e-4, "got AO Max {ao_max}");
+            let ao_pow_pre = match params.get("AO Pow Pre") {
+                Some(ue_asset::material::MaterialParamValue::Scalar { value, .. }) => *value,
+                other => panic!("missing AO Pow Pre: {other:?}"),
+            };
+            assert!(
+                (ao_pow_pre - 1.10).abs() < 1e-4,
+                "got AO Pow Pre {ao_pow_pre}"
+            );
+        }
+        let water_out = tmp.join("MI_TestWater.uasset");
+        let water_req =
+            WaterSurfaceCloneRequest::natural_river("/Game/Test/MI_TestWater", "MI_TestWater");
+        if pool
+            .clone_water_surface_and_write(&water_req, &water_out)
+            .expect("clone water surface")
+        {
+            let rt = MaterialInstanceCloner::open_donor(&water_out).expect("reparse water MIC");
+            assert!(rt.is_water_master());
+            let params = rt.inspect_parameters();
+            if let Some(ue_asset::material::MaterialParamValue::Vector { value, .. }) =
+                params.get("WaterColor")
+            {
+                assert!(
+                    value[1] >= value[2],
+                    "river tint must not be cyan: {value:?}"
+                );
+            }
+        }
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+    }
+
+    fn sample_house_mesh_and_mats() -> (
+        CookedPropMeshInfo,
+        (String, String),
+        (String, String),
+        wrcg_formats::stage_extract::PlacedPropInstance,
+    ) {
+        let trim_mat = ExtractedPbrMaterial {
+            source_path: "MX_HOUSE_ASSET_01.PMA".to_string(),
+            shader: "GENERIC.PFX".to_string(),
+            class: WrcgMaterialClass::PropOpaque,
+            diffuse_map: Some("T_MX_HOUSE_ASSET_01_DIFF.PTX".to_string()),
+            alpha_map: None,
+            normal_map: None,
+            ior_map: None,
+            emissive_map: None,
+            tint_rgba: [1.0; 4],
+            uv_tiling: [1.0; 4],
+            alpha_tested: false,
+            two_sided: false,
+            has_blend: false,
+            blend_bytes: Vec::new(),
+            normal_space: PmaNormalSpace::Tangent,
+        };
+        let wall_mat = ExtractedPbrMaterial {
+            source_path: "MX_HOUSE_WALL_01.PMA".to_string(),
+            shader: "GENERICTINTEDINSTANCE.PFX".to_string(),
+            diffuse_map: Some("T_MX_HOUSE_WALL_01_DIFF.PTX".to_string()),
+            ..trim_mat.clone()
+        };
+        let trim_pair = (
+            "/Game/Environments/Test/Props/Materials/MI_MxProp_MX_HOUSE_ASSET_01".to_string(),
+            "MI_MxProp_MX_HOUSE_ASSET_01".to_string(),
+        );
+        let wall_pair = (
+            "/Game/Environments/Test/Props/Materials/MI_MxProp_MX_HOUSE_WALL_01".to_string(),
+            "MI_MxProp_MX_HOUSE_WALL_01".to_string(),
+        );
+        let mut merged_slot = CookedPropMaterialSlot {
+            material_object_path: wall_pair.clone(),
+            is_tinted_instance: false,
+            base_material: Some(trim_mat.clone()),
+        };
+        record_prop_slot_material(&mut merged_slot, Some(&wall_mat));
+        assert!(merged_slot.is_tinted_instance);
+
+        let mut house_mesh = synthetic_prop_mesh_info([0.0; 3], [5.0; 3], 1.0);
+        house_mesh.material_slots = vec![
+            CookedPropMaterialSlot {
+                material_object_path: trim_pair.clone(),
+                is_tinted_instance: false,
+                base_material: Some(trim_mat),
+            },
+            merged_slot,
+        ];
+        let inst = wrcg_formats::stage_extract::PlacedPropInstance {
+            node_id: 1,
+            node_name: "House_02".to_string(),
+            psi_path: "MX_HOUSE_01_03_CONCRETE.PSI".to_string(),
+            p3d_path: None,
+            world_transform: Mat4::IDENTITY,
+            materials: Vec::new(),
+            simple_colliders: Vec::new(),
+            has_triangle_mesh_collider: false,
+            max_visible_distance: None,
+            is_static_baked: true,
+            custom_color: Some([0.5725, 0.9686, 0.6706, 1.0]),
+            is_water: false,
+        };
+        (house_mesh, trim_pair, wall_pair, inst)
+    }
+
+    #[test]
+    fn multislot_tinted_house_preserves_trim_and_linearizes_wall() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("workspace root");
+        let pool = DonorClonerPool::open(root);
+        let tmp = std::env::temp_dir().join("acr_builder_multislot_tint_test");
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+        let mat_dir = tmp.join("Props").join("Materials");
+        fs::create_dir_all(&mat_dir).expect("create mat dir");
+        let mut cache = PbrMaterialCache::new(
+            &pool,
+            mat_dir.clone(),
+            "/Game/Environments/Test/Props/Materials".to_string(),
+        );
+        let (house_mesh, trim_pair, wall_pair, inst) = sample_house_mesh_and_mats();
+        let tex_lookup = CookedTextureLookup::default();
+        let ctx = PropMaterialOverrideCtx {
+            water_prefix: "MI_TestWater",
+            tint_prefix: "MI_TestPropTint",
+            tex_lookup: &tex_lookup,
+            is_snow_stage: true,
+            frozen_water_material: None,
+        };
+        if pool.has_any() {
+            let mut ov = Vec::new();
+            apply_prop_actor_material_override(
+                &mut ov,
+                &inst,
+                &house_mesh,
+                "House",
+                &ctx,
+                &mut cache,
+            )
+            .expect("apply multislot tint");
+            assert_eq!(ov.len(), 2);
+            assert_eq!(ov[0], trim_pair);
+            assert_ne!(ov[1], wall_pair);
+            let rt =
+                MaterialInstanceCloner::open_donor(&mat_dir.join(format!("{}.uasset", ov[1].1)))
+                    .expect("reparse tinted wall MIC");
+            match rt.inspect_parameters().get("Simple_BaseColorTintMultiply") {
+                Some(ue_asset::material::MaterialParamValue::Vector { value, .. }) => {
+                    assert!((value[0] - srgb_to_linear(0.5725)).abs() < 1e-4);
+                    assert!((value[1] - srgb_to_linear(0.9686)).abs() < 1e-4);
+                    assert!((value[2] - srgb_to_linear(0.6706)).abs() < 1e-4);
+                }
+                other => panic!("missing Simple_BaseColorTintMultiply: {other:?}"),
+            }
+            let mut single = synthetic_prop_mesh_info([0.0; 3], [2.0; 3], 1.0);
+            single.material_slots = vec![house_mesh.material_slots[1].clone()];
+            let mut single_ov = Vec::new();
+            apply_prop_actor_material_override(
+                &mut single_ov,
+                &inst,
+                &single,
+                "Tent",
+                &ctx,
+                &mut cache,
+            )
+            .expect("apply single slot tint");
+            assert_eq!(single_ov.len(), 1);
+            assert_ne!(single_ov[0], wall_pair);
+
+            let mut untinted = synthetic_prop_mesh_info([0.0; 3], [2.0; 3], 1.0);
+            untinted.material_slots = vec![house_mesh.material_slots[0].clone()];
+            let mut untinted_ov = Vec::new();
+            apply_prop_actor_material_override(
+                &mut untinted_ov,
+                &inst,
+                &untinted,
+                "Untinted",
+                &ctx,
+                &mut cache,
+            )
+            .expect("untinted prop");
+            assert_eq!(untinted_ov, [] as [(String, String); 0]);
+        }
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+    }
+
+    #[test]
+    fn snow_water_prop_cooks_frozen_lake_mic() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("workspace root");
+        let pool = DonorClonerPool::open(root);
+        let tmp = std::env::temp_dir().join("acr_builder_frozen_lake_water_test");
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+        let mat_dir = tmp.join("Props").join("Materials");
+        fs::create_dir_all(&mat_dir).expect("create mat dir");
+        let mut cache = PbrMaterialCache::new(
+            &pool,
+            mat_dir.clone(),
+            "/Game/Environments/Test/Props/Materials".to_string(),
+        );
+        let (house_mesh, _, _, mut inst) = sample_house_mesh_and_mats();
+        let tex_lookup = CookedTextureLookup::default();
+        let frozen_pair =
+            cook_frozen_lake_prop_material(&pool, &tmp, "/Game/Environments/Test", "TestSnow")
+                .expect("cook frozen lake");
+        let ctx = PropMaterialOverrideCtx {
+            water_prefix: "MI_TestWater",
+            tint_prefix: "MI_TestPropTint",
+            tex_lookup: &tex_lookup,
+            is_snow_stage: true,
+            frozen_water_material: frozen_pair.as_ref(),
+        };
+        if pool.has_any() {
+            let frozen = frozen_pair.as_ref().expect("frozen lake MIC");
+            let f_rt =
+                MaterialInstanceCloner::open_donor(&mat_dir.join(format!("{}.uasset", frozen.1)))
+                    .expect("reparse frozen lake MIC");
+            assert!(!f_rt.is_water_master());
+            let f_params = f_rt.inspect_parameters();
+            match f_params.get("Specular") {
+                Some(ue_asset::material::MaterialParamValue::Scalar { value, .. }) => {
+                    assert!((*value - FROZEN_LAKE_SPECULAR).abs() < 1e-4);
+                }
+                other => panic!("missing Specular on frozen lake MIC: {other:?}"),
+            }
+            assert!(matches!(
+                f_params.get("Simple_Normal_Texture_Global"),
+                Some(ue_asset::material::MaterialParamValue::Texture { object_name, .. })
+                    if object_name == "T_TestSnowPropFrozenLakeN"
+            ));
+            for (name, param) in &f_params {
+                if let ue_asset::material::MaterialParamValue::Texture { object_name, .. } = param {
+                    assert_ne!(
+                        object_name, "T_xgixbbt_2K_N",
+                        "donor detail normal leaked into {name}"
+                    );
+                }
+            }
+            inst.is_water = true;
+            let mut water_ov = Vec::new();
+            apply_prop_actor_material_override(
+                &mut water_ov,
+                &inst,
+                &house_mesh,
+                "Lake",
+                &ctx,
+                &mut cache,
+            )
+            .expect("apply frozen water override");
+            assert_eq!(water_ov, vec![frozen.clone(), frozen.clone()]);
+        }
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+    }
+}

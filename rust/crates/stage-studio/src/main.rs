@@ -1,9 +1,11 @@
 use acr_builder::{
-    BakedDataUexp, ExportOptions, check_installed, inspect_baked_uasset, repair_installed,
-    rollback_repair, run_stage_export,
+    BakedDataUexp, BinaryStageMenuEntry, DeployOptions, DeployStageSpec, ExportOptions,
+    ExportSummary, check_installed, deploy_stage_and_menu, inspect_baked_uasset,
+    read_binary_menu_tables, register_stage_in_binary_menu, repair_installed, rollback_repair,
+    run_stage_export, write_binary_menu_tables,
 };
 use anyhow::{Context, Result, bail};
-use stage_core::config::{PackConfig, StageBuildConfig, StageStatus};
+use stage_core::config::{StageBuildConfig, StageStatus};
 use stage_core::{
     InstallsConfig, MemoryBudget, WorkerBudget, find_game_installs, real_user_profile,
 };
@@ -70,11 +72,11 @@ COMMANDS:
     configure [--auto] [--wrcg <DIR>] [--acr <DIR>] [--profile <DIR>] [--workers <N>]
         Save local game paths to custom/installs.json (supports Steam auto-discovery)
     status
-        Show configured stages, installed/built status, pack selection, and worker budget
+        Show configured stages, installed/built status, and worker budget
     list [QUERY]
         List available stage build configs filtered by optional query
-    export <SLUG> [--workers <N>] [--install] [--keep-wrcg]
-        Run the native Rust stage build pipeline
+    export <SLUG> [--workers <N>] [--road-tile-res <512..4096>] [--install] [--keep-wrcg]
+        Run the native Rust stage build pipeline (road-tile resolution defaults to stage config or 4096)
     check-installed [--acr <DIR>] [--profile <DIR>] [--report <FILE>]
         Audit installed WRCG containers in ACR Saved/Paks (exit 0/2/3)
     repair-installed [--apply | --dry-run] [--acr <DIR>] [--profile <DIR>] [--report <FILE>]
@@ -114,9 +116,11 @@ fn run() -> Result<i32> {
 
     match cmd {
         "configure" => cmd_configure(&root, rest),
-        "status" | "pack" => cmd_status(&root),
+        "status" => cmd_status(&root),
         "list" => cmd_list(&root, rest),
         "export" => cmd_export(&root, rest),
+        "deploy" => cmd_deploy(&root, rest),
+        "build-menu" => cmd_build_menu(&root, rest),
         "check-installed" => cmd_maintenance(&root, rest, false, false),
         "repair-installed" => {
             let apply = rest.iter().any(|a| a == "--apply");
@@ -211,7 +215,6 @@ fn cmd_configure(root: &Path, args: &[String]) -> Result<i32> {
 
 fn cmd_status(root: &Path) -> Result<i32> {
     let configs = StageBuildConfig::load_all(root)?;
-    let pack = PackConfig::load(root)?;
     let installs = InstallsConfig::load(root).ok();
 
     let mem = MemoryBudget::query();
@@ -234,31 +237,27 @@ fn cmd_status(root: &Path) -> Result<i32> {
         BTreeMap::new()
     };
 
-    outln!(
-        "\n{:<16} {:<26} {:<10} {:<18} IN PACK",
-        "SLUG",
-        "STAGE",
-        "SURFACE",
-        "STATUS"
-    );
-    outln!("{}", "-".repeat(82));
+    outln!("\n{:<16} {:<26} {:<10} STATUS", "SLUG", "STAGE", "SURFACE");
+    outln!("{}", "-".repeat(73));
+    let mut built_summaries: Vec<ExportSummary> = Vec::new();
     for cfg in &configs {
         let inst = installed_map
             .get(&cfg.slug)
             .map(|s| *s == InstalledState::Installed);
-        let built = root
+        let summary_path = root
             .join("work")
             .join("acr")
             .join("rust-builds")
             .join(&cfg.slug)
-            .join("summary.json")
-            .is_file();
+            .join("summary.json");
+        let built = summary_path.is_file();
+        if built
+            && let Ok(raw) = std::fs::read_to_string(&summary_path)
+            && let Ok(summary) = serde_json::from_str::<ExportSummary>(&raw)
+        {
+            built_summaries.push(summary);
+        }
         let status = StageStatus::resolve(inst, built, true);
-        let in_pack = if pack.stages.contains(&cfg.slug) {
-            "yes"
-        } else {
-            "no"
-        };
         let stage_label = cfg
             .stage_name
             .as_deref()
@@ -266,15 +265,43 @@ fn cmd_status(root: &Path) -> Result<i32> {
             .unwrap_or(&cfg.name);
         let surface = cfg.acr_surface.as_deref().unwrap_or("-");
         outln!(
-            "{:<16} {:<26} {:<10} {:<18} {}",
+            "{:<16} {:<26} {:<10} {}",
             cfg.slug,
             stage_label,
             surface,
-            status.label(),
-            in_pack
+            status.label()
         );
     }
+    if !built_summaries.is_empty() {
+        outln!("\nACR 0.7 local build metrics:");
+        for summary in &built_summaries {
+            outln!("  {:<16} {}", summary.slug, format_acr07_metrics(summary));
+        }
+    }
     Ok(0)
+}
+
+fn format_acr07_metrics(s: &ExportSummary) -> String {
+    format!(
+        "WP cells={} | PBR ORM={} | SVT mips={} | Refl={} | SimpleColl={} | Grass={} ({}) | NearTree={} | FarTree={} | RVT={} | Crowds={} ({} spec, {} chair, {} smoke) | IoStore={} chunks ({} blks) | {:.2}s",
+        s.wp_cells,
+        s.pbr_orm_textures,
+        s.svt_mips,
+        s.reflection_captures,
+        s.simple_colliders,
+        s.grass_containers,
+        s.grass_hism_instances,
+        s.near_tree_hism_instances,
+        s.far_tree_hism_instances,
+        s.rvt_volumes,
+        s.crowd_spawners,
+        s.crowd_spectators,
+        s.crowd_chair_props,
+        s.crowd_smoke_props,
+        s.iostore_chunks,
+        s.iostore_blocks,
+        s.elapsed_secs,
+    )
 }
 
 fn cmd_list(root: &Path, args: &[String]) -> Result<i32> {
@@ -310,22 +337,41 @@ fn cmd_list(root: &Path, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+fn parse_road_tile_res_override(args: &[String]) -> Result<Option<u32>> {
+    let Some(raw) = flag_value(args, "--road-tile-res") else {
+        return Ok(None);
+    };
+    let parsed: u32 = raw
+        .parse()
+        .with_context(|| format!("--road-tile-res expects a positive integer, got '{raw}'"))?;
+    Ok(Some(parsed))
+}
+
 fn cmd_export(root: &Path, args: &[String]) -> Result<i32> {
     let slug = args
         .iter()
         .find(|a| !a.starts_with('-'))
         .cloned()
-        .context("Usage: stage-studio export <SLUG> [--workers N] [--install] [--keep-wrcg]")?;
+        .context(
+            "Usage: stage-studio export <SLUG> [--workers N] [--road-tile-res N] [--install] [--keep-wrcg]",
+        )?;
     let workers: usize = flag_value(args, "--workers")
         .and_then(|v| v.parse().ok())
         .unwrap_or(4);
+    let road_tile_resolution = parse_road_tile_res_override(args)?;
     let opts = ExportOptions {
         slug,
         workers,
         install: args.iter().any(|a| a == "--install"),
         keep_wrcg: args.iter().any(|a| a == "--keep-wrcg"),
+        road_tile_resolution,
     };
     let summary = run_stage_export(root, &opts)?;
+    eprintln!(
+        "ACR 0.7 build [{}]: {}",
+        summary.slug,
+        format_acr07_metrics(&summary)
+    );
     outln!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(0)
 }
@@ -572,4 +618,204 @@ fn cmd_verify_compat(root: &Path, args: &[String]) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+fn cmd_deploy(root: &Path, args: &[String]) -> Result<i32> {
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "--menu" | "--profile") {
+            i += 2;
+            continue;
+        }
+        if !args[i].starts_with('-') {
+            positional.push(args[i].clone());
+        }
+        i += 1;
+    }
+    if positional.len() < 2 {
+        bail!("Usage: stage-studio deploy <SLUG> <STAGE.utoc> [--menu <MENU.utoc>]");
+    }
+    let slug = positional[0].clone();
+    let stage_utoc_src = PathBuf::from(&positional[1]);
+    let menu_utoc_src = flag_value(args, "--menu").map(PathBuf::from);
+    let installs = InstallsConfig::load(root)
+        .context("Run `stage-studio configure --auto` before deploying")?;
+    let profile =
+        flag_value(args, "--profile").map_or_else(|| installs.resolved_profile(), PathBuf::from);
+
+    let report = deploy_stage_and_menu(
+        &DeployStageSpec {
+            slug,
+            stage_utoc_src,
+            menu_utoc_src,
+            baseline_menu_dir: None,
+            incoming_menu_dir: None,
+            active_track_rows: Vec::new(),
+        },
+        &DeployOptions {
+            tool_root: root.to_path_buf(),
+            acr_profile: profile,
+            acr_stock_paks: Some(installs.acr_stock_paks()),
+            usmap_path: Some(root.join("bin/acr_stage.usmap")),
+            wait_for_game_exit: true,
+        },
+    )?;
+    outln!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(0)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_register_spec(raw: &str) -> Result<BinaryStageMenuEntry> {
+    let parts: Vec<&str> = raw.split('|').collect();
+    if parts.len() != 7 {
+        bail!(
+            "Invalid --register '{raw}': expected stage|variant|display|location|tpl_track|tpl_variant|length_km"
+        );
+    }
+    let length_km: f32 = parts[6]
+        .parse()
+        .with_context(|| format!("Invalid length_km '{}'", parts[6]))?;
+    Ok(BinaryStageMenuEntry {
+        stage_name: parts[0].to_string(),
+        variant_name: parts[1].to_string(),
+        display_name: parts[2].to_string(),
+        location_row: parts[3].to_string(),
+        template_track_row: parts[4].to_string(),
+        template_variant_row: parts[5].to_string(),
+        length_km,
+    })
+}
+
+fn cmd_build_menu(root: &Path, args: &[String]) -> Result<i32> {
+    let baseline = PathBuf::from(
+        flag_value(args, "--baseline-legacy")
+            .context("Missing --baseline-legacy <DIR> (legacy root containing acr/Content)")?,
+    );
+    let out_utoc = PathBuf::from(flag_value(args, "--out").context("Missing --out <FILE.utoc>")?);
+
+    let mut entries = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--register" && i + 1 < args.len() {
+            entries.push(parse_register_spec(&args[i + 1])?);
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let out_parent = out_utoc
+        .parent()
+        .context("--out path must have a parent directory")?;
+    std::fs::create_dir_all(out_parent)?;
+    let staging = out_parent.join(".menu-staging");
+    if staging.is_dir() {
+        stage_core::remove_dir_retry(&staging)?;
+    }
+
+    for rel in [
+        "acr/Content/Data/Database/Main",
+        "acr/Content/Data/Gameplay/PhysicalMaterials",
+        "acr/Content/Data/UITextures/Tracks",
+        "acr/Content/Environments/WrcgShared",
+    ] {
+        copy_dir_recursive(&baseline.join(rel), &staging.join(rel))?;
+    }
+
+    let usmap = Usmap::open(&root.join("bin/acr_stage.usmap"))?;
+    let menu_dir = staging.join("acr/Content/Data/Database/Main");
+    let mut tables = read_binary_menu_tables(&menu_dir, &usmap)?;
+    for entry in &entries {
+        register_stage_in_binary_menu(&mut tables, entry)?;
+        eprintln!(
+            "[build-menu] registered {} ({}) under {}",
+            entry.stage_name, entry.display_name, entry.location_row
+        );
+    }
+    write_binary_menu_tables(&tables, &menu_dir, &usmap)?;
+
+    let retoc = root.join("bin/retoc/retoc.exe");
+    let raw_utoc = out_utoc.with_extension("raw.utoc");
+    let output = std::process::Command::new(&retoc)
+        .args(["to-zen", "--version", "UE5_6"])
+        .arg(&staging)
+        .arg(&raw_utoc)
+        .output()
+        .with_context(|| format!("Failed to invoke {}", retoc.display()))?;
+    if !output.status.success() {
+        bail!(
+            "retoc to-zen menu pack failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let report = compress_container(&raw_utoc, &out_utoc, 6)?;
+    let raw_pak = raw_utoc.with_extension("pak");
+    if raw_pak.is_file() {
+        std::fs::rename(&raw_pak, out_utoc.with_extension("pak"))?;
+    }
+    for ext in ["utoc", "ucas", "pak"] {
+        let p = raw_utoc.with_extension(ext);
+        if p.is_file() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    let _ = stage_core::remove_dir_retry(&staging);
+
+    let toc = IoStoreToc::open(&out_utoc)?;
+    if needs_repack(&toc) {
+        bail!(
+            "Built menu container {} failed bootstrap check",
+            out_utoc.display()
+        );
+    }
+    outln!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_road_tile_res_override;
+
+    #[test]
+    fn road_tile_res_cli_flag_parses_value_and_defaults_to_none() {
+        let args =
+            |extra: &[&str]| -> Vec<String> { extra.iter().map(|s| (*s).to_string()).collect() };
+        assert_eq!(
+            parse_road_tile_res_override(&args(&["panzerplatte_rust", "--workers", "8"])).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_road_tile_res_override(&args(&["panzerplatte_rust", "--road-tile-res", "2048"]))
+                .unwrap(),
+            Some(2048)
+        );
+        assert_eq!(
+            parse_road_tile_res_override(&args(&["panzerplatte_rust", "--road-tile-res=1024"]))
+                .unwrap(),
+            Some(1024)
+        );
+        assert!(
+            parse_road_tile_res_override(&args(&["panzerplatte_rust", "--road-tile-res", "abc"]))
+                .is_err()
+        );
+    }
 }

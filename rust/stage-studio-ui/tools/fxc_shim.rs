@@ -5,9 +5,9 @@
 use std::env;
 use std::ffi::{CString, OsStr, c_char, c_void};
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::process;
 use std::ptr;
 use std::slice;
 
@@ -56,75 +56,75 @@ unsafe fn blob_bytes(blob: *mut c_void) -> Vec<u8> {
     }
 }
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let mut target = String::new();
-    let mut entry = String::new();
-    let mut output: Option<PathBuf> = None;
-    let mut input: Option<PathBuf> = None;
-    let mut flags1: u32 = 0;
+enum Output {
+    Binary(PathBuf),
+    Header(PathBuf),
+}
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "/nologo" => {}
-            "/T" => {
-                i += 1;
-                if i < args.len() {
-                    target = args[i].clone();
+impl Output {
+    fn write(&self, variable: &str, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Binary(path) => fs::write(path, bytes),
+            Self::Header(path) => {
+                let mut out = BufWriter::new(fs::File::create(path)?);
+                writeln!(out, "const BYTE {variable}[] = {{")?;
+                for chunk in bytes.chunks(16) {
+                    for byte in chunk {
+                        write!(out, "{byte},")?;
+                    }
+                    writeln!(out)?;
                 }
+                writeln!(out, "}};")?;
+                out.flush()
             }
-            "/E" => {
-                i += 1;
-                if i < args.len() {
-                    entry = args[i].clone();
-                }
-            }
-            "/Fo" => {
-                i += 1;
-                if i < args.len() {
-                    output = Some(PathBuf::from(&args[i]));
-                }
-            }
-            "/Zi" => flags1 |= 1 << 0,            // D3DCOMPILE_DEBUG
-            "/Od" => flags1 |= 1 << 2,            // D3DCOMPILE_SKIP_OPTIMIZATION
-            "/O3" => flags1 |= (1 << 14) | (1 << 15), // D3DCOMPILE_OPTIMIZATION_LEVEL3
-            other if !other.starts_with('/') => {
-                input = Some(PathBuf::from(other));
-            }
-            _ => {}
         }
-        i += 1;
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = env::args().skip(1);
+    let mut target = None;
+    let mut entry = None;
+    let mut output = None;
+    let mut input = None;
+    let mut variable = None;
+    let mut flags1 = 0;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "/nologo" => {}
+            "/T" => target = args.next(),
+            "/E" => entry = args.next(),
+            "/Fo" => output = args.next().map(|path| Output::Binary(path.into())),
+            "/Fh" => output = args.next().map(|path| Output::Header(path.into())),
+            "/Vn" => variable = args.next(),
+            "/Zi" => flags1 |= 1,       // D3DCOMPILE_DEBUG
+            "/Od" => flags1 |= 1 << 2,  // D3DCOMPILE_SKIP_OPTIMIZATION
+            "/O3" => flags1 |= 1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
+            other if !other.starts_with('/') => input = Some(PathBuf::from(other)),
+            _ => return Err(format!("Unsupported shader option {arg}").into()),
+        }
     }
 
-    let input = input.unwrap_or_else(|| {
-        eprintln!("fxc-shim: missing input HLSL file");
-        process::exit(2);
-    });
-    let output = output.unwrap_or_else(|| {
-        eprintln!("fxc-shim: missing /Fo output path");
-        process::exit(2);
-    });
-
-    let dll_name = CString::new("d3dcompiler_47.dll").unwrap();
-    let sym_name = CString::new("D3DCompileFromFile").unwrap();
-    let entry_c = CString::new(entry.as_str()).unwrap();
-    let target_c = CString::new(target.as_str()).unwrap();
+    let input = input.ok_or("Missing input HLSL file")?;
+    let output = output.ok_or("Missing /Fo or /Fh output path")?;
+    let entry_c = CString::new(entry.ok_or("Missing /E entry point")?)?;
+    let target_c = CString::new(target.ok_or("Missing /T shader target")?)?;
     let input_w: Vec<u16> = OsStr::new(&input)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
 
+    // SAFETY: The system compiler exports D3DCompileFromFile with the declared
+    // ABI. All argument buffers live until it returns, and blob_bytes releases
+    // each returned COM reference after copying its bytes.
     unsafe {
-        let module = LoadLibraryA(dll_name.as_ptr());
+        let module = LoadLibraryA(c"d3dcompiler_47.dll".as_ptr());
         if module.is_null() {
-            eprintln!("fxc-shim: failed to load d3dcompiler_47.dll");
-            process::exit(1);
+            return Err("Failed to load d3dcompiler_47.dll".into());
         }
-        let proc = GetProcAddress(module, sym_name.as_ptr());
+        let proc = GetProcAddress(module, c"D3DCompileFromFile".as_ptr());
         if proc.is_null() {
-            eprintln!("fxc-shim: D3DCompileFromFile not found in d3dcompiler_47.dll");
-            process::exit(1);
+            return Err("D3DCompileFromFile not found in d3dcompiler_47.dll".into());
         }
         let compile: D3DCompileFromFileFn = std::mem::transmute(proc);
         let mut code_blob: *mut c_void = ptr::null_mut();
@@ -146,19 +146,15 @@ fn main() {
         let err_bytes = blob_bytes(err_blob);
         if hr < 0 {
             let msg = String::from_utf8_lossy(&err_bytes);
-            eprintln!("fxc-shim: D3DCompileFromFile failed (HRESULT 0x{:08x}):\n{}", hr as u32, msg);
             let _ = blob_bytes(code_blob);
-            process::exit(1);
+            return Err(format!("D3DCompileFromFile failed ({hr:#010x}): {msg}").into());
         }
 
         let bytecode = blob_bytes(code_blob);
         if bytecode.is_empty() {
-            eprintln!("fxc-shim: D3DCompileFromFile returned empty bytecode");
-            process::exit(1);
+            return Err("D3DCompileFromFile returned empty bytecode".into());
         }
-        if let Err(e) = fs::write(&output, &bytecode) {
-            eprintln!("fxc-shim: failed to write {}: {e}", output.display());
-            process::exit(1);
-        }
+        output.write(variable.as_deref().unwrap_or("g_shader"), &bytecode)?;
     }
+    Ok(())
 }
