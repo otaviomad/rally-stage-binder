@@ -61,6 +61,9 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         shotlist_rel_path="set_a/se_ss3.json",
         legacy_rel_dir="set_a_before/se_ss3",
         acr_candidates=(
+            CandidateSource("iter17b_verify/se_ss3", "Iter 17b/d", "iter17b", "Iter 17b/d (Fresh)"),
+            CandidateSource("iter17_verify/se_ss3", "Iter 17", "iter17", "Iter 17 (Fresh)"),
+            CandidateSource("iter16_verify/se_ss3", "Iter 16", "iter16", "Iter 16 (Fresh)"),
             CandidateSource("iter15_verify/se_ss3", "Iter 15", "iter15", "Iter 15 (Fresh)"),
             CandidateSource("iter14_verify/se_ss3", "Iter 14", "iter14", "Iter 14 (Fresh)"),
             CandidateSource("iter13_verify/se_ss3", "Iter 13", "iter13", "Iter 13 (Fresh)"),
@@ -82,6 +85,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         shotlist_rel_path="set_a/mx_mexico.json",
         legacy_rel_dir="set_a_before/mx_mexico",
         acr_candidates=(
+            CandidateSource("iter17b_verify/mx_mexico", "Iter 17b/d", "iter17b", "Iter 17b/d (Fresh)"),
             CandidateSource("iter15_verify/mx_mexico", "Iter 15", "iter15", "Iter 15 (Fresh)"),
             CandidateSource("iter14_verify/mx_mexico", "Iter 14", "iter14", "Iter 14 (Fresh)"),
             CandidateSource("iter13_verify/mx_mexico", "Iter 13", "iter13", "Iter 13 (Fresh)"),
@@ -103,6 +107,9 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         shotlist_rel_path="set_a/ke_kenya.json",
         legacy_rel_dir="set_a_before/ke_kenya",
         acr_candidates=(
+            CandidateSource("iter17b_verify/ke_kenya", "Iter 17b/d", "iter17b", "Iter 17b/d (Fresh)"),
+            CandidateSource("iter17_verify/ke_kenya", "Iter 17", "iter17", "Iter 17 (Fresh)"),
+            CandidateSource("iter16_verify/ke_kenya", "Iter 16", "iter16", "Iter 16 (Fresh)"),
             CandidateSource("iter12_verify/ke_kenya", "Iter 12", "iter12", "Iter 12 (Fresh)"),
             CandidateSource("iter11_verify/ke_kenya", "Iter 11", "iter11", "Iter 11 (Fresh)"),
             CandidateSource("iter10_verify/ke_kenya", "Iter 10", "iter10", "Iter 10 (Fresh)"),
@@ -120,6 +127,9 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         wrcg_rel_dir="wrcg_new_maps_w1_trial1/fr_ss1",
         shotlist_rel_path="new_maps_w1/fr_ss1.json",
         acr_candidates=(
+            CandidateSource("iter17b_verify/fr_ss1", "Iter 17b/d", "iter17b", "Iter 17b/d (Fresh)"),
+            CandidateSource("iter17_verify/fr_ss1", "Iter 17", "iter17", "Iter 17 (Fresh)"),
+            CandidateSource("iter16_verify/fr_ss1", "Iter 16", "iter16", "Iter 16 (Fresh)"),
             CandidateSource("iter15_verify/fr_ss1", "Iter 15", "iter15", "Iter 15 (Fresh)"),
             CandidateSource("iter14_verify/fr_ss1", "Iter 14", "iter14", "Iter 14 (Fresh)"),
             CandidateSource("iter13_verify/fr_ss1", "Iter 13", "iter13", "Iter 13 (Fresh)"),
@@ -140,6 +150,9 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         wrcg_rel_dir="wrcg_new_maps_w2_trial1/ee_ss2",
         shotlist_rel_path="new_maps_w2/ee_ss2/shotlist.json",
         acr_candidates=(
+            CandidateSource("iter17b_verify/ee_ss2", "Iter 17b/d", "iter17b", "Iter 17b/d (Fresh)"),
+            CandidateSource("iter17_verify/ee_ss2", "Iter 17", "iter17", "Iter 17 (Fresh)"),
+            CandidateSource("iter16_verify/ee_ss2", "Iter 16", "iter16", "Iter 16 (Fresh)"),
             CandidateSource("iter12_verify/ee_ss2", "Iter 12", "iter12", "Iter 12 (Fresh)"),
             CandidateSource("iter11_verify/ee_ss2", "Iter 11", "iter11", "Iter 11 (Fresh)"),
             CandidateSource("iter10_verify/ee_ss2", "Iter 10", "iter10", "Iter 10 (Fresh)"),
@@ -158,6 +171,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         shotlist_rel_path="set_a/de_panzerplatte.json",
         legacy_rel_dir="set_a_before/de_panzerplatte",
         acr_candidates=(
+            CandidateSource("iter17b_verify/de_panzerplatte", "Iter 17b/d", "iter17b", "Iter 17b/d (Fresh)"),
             CandidateSource("iter15_verify/de_panzerplatte", "Iter 15", "iter15", "Iter 15 (Fresh)"),
             CandidateSource("iter14_verify/de_panzerplatte", "Iter 14", "iter14", "Iter 14 (Fresh)"),
             CandidateSource("iter13_verify/de_panzerplatte", "Iter 13", "iter13", "Iter 13 (Fresh)"),
@@ -176,6 +190,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         shotlist_rel_path="set_a/jp_japan.json",
         legacy_rel_dir="set_a_before/jp_japan",
         acr_candidates=(
+            CandidateSource("iter17b_verify/jp_japan", "Iter 17b/d", "iter17b", "Iter 17b/d (Fresh)"),
             CandidateSource("iter12_verify/jp_japan", "Iter 12", "iter12", "Iter 12 (Fresh)"),
             CandidateSource("iter11_verify/jp_japan", "Iter 11", "iter11", "Iter 11 (Fresh)"),
             CandidateSource("iter8_verify/jp_japan", "Iter 8", "iter8", "Iter 8 (Fresh)"),
@@ -192,6 +207,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         wrcg_rel_dir="wrcg_new_maps_w1_trial1/gr_ss3",
         shotlist_rel_path="new_maps_w1/gr_ss3.json",
         acr_candidates=(
+            CandidateSource("iter17b_verify/gr_ss3", "Iter 17b/d", "iter17b", "Iter 17b/d (Fresh)"),
             CandidateSource("iter15_verify/gr_ss3", "Iter 15", "iter15", "Iter 15 (Fresh)"),
             CandidateSource("iter14_verify/gr_ss3", "Iter 14", "iter14", "Iter 14 (Fresh)"),
             CandidateSource("iter13_verify/gr_ss3", "Iter 13", "iter13", "Iter 13 (Fresh)"),
@@ -209,6 +225,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         wrcg_rel_dir="wrcg_new_maps_w1_trial1/it_ss1",
         shotlist_rel_path="new_maps_w1/it_ss1.json",
         acr_candidates=(
+            CandidateSource("iter17b_verify/it_ss1", "Iter 17b/d", "iter17b", "Iter 17b/d (Fresh)"),
             CandidateSource("iter13_verify/it_ss1", "Iter 13", "iter13", "Iter 13 (Fresh)"),
             CandidateSource("iter12_verify/it_ss1", "Iter 12", "iter12", "Iter 12 (Fresh)"),
             CandidateSource("iter8_verify/it_ss1", "Iter 8", "iter8", "Iter 8 (Fresh)"),
@@ -224,6 +241,9 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         wrcg_rel_dir="wrcg_new_maps_w1_trial1/pt_ss4",
         shotlist_rel_path="new_maps_w1/pt_ss4.json",
         acr_candidates=(
+            CandidateSource("iter17b_verify/pt_ss4", "Iter 17b/d", "iter17b", "Iter 17b/d (Fresh)"),
+            CandidateSource("iter17_verify/pt_ss4", "Iter 17", "iter17", "Iter 17 (Fresh)"),
+            CandidateSource("iter16_verify/pt_ss4", "Iter 16", "iter16", "Iter 16 (Fresh)"),
             CandidateSource("iter15_verify/pt_ss4", "Iter 15", "iter15", "Iter 15 (Fresh)"),
             CandidateSource("iter14_verify/pt_ss4", "Iter 14", "iter14", "Iter 14 (Fresh)"),
             CandidateSource("iter13_verify/pt_ss4", "Iter 13", "iter13", "Iter 13 (Fresh)"),
@@ -244,6 +264,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         wrcg_rel_dir="wrcg_new_maps_w2_trial1/ar_ss2",
         shotlist_rel_path="new_maps_w2/ar_ss2/shotlist.json",
         acr_candidates=(
+            CandidateSource("iter17b_verify/ar_ss2", "Iter 17b/d", "iter17b", "Iter 17b/d (Fresh)"),
             CandidateSource("iter13_verify/ar_ss2", "Iter 13", "iter13", "Iter 13 (Fresh)"),
             CandidateSource("iter12_verify/ar_ss2", "Iter 12", "iter12", "Iter 12 (Fresh)"),
             CandidateSource("iter11_verify/ar_ss2", "Iter 11", "iter11", "Iter 11 (Fresh)"),
@@ -262,6 +283,9 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         wrcg_rel_dir="wrcg_new_maps_w2_trial1/es_ss1",
         shotlist_rel_path="new_maps_w2/es_ss1/shotlist.json",
         acr_candidates=(
+            CandidateSource("iter17b_verify/es_ss1", "Iter 17b/d", "iter17b", "Iter 17b/d (Fresh)"),
+            CandidateSource("iter17_verify/es_ss1", "Iter 17", "iter17", "Iter 17 (Fresh)"),
+            CandidateSource("iter16_verify/es_ss1", "Iter 16", "iter16", "Iter 16 (Fresh)"),
             CandidateSource("iter13_verify/es_ss1", "Iter 13", "iter13", "Iter 13 (Fresh)"),
             CandidateSource("iter12_verify/es_ss1", "Iter 12", "iter12", "Iter 12 (Fresh)"),
             CandidateSource("iter8_verify/es_ss1", "Iter 8", "iter8", "Iter 8 (Fresh)"),
@@ -291,6 +315,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         wrcg_rel_dir="wrcg_new_maps_w2_trial1/nz_ss2",
         shotlist_rel_path="new_maps_w2/nz_ss2/shotlist.json",
         acr_candidates=(
+            CandidateSource("iter17b_verify/nz_ss2", "Iter 17b/d", "iter17b", "Iter 17b/d (Fresh)"),
             CandidateSource("iter12_verify/nz_ss2", "Iter 12", "iter12", "Iter 12 (Fresh)"),
             CandidateSource("iter11_verify/nz_ss2", "Iter 11", "iter11", "Iter 11 (Fresh)"),
             CandidateSource("iter10_verify/nz_ss2", "Iter 10", "iter10", "Iter 10 (Fresh)"),
@@ -557,7 +582,7 @@ def build_stage_payload(root: Path, spec: StageSpec) -> dict[str, Any]:
         )
 
     note = spec.note
-    if spec.slug == "jp_japan" and spec.set_id == "set_a" and acr_src.build_key in ("iter12", "iter11", "iter8"):
+    if spec.slug == "jp_japan" and spec.set_id == "set_a" and acr_src.build_key in ("iter17b", "iter12", "iter11", "iter8"):
         note = "WRCG trial1 capture is 2560×1414 (aspect preserved via letterbox)."
 
     return {
@@ -831,6 +856,21 @@ HTML_TEMPLATE = r"""<!doctype html>
     white-space: nowrap;
     flex: 0 0 auto;
     border: 1px solid transparent;
+  }
+  .b-iter17b {
+    background: rgba(129, 140, 248, 0.24);
+    color: #e0e7ff;
+    border-color: rgba(129, 140, 248, 0.78);
+  }
+  .b-iter17 {
+    background: rgba(250, 204, 21, 0.24);
+    color: #fef08a;
+    border-color: rgba(250, 204, 21, 0.75);
+  }
+  .b-iter16 {
+    background: rgba(232, 121, 249, 0.24);
+    color: #f5d0fe;
+    border-color: rgba(232, 121, 249, 0.72);
   }
   .b-iter15 {
     background: rgba(163, 230, 53, 0.24);
@@ -1120,6 +1160,9 @@ HTML_TEMPLATE = r"""<!doctype html>
     border-radius: 50%;
     background: var(--accent);
   }
+  .label-dot.iter17b { background: #818cf8; box-shadow: 0 0 0 1px rgba(224, 231, 255, 0.78); }
+  .label-dot.iter17 { background: #facc15; box-shadow: 0 0 0 1px rgba(254, 240, 138, 0.78); }
+  .label-dot.iter16 { background: #e879f9; box-shadow: 0 0 0 1px rgba(245, 208, 254, 0.75); }
   .label-dot.iter15 { background: #a3e635; box-shadow: 0 0 0 1px rgba(236, 252, 203, 0.75); }
   .label-dot.iter14 { background: #38bdf8; box-shadow: 0 0 0 1px rgba(186, 230, 253, 0.75); }
   .label-dot.iter13 { background: #fb923c; box-shadow: 0 0 0 1px rgba(254, 215, 170, 0.72); }
@@ -1944,6 +1987,9 @@ const DATA = __VIEWER_DATA_JSON__;
   }
 
   function buildBadgeClass(key) {
+    if (key === "iter17b") return "b-iter17b";
+    if (key === "iter17") return "b-iter17";
+    if (key === "iter16") return "b-iter16";
     if (key === "iter15") return "b-iter15";
     if (key === "iter14") return "b-iter14";
     if (key === "iter13") return "b-iter13";
@@ -1956,6 +2002,9 @@ const DATA = __VIEWER_DATA_JSON__;
   }
 
   function buildDotClass(key) {
+    if (key === "iter17b") return "iter17b";
+    if (key === "iter17") return "iter17";
+    if (key === "iter16") return "iter16";
     if (key === "iter15") return "iter15";
     if (key === "iter14") return "iter14";
     if (key === "iter13") return "iter13";
@@ -2648,6 +2697,9 @@ def main() -> int:
 
     main_stages = [s for s in stages if s["set_id"] == "set_a"]
     set_b_stages = [s for s in stages if s["set_id"] == "set_b"]
+    iter17b_stages = [s["slug"] for s in main_stages if s["build_key"] == "iter17b"]
+    iter17_stages = [s["slug"] for s in main_stages if s["build_key"] == "iter17"]
+    iter16_stages = [s["slug"] for s in main_stages if s["build_key"] == "iter16"]
     iter15_stages = [s["slug"] for s in main_stages if s["build_key"] == "iter15"]
     iter14_stages = [s["slug"] for s in main_stages if s["build_key"] == "iter14"]
     iter13_stages = [s["slug"] for s in main_stages if s["build_key"] == "iter13"]
@@ -2659,7 +2711,7 @@ def main() -> int:
     earlier_stages = [
         (s["slug"], s["build_label"])
         for s in main_stages
-        if s["build_key"] not in ("iter15", "iter14", "iter13", "iter12", "iter11", "iter10", "iter9", "iter8")
+        if s["build_key"] not in ("iter17b", "iter17", "iter16", "iter15", "iter14", "iter13", "iter12", "iter11", "iter10", "iter9", "iter8")
     ]
     legacy_stages = [s["slug"] for s in main_stages if s["has_legacy"]]
 
@@ -2688,6 +2740,9 @@ def main() -> int:
     print(f"Main stages : {len(main_stages)} ({main_pairs} pairs)")
     print(f"Set B stages: {len(set_b_stages)} ({set_b_pairs} pairs)")
     print(f"Total pairs : {total_pairs} | Verified file refs: {total_refs} | missing: {missing}")
+    print(f"Iter 17b ({len(iter17b_stages)}): {', '.join(iter17b_stages)}")
+    print(f"Iter 17 ({len(iter17_stages)}): {', '.join(iter17_stages)}")
+    print(f"Iter 16 ({len(iter16_stages)}): {', '.join(iter16_stages)}")
     print(f"Iter 15 ({len(iter15_stages)}): {', '.join(iter15_stages)}")
     print(f"Iter 14 ({len(iter14_stages)}): {', '.join(iter14_stages)}")
     print(f"Iter 13 ({len(iter13_stages)}): {', '.join(iter13_stages)}")

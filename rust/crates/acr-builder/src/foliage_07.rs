@@ -207,6 +207,32 @@ const CENTRAL_CONIFERS: &[(&str, &str)] = &[
         "SM_Blackpine09",
     ),
 ];
+const SILVER_BIRCH_TREES: &[(&str, &str)] = &[
+    (
+        "/Game/Foliage/Trees/Silverbirch/SM_Silverbirch03",
+        "SM_Silverbirch03",
+    ),
+    (
+        "/Game/Foliage/Trees/Silverbirch/SM_Silverbirch06",
+        "SM_Silverbirch06",
+    ),
+    (
+        "/Game/Foliage/Trees/Silverbirch/SM_Silverbirch12",
+        "SM_Silverbirch12",
+    ),
+    (
+        "/Game/Foliage/Trees/Silverbirch/SM_Silverbirch14",
+        "SM_Silverbirch14",
+    ),
+    (
+        "/Game/Foliage/Trees/SilverbirchWales/SM_SilverbirchWales07",
+        "SM_SilverbirchWales07",
+    ),
+    (
+        "/Game/Foliage/Trees/SilverbirchWales/SM_SilverbirchWales08",
+        "SM_SilverbirchWales08",
+    ),
+];
 const CENTRAL_BROADLEAF: &[(&str, &str)] = &[
     (
         "/Game/Foliage/Trees/Blackmaple/SM_Blackmaple01",
@@ -518,6 +544,11 @@ fn is_shrub_token(species: &str) -> bool {
         || lower.contains("azalea_p")
 }
 
+fn is_birch_or_aspen_token(species: &str) -> bool {
+    let lower = species.to_ascii_lowercase();
+    lower.contains("birch") || lower.contains("aspen")
+}
+
 fn is_conifer_token(species: &str) -> bool {
     let lower = species.to_ascii_lowercase();
     lower.contains("pine")
@@ -562,6 +593,11 @@ pub fn regional_tree_pool(
         } else {
             SHRUBS
         };
+    }
+    if is_birch_or_aspen_token(species)
+        && !matches!(region, FoliageRegion::NordicSnow | FoliageRegion::Alpine)
+    {
+        return SILVER_BIRCH_TREES;
     }
     let conifer = is_conifer_token(species);
     match (region, conifer) {
@@ -646,6 +682,8 @@ pub fn stock_tree_crown_radius_m(mesh_obj: &str) -> f32 {
         "SM_Olivetree03" => 4.98,
         "SM_Silverbirch03" => 5.55,
         "SM_Silverbirch06" => 8.17,
+        "SM_Silverbirch12" => 4.04,
+        "SM_Silverbirch14" => 5.91,
         "SM_Smoketree01" => 3.38,
         "SM_SpruceMonteCarlo01" => 4.51,
         "SM_SpruceMonteCarlo02" => 3.08,
@@ -1539,67 +1577,24 @@ const MED_GROUNDCOVER: &[GroundcoverSpeciesDef] = &[
     ),
 ];
 
-/// Lush olive-green non-RVT groundcover palette for Portugal (`PT` / `PT2_PORTUGAL`): omits
-/// `gc_straw`, drygrass, and all RVT-override grass (`gc_clump`, `gc_long_green`, `gc_field`) so
-/// blades never crush black when RVT volumes are absent, matching `WALES_GROUNDCOVER`'s verified
-/// olive-green meshes while keeping Mediterranean trees and richer dry/verge densities.
-const PORTUGAL_GROUNDCOVER: &[GroundcoverSpeciesDef] = &[
-    gs!(
-        "short_greengrass03",
-        GREEN03_MESH,
-        "SM_Greengrass03",
-        &[],
-        [0.7, 1.3],
-        0.600,
-        0.350,
-        [0.32, 0.16, 0.12, 0.16, 0.05],
-        0.45,
-    ),
-    gs!(
-        "short_wildgrass02",
-        WILD02_MESH,
-        "SM_WildGrass02",
-        &[],
-        [0.7, 1.3],
-        0.600,
-        0.350,
-        [0.26, 0.12, 0.10, 0.14, 0.04],
-        0.40,
-    ),
-    gs!(
-        "short_wildgrass03",
-        WILD03_MESH,
-        "SM_WildGrass03",
-        &[],
-        [0.7, 1.3],
-        0.600,
-        0.350,
-        [0.24, 0.14, 0.10, 0.14, 0.04],
-        0.50,
-    ),
-    gs!(
-        "short_servicepark",
-        SERVICE_PARK_MESH,
-        "SM_WildGrassServicePark",
-        &[],
-        [0.7, 1.3],
-        0.600,
-        0.350,
-        [0.24, 0.10, 0.06, 0.12, 0.03],
-        0.35,
-    ),
-    gs!(
-        "short_sorrel",
-        SORREL_MESH,
-        "SM_Sorrel_01",
-        &[],
-        [0.8, 1.3],
-        0.752,
-        0.020,
-        [0.08, 0.04, 0.0, 0.06, 0.03],
-        0.10,
-    ),
-];
+/// Lush olive-green non-RVT groundcover palette for Portugal (`PT` / `PT2_PORTUGAL`): routes 100%
+/// of grass groundcover to pure olive-green `short_greengrass03` (`T_Wild_Grass_oilpa0_4K_D`),
+/// omitting `gc_straw`, drygrass, `short_sorrel` (maroon freckles), `short_wildgrass03`,
+/// `short_wildgrass02` (`MI_WildGrass02`), `short_servicepark` (`MI_WildGrassServicePark01`), and
+/// all RVT-override grass (`gc_clump`, `gc_long_green`, `gc_field`) so blades never bind
+/// `DryGrass01/Mossy_Ground_tkimcejew_2K_BaseColor2` (maroon/rust freckles) or RVT volumes while
+/// preserving full gravel-grass/verge densities and Mediterranean trees/shrubs.
+const PORTUGAL_GROUNDCOVER: &[GroundcoverSpeciesDef] = &[gs!(
+    "short_greengrass03",
+    GREEN03_MESH,
+    "SM_Greengrass03",
+    &[],
+    [0.70, 1.45],
+    0.600,
+    0.350,
+    [1.14, 0.56, 0.55, 0.62, 0.19],
+    2.15,
+)];
 
 const WALES_GROUNDCOVER: &[GroundcoverSpeciesDef] = &[
     gs!(
@@ -1610,8 +1605,8 @@ const WALES_GROUNDCOVER: &[GroundcoverSpeciesDef] = &[
         [0.7, 1.3],
         0.600,
         0.350,
-        [0.30, 0.0, 0.0, 0.12, 0.03],
-        0.40,
+        [0.41, 0.0, 0.18, 0.12, 0.05],
+        0.54,
     ),
     gs!(
         "short_wildgrass02",
@@ -1621,8 +1616,8 @@ const WALES_GROUNDCOVER: &[GroundcoverSpeciesDef] = &[
         [0.7, 1.3],
         0.600,
         0.350,
-        [0.22, 0.0, 0.0, 0.10, 0.03],
-        0.30,
+        [0.30, 0.0, 0.14, 0.10, 0.05],
+        0.41,
     ),
     gs!(
         "short_wildgrass03",
@@ -1632,8 +1627,8 @@ const WALES_GROUNDCOVER: &[GroundcoverSpeciesDef] = &[
         [0.7, 1.3],
         0.600,
         0.350,
-        [0.20, 0.08, 0.06, 0.10, 0.04],
-        0.45,
+        [0.27, 0.08, 0.16, 0.10, 0.05],
+        0.61,
     ),
     gs!(
         "short_servicepark",
@@ -1643,8 +1638,8 @@ const WALES_GROUNDCOVER: &[GroundcoverSpeciesDef] = &[
         [0.7, 1.3],
         0.600,
         0.350,
-        [0.25, 0.0, 0.0, 0.10, 0.03],
-        0.35,
+        [0.34, 0.0, 0.12, 0.10, 0.04],
+        0.47,
     ),
     gs!(
         "short_sorrel",
@@ -1737,7 +1732,7 @@ const SAVANNA_GROUNDCOVER: &[GroundcoverSpeciesDef] = &[
         DRY05_MESH,
         "SM_Drygrass05",
         &[],
-        [1.05, 1.75],
+        [0.65, 1.15],
         1.027,
         0.371,
         [0.08, 0.26, 0.14, 0.06, 0.04],
@@ -1759,11 +1754,11 @@ const SAVANNA_GROUNDCOVER: &[GroundcoverSpeciesDef] = &[
         STRAW_MESH,
         "SM_DryStrawGrass_01",
         &[],
-        [1.05, 2.05],
+        [0.70, 1.25],
         0.501,
         0.368,
-        [0.06, 0.36, 0.22, 0.06, 0.06],
-        0.28,
+        [0.06, 0.30, 0.12, 0.04, 0.04],
+        0.16,
     ),
     gs!(
         "gc_tall",
@@ -1784,7 +1779,7 @@ const SAVANNA_GROUNDCOVER: &[GroundcoverSpeciesDef] = &[
         [0.8, 1.3],
         1.119,
         1.600,
-        [0.04, 0.18, 0.08, 0.04, 0.0],
+        [0.04, 0.14, 0.03, 0.03, 0.0],
         0.0,
     ),
 ];
@@ -2311,28 +2306,25 @@ const PWS_MEDIUM_CANDIDATES: &[&str] = &[
     "short_drygrass05",
 ];
 
-/// Verified non-RVT green grass candidates for Portugal (`PT` / `PT2_PORTUGAL`), avoiding
-/// `gc_straw` and all RVT-override species (`gc_clump`, `gc_long_green`, `gc_field`).
-const PWS_PORTUGAL_SHORT_CANDIDATES: &[&str] = &[
-    "short_greengrass03",
-    "short_wildgrass02",
-    "short_wildgrass03",
-    "short_servicepark",
-];
-const PWS_PORTUGAL_MEDIUM_CANDIDATES: &[&str] = &[
-    "short_servicepark",
-    "short_wildgrass03",
-    "short_greengrass03",
-    "short_wildgrass02",
-];
+/// Compact dry grass candidates for savanna (`KE` / `KE_KENYA`) short/cut PWS types so roadside
+/// cut grass stays low and reveals red-brown soil and pebbles instead of tall grass walls.
+const PWS_SAVANNA_SHORT_CANDIDATES: &[&str] = &["short_drygrass05", "gc_straw"];
+/// Pure olive-green non-RVT grass candidates for Portugal (`PT` / `PT2_PORTUGAL`), avoiding
+/// `gc_straw`, `short_wildgrass03`, `short_wildgrass02`, `short_servicepark`
+/// (`DryGrass01` maroon/rust textures), and all RVT-override species (`gc_clump`, `gc_long_green`,
+/// `gc_field`).
+const PWS_PORTUGAL_SHORT_CANDIDATES: &[&str] = &["short_greengrass03"];
+const PWS_PORTUGAL_MEDIUM_CANDIDATES: &[&str] = &["short_greengrass03"];
 
 /// Deterministically map a raw PWS ground-cover vegetation type name onto a compact or medium
 /// regional grass species. Generic `GRASS_CUT` / short / weed types resolve to compact wildgrass,
 /// straw, or ribwort species (never 2 cm-flat sorrel); dry/yellow/straw names and dry biomes
 /// (`Mediterranean`, `AridDesert`, `Savanna`) prefer golden `gc_straw` / `short_drygrass05` over
-/// tiny RVT-black `gc_clump`, while `Portugal` resolves to lush green candidates with zero
-/// `gc_straw`; only explicit thick/reed/tall types may resolve to medium species.
-/// Giant `gc_ext_*` meadow patches are never selected.
+/// tiny RVT-black `gc_clump` (with `Savanna` short/cut grass restricted to compact
+/// `short_drygrass05` / `gc_straw`), while `Portugal` resolves exclusively to pure olive-green
+/// `short_greengrass03` with zero `gc_straw`, `short_wildgrass03`, `short_wildgrass02`, or
+/// `short_servicepark`; only explicit thick/reed/tall types may resolve to medium species. Giant
+/// `gc_ext_*` meadow patches are never selected.
 #[must_use]
 pub fn pws_grass_species_def(
     region: FoliageRegion,
@@ -2359,6 +2351,8 @@ pub fn pws_grass_species_def(
         } else {
             PWS_PORTUGAL_SHORT_CANDIDATES
         }
+    } else if region == FoliageRegion::Savanna && !wants_medium {
+        PWS_SAVANNA_SHORT_CANDIDATES
     } else if wants_dry || is_dry_region {
         if wants_medium {
             PWS_DRY_MEDIUM_CANDIDATES
@@ -2409,12 +2403,21 @@ const ROAD_CLEARANCE_ROUTE_MARGIN_M: f32 = 185.0;
 pub const WALL_EXCLUSION_MARGIN_M: f32 = 0.65;
 /// Vertical merge window (m) when reconciling retaining-wall triangles onto an excluded cell.
 pub const WALL_EXCLUSION_MAX_DZ_M: f32 = 4.0;
-/// Exclusion margin (m) around concrete gutter/curb triangles (`curb_tris`) for grass and shrubs.
-pub const CURB_EXCLUSION_MARGIN_M: f32 = 0.35;
+/// Allowance below a steep retaining wall's crest (m) so authored `.PWS` shrubs/foliage perched
+/// at or above `wall_tri_max_z - 0.30 m` survive while vertical masonry faces stay cleared.
+pub const WALL_CREST_ALLOWANCE_M: f32 = 0.30;
+/// Steep wall normal cutoff (`|n.z| < 0.55`, steeper than ~57°) distinguishing vertical or
+/// steeply battered masonry walls from gentler 45° embankments (`|n.z| = 0.707`).
+const WALL_STEEP_MAX_ABS_NZ: f32 = 0.55;
+/// Minimum triangle vertical span (m) for wall-crest encoding so low curbs/parapets stay blocked.
+const WALL_CREST_MIN_TRI_HEIGHT_M: f32 = 0.5;
+/// Exclusion margin (m) around concrete gutter/curb triangles (`curb_tris`) for grass and shrubs
+/// (wide enough that 0.6–0.9 m blade canopies never overhang the concrete gutter lip).
+pub const CURB_EXCLUSION_MARGIN_M: f32 = 0.72;
 /// Vertical merge window (m) when reconciling curb triangles onto an excluded cell.
 pub const CURB_EXCLUSION_MAX_DZ_M: f32 = 1.5;
 /// Outer distance (m) propagated from `curb_tris` into `RoadClearanceField::dist_m` so stone and
-/// pebble groundcover (`>= 1.20 m` plus footprint) clears curbs without pushing grass past `0.35 m`.
+/// pebble groundcover (`>= 1.20 m` plus footprint) clears curbs without pushing grass past `0.72 m`.
 const CURB_STONE_PROPAGATE_MAX_M: f32 = 2.0;
 /// Maximum horizontal BFS distance (m) for propagating road elevation `road_z_m` outward from
 /// masked road/lane cells (covers gap closing plus all grass/shrub/rock/tree clearance margins).
@@ -2497,27 +2500,24 @@ impl RoadClearanceField {
     ///
     /// - Cells within [`WALL_EXCLUSION_MARGIN_M`] (`0.65 m`, expanded by half a cell so jittered
     ///   roots cannot leak onto battered masonry faces) of `wall_tris` are forced to `0.0 m`.
-    /// - Cells within [`CURB_EXCLUSION_MARGIN_M`] (`0.35 m`, expanded by half a cell) of
+    ///   For steep/vertical retaining walls (`|n.z| < 0.55`, height `>= 0.5 m`), `road_z_m` encodes
+    ///   the wall-crest cutoff so foliage perched at or above `wall_crest_z - 0.30 m` survives
+    ///   while vertical masonry faces (and any pre-existing road elevation in that cell) stay
+    ///   blocked.
+    /// - Cells within [`CURB_EXCLUSION_MARGIN_M`] (`0.72 m`, expanded by half a cell) of
     ///   `curb_tris` are forced to `0.0 m`, and distances up to `2.0 m` outside curbs are lowered
     ///   to curb distance so stone/pebble groundcover (`>= 1.20 m`) clears curbs while grass keeps
-    ///   growing beyond `0.35 m`.
+    ///   growing beyond `0.72 m`.
     /// - Because [`RoadClearanceField`] stores a single `road_z_m` per cell,
     ///   [`Self::sample_dist_3d_m`] still gates vertical separation by
-    ///   [`ROAD_CLEARANCE_MAX_DZ_M`] (`3.0 m`), while merging onto an already-zero cell uses
+    ///   [`ROAD_CLEARANCE_MAX_DZ_M`] (`4.0 m`), while merging onto an already-zero cell uses
     ///   [`WALL_EXCLUSION_MAX_DZ_M`] (`4.0 m`) / [`CURB_EXCLUSION_MAX_DZ_M`] (`1.5 m`).
     pub fn apply_wall_and_curb_exclusions(
         &mut self,
         wall_tris: &[([f32; 3], [f32; 3], [f32; 3])],
         curb_tris: &[([f32; 3], [f32; 3], [f32; 3])],
     ) {
-        self.apply_tri_exclusion(
-            wall_tris,
-            &ExclusionTriRule {
-                excl_margin: WALL_EXCLUSION_MARGIN_M,
-                propagate_max: WALL_EXCLUSION_MARGIN_M,
-                merge_max_dz: WALL_EXCLUSION_MAX_DZ_M,
-            },
-        );
+        self.apply_wall_exclusion(wall_tris);
         self.apply_tri_exclusion(
             curb_tris,
             &ExclusionTriRule {
@@ -2525,13 +2525,116 @@ impl RoadClearanceField {
                 propagate_max: CURB_STONE_PROPAGATE_MAX_M,
                 merge_max_dz: CURB_EXCLUSION_MAX_DZ_M,
             },
+            None,
         );
+    }
+
+    fn apply_wall_exclusion(&mut self, wall_tris: &[([f32; 3], [f32; 3], [f32; 3])]) {
+        let rule = ExclusionTriRule {
+            excl_margin: WALL_EXCLUSION_MARGIN_M,
+            propagate_max: WALL_EXCLUSION_MARGIN_M,
+            merge_max_dz: WALL_EXCLUSION_MAX_DZ_M,
+        };
+        let steep_cells = self.collect_steep_wall_crest_cells(wall_tris, &rule);
+        let skip = (!steep_cells.is_empty()).then_some(&steep_cells);
+        self.apply_tri_exclusion(wall_tris, &rule, skip);
+        if steep_cells.is_empty() {
+            return;
+        }
+        let cells = self.width.saturating_mul(self.height);
+        if self.road_z_m.len() < cells {
+            self.road_z_m.resize(cells, f32::NAN);
+        }
+        for (idx, (pre_road_z, crest_max_z)) in steep_cells {
+            self.dist_m[idx] = 0.0;
+            let crest_rz = crest_max_z - WALL_CREST_ALLOWANCE_M - ROAD_CLEARANCE_MAX_DZ_M - 1e-3;
+            if !pre_road_z.is_finite() || (pre_road_z - crest_rz).abs() <= ROAD_CLEARANCE_MAX_DZ_M {
+                self.road_z_m[idx] = crest_rz;
+            }
+        }
+        self.has_road = true;
+    }
+
+    fn collect_steep_wall_crest_cells(
+        &self,
+        tris: &[([f32; 3], [f32; 3], [f32; 3])],
+        rule: &ExclusionTriRule,
+    ) -> HashMap<usize, (f32, f32)> {
+        let mut out: HashMap<usize, (f32, f32)> = HashMap::new();
+        let cells = self.width.saturating_mul(self.height);
+        if tris.is_empty()
+            || cells == 0
+            || self.dist_m.len() < cells
+            || !self.cell_m.is_finite()
+            || self.cell_m <= 0.0
+        {
+            return out;
+        }
+        let cell = self.cell_m;
+        let excl_cutoff = rule.excl_margin + 0.5 * cell;
+        let max_x_bound = self.origin_m[0] + self.width as f32 * cell;
+        let max_y_bound = self.origin_m[1] + self.height as f32 * cell;
+        for &(ta, tb, tc) in tris {
+            let a = Vec3::from_array(ta);
+            let b = Vec3::from_array(tb);
+            let c = Vec3::from_array(tc);
+            if !a.is_finite() || !b.is_finite() || !c.is_finite() || !is_steep_wall_tri(a, b, c) {
+                continue;
+            }
+            let min_x = a.x.min(b.x).min(c.x) - excl_cutoff;
+            let max_x = a.x.max(b.x).max(c.x) + excl_cutoff;
+            let min_y = a.y.min(b.y).min(c.y) - excl_cutoff;
+            let max_y = a.y.max(b.y).max(c.y) + excl_cutoff;
+            if max_x < self.origin_m[0]
+                || max_y < self.origin_m[1]
+                || min_x > max_x_bound
+                || min_y > max_y_bound
+            {
+                continue;
+            }
+            let gx0 = ((min_x - self.origin_m[0]) / cell).floor().max(0.0) as isize;
+            let gx1 =
+                (((max_x - self.origin_m[0]) / cell).ceil() as isize).min(self.width as isize - 1);
+            let gy0 = ((min_y - self.origin_m[1]) / cell).floor().max(0.0) as isize;
+            let gy1 =
+                (((max_y - self.origin_m[1]) / cell).ceil() as isize).min(self.height as isize - 1);
+            for gy in gy0..=gy1 {
+                let py = self.origin_m[1] + (gy as f32 + 0.5) * cell;
+                for gx in gx0..=gx1 {
+                    let px = self.origin_m[0] + (gx as f32 + 0.5) * cell;
+                    let (d_center, _) = closest_point_dist_and_z_to_tri_xy(px, py, a, b, c);
+                    if d_center > excl_cutoff {
+                        continue;
+                    }
+                    let local_crest_z = steep_wall_local_crest_z(px, py, a, b, c, excl_cutoff);
+                    let idx = gy as usize * self.width + gx as usize;
+                    out.entry(idx)
+                        .and_modify(|(_, crest_z)| {
+                            if (local_crest_z - *crest_z).abs() <= rule.merge_max_dz
+                                && local_crest_z > *crest_z
+                            {
+                                *crest_z = local_crest_z;
+                            }
+                        })
+                        .or_insert_with(|| {
+                            let pre_z = if self.dist_m[idx] <= 0.0 {
+                                self.road_z_m.get(idx).copied().unwrap_or(f32::NAN)
+                            } else {
+                                f32::NAN
+                            };
+                            (pre_z, local_crest_z)
+                        });
+                }
+            }
+        }
+        out
     }
 
     fn apply_tri_exclusion(
         &mut self,
         tris: &[([f32; 3], [f32; 3], [f32; 3])],
         rule: &ExclusionTriRule,
+        skip_cells: Option<&HashMap<usize, (f32, f32)>>,
     ) {
         let cells = self.width.saturating_mul(self.height);
         if tris.is_empty()
@@ -2560,6 +2663,9 @@ impl RoadClearanceField {
             if !a.is_finite() || !b.is_finite() || !c.is_finite() {
                 continue;
             }
+            if skip_cells.is_some() && is_steep_wall_tri(a, b, c) {
+                continue;
+            }
             let min_x = a.x.min(b.x).min(c.x) - pad_m;
             let max_x = a.x.max(b.x).max(c.x) + pad_m;
             let min_y = a.y.min(b.y).min(c.y) - pad_m;
@@ -2581,9 +2687,12 @@ impl RoadClearanceField {
             for gy in gy0..=gy1 {
                 let py = self.origin_m[1] + (gy as f32 + 0.5) * cell;
                 for gx in gx0..=gx1 {
+                    let idx = gy as usize * self.width + gx as usize;
+                    if skip_cells.is_some_and(|m| m.contains_key(&idx)) {
+                        continue;
+                    }
                     let px = self.origin_m[0] + (gx as f32 + 0.5) * cell;
                     let (d_center, tri_z) = closest_point_dist_and_z_to_tri_xy(px, py, a, b, c);
-                    let idx = gy as usize * self.width + gx as usize;
                     if d_center <= excl_cutoff {
                         let was_zero = self.dist_m[idx] <= 0.0;
                         self.dist_m[idx] = 0.0;
@@ -2612,6 +2721,51 @@ impl RoadClearanceField {
         if modified {
             self.has_road = true;
         }
+    }
+}
+
+fn is_steep_wall_tri(a: Vec3, b: Vec3, c: Vec3) -> bool {
+    let min_z = a.z.min(b.z).min(c.z);
+    let max_z = a.z.max(b.z).max(c.z);
+    if max_z - min_z < WALL_CREST_MIN_TRI_HEIGHT_M {
+        return false;
+    }
+    let normal = (b - a).cross(c - a);
+    let len = normal.length();
+    len > 1e-6 && (normal.z / len).abs() < WALL_STEEP_MAX_ABS_NZ
+}
+
+fn steep_wall_local_crest_z(px: f32, py: f32, a: Vec3, b: Vec3, c: Vec3, cutoff: f32) -> f32 {
+    let mut best_z = f32::NEG_INFINITY;
+    for (p0, p1) in [(a, b), (b, c), (c, a)] {
+        let dx = p1.x - p0.x;
+        let dy = p1.y - p0.y;
+        let len_sq = dx.mul_add(dx, dy * dy);
+        if len_sq <= 1e-4 {
+            let d = (px - p0.x).hypot(py - p0.y);
+            if d <= cutoff {
+                best_z = best_z.max(p0.z.max(p1.z));
+            }
+        } else {
+            let t = (((px - p0.x).mul_add(dx, (py - p0.y) * dy)) / len_sq).clamp(0.0, 1.0);
+            let cx = dx.mul_add(t, p0.x);
+            let cy = dy.mul_add(t, p0.y);
+            if (px - cx).hypot(py - cy) <= cutoff {
+                best_z = best_z.max((p1.z - p0.z).mul_add(t, p0.z));
+            }
+        }
+    }
+    let ab = [b.x - a.x, b.y - a.y];
+    let ac = [c.x - a.x, c.y - a.y];
+    if (ab[0] * ac[1] - ab[1] * ac[0]).abs() > 1e-6
+        && point_near_tri_2d(px, py, [a.x, a.y], [b.x, b.y], [c.x, c.y])
+    {
+        best_z = best_z.max(tri_elevation_at_xy(px, py, a, b, c));
+    }
+    if best_z.is_finite() {
+        best_z
+    } else {
+        a.z.max(b.z).max(c.z)
     }
 }
 
@@ -4368,6 +4522,7 @@ impl GroundcoverLayerFlags {
     pub const STONY: u8 = 1 << 0;
     pub const BARE_VERGE: u8 = 1 << 1;
     pub const ROCKY: u8 = 1 << 2;
+    pub const SCARP: u8 = 1 << 3;
 
     #[must_use]
     pub const fn empty() -> Self {
@@ -4393,6 +4548,11 @@ impl GroundcoverLayerFlags {
     pub const fn is_rocky(self) -> bool {
         (self.0 & Self::ROCKY) != 0
     }
+
+    #[must_use]
+    pub const fn is_scarp(self) -> bool {
+        (self.0 & Self::SCARP) != 0
+    }
 }
 
 const NO_STONES_TOKENS: &[&str] = &[
@@ -4404,7 +4564,7 @@ const VERGE_LAYER_TOKENS: &[&str] = &[
 ];
 const ROCKY_LAYER_TOKENS: &[&str] = &["rock", "cliff", "boulder"];
 
-/// Compute stone/rock, bare-verge, and rocky-layer scatter flags for a WRCG terrain layer name.
+/// Compute stone/rock, bare-verge, rocky-layer, and scarp scatter flags for a WRCG terrain layer name.
 #[must_use]
 pub fn classify_layer_flags(name: &str) -> GroundcoverLayerFlags {
     let lower = name.trim().to_ascii_lowercase();
@@ -4419,6 +4579,9 @@ pub fn classify_layer_flags(name: &str) -> GroundcoverLayerFlags {
     }
     if has_any(&lower, ROCKY_LAYER_TOKENS) {
         bits |= GroundcoverLayerFlags::ROCKY;
+    }
+    if lower.contains("scarp") {
+        bits |= GroundcoverLayerFlags::SCARP;
     }
     GroundcoverLayerFlags::from_bits(bits)
 }
@@ -4608,9 +4771,17 @@ fn class_gets_verge_boost(class: GroundcoverClass) -> bool {
     )
 }
 
-/// Maximum road distance (m) where dry Mediterranean `GroundcoverClass::Bare` dirt/gravel
-/// verges receive golden `gc_straw` + `short_drygrass05` roadside boost.
-const MED_BARE_VERGE_BOOST_DIST_M: f32 = 4.0;
+/// Maximum road distance (m) where `GroundcoverClass::Bare` dirt/gravel verges receive
+/// region-specific roadside grass boost (golden straw on Mediterranean, lush green on
+/// `TemperateRainforest`).
+const BARE_VERGE_BOOST_DIST_M: f32 = 4.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BareVergeBoost {
+    None,
+    DryMed,
+    Rainforest,
+}
 
 #[inline]
 fn splat_base_weight(
@@ -4618,19 +4789,32 @@ fn splat_base_weight(
     ci: usize,
     class: GroundcoverClass,
     edge: f32,
-    dry_med_bare_verge: bool,
+    bare_verge: BareVergeBoost,
 ) -> f32 {
     let mut base = def.weights[ci];
     // Only short grass species receive a vegetated-verge boost (never tall reed species). On dry
-    // Mediterranean stages, immediate Bare gravel/dirt edges (<= 4 m) also receive golden straw
-    // and drygrass05 tufts so road lips are not left sterile while distant Bare stays sparse.
+    // Mediterranean stages, immediate Bare gravel/dirt edges (<= 4 m) receive golden straw and
+    // drygrass05 tufts; on TemperateRainforest (NZ), immediate Bare verges next to tarmac receive
+    // a modest 0.15/m² split across olive-green species so grey gravel blotches soften cleanly.
     let is_veg_verge = class_gets_verge_boost(class) && def.height_m <= 0.40;
-    let is_med_bare_verge = dry_med_bare_verge
-        && class == GroundcoverClass::Bare
-        && edge > 0.0
-        && matches!(def.id, "gc_straw" | "short_drygrass05");
-    if is_veg_verge || is_med_bare_verge {
+    if is_veg_verge {
         base += def.verge_weight * edge;
+    } else if class == GroundcoverClass::Bare && edge > 0.0 {
+        match bare_verge {
+            BareVergeBoost::DryMed if matches!(def.id, "gc_straw" | "short_drygrass05") => {
+                base += def.verge_weight * edge;
+            }
+            BareVergeBoost::Rainforest => {
+                let extra = match def.id {
+                    "short_greengrass03" => 0.06,
+                    "short_wildgrass02" => 0.05,
+                    "short_wildgrass03" => 0.04,
+                    _ => 0.0,
+                };
+                base += extra * edge;
+            }
+            BareVergeBoost::None | BareVergeBoost::DryMed => {}
+        }
     }
     base
 }
@@ -4638,7 +4822,7 @@ fn splat_base_weight(
 fn build_splat_factors(
     grid: &SplatGrassGrid<'_>,
     classes: &[GroundcoverClass],
-    dry_med_bare_verge: bool,
+    bare_verge: BareVergeBoost,
 ) -> (Vec<f32>, Vec<f32>) {
     let cells = grid.width * grid.height;
     let mut factor = vec![0.0f32; cells];
@@ -4658,13 +4842,13 @@ fn build_splat_factors(
         factor[idx] = fade * boost * SPLAT_GRASS_DENSITY_SCALE;
         if veg {
             edge[idx] = (1.0 - grid.road_dist_m[idx] / 6.0).clamp(0.0, 1.0);
-        } else if dry_med_bare_verge
+        } else if bare_verge != BareVergeBoost::None
             && cls == GroundcoverClass::Bare
             && grid.road_dist_m[idx].is_finite()
-            && grid.road_dist_m[idx] <= MED_BARE_VERGE_BOOST_DIST_M
+            && grid.road_dist_m[idx] <= BARE_VERGE_BOOST_DIST_M
         {
-            edge[idx] = (1.0 - grid.road_dist_m[idx].max(0.0) / MED_BARE_VERGE_BOOST_DIST_M)
-                .clamp(0.0, 1.0);
+            edge[idx] =
+                (1.0 - grid.road_dist_m[idx].max(0.0) / BARE_VERGE_BOOST_DIST_M).clamp(0.0, 1.0);
         }
     }
     (factor, edge)
@@ -4790,7 +4974,7 @@ pub fn foliage_instance_matrix_on_slope(
 struct SplatWeightOpts {
     roster_has_non_fading_tier3: bool,
     roster_has_far_overlook: bool,
-    dry_med_bare_verge: bool,
+    bare_verge: BareVergeBoost,
 }
 
 #[inline]
@@ -4811,7 +4995,7 @@ fn tier_species_weight(
         } else {
             FAR_OVERLOOK_MEDIUM_WEIGHT_SCALE
         };
-        return splat_base_weight(def, ci, class, edge, opts.dry_med_bare_verge) * mult;
+        return splat_base_weight(def, ci, class, edge, opts.bare_verge) * mult;
     }
     if tier == 3 && opts.roster_has_far_overlook {
         if !is_far_overlook_grass_species(def.id) {
@@ -4822,9 +5006,9 @@ fn tier_species_weight(
         } else {
             FAR_OVERLOOK_MEDIUM_WEIGHT_SCALE
         };
-        return splat_base_weight(def, ci, class, edge, opts.dry_med_bare_verge) * mult;
+        return splat_base_weight(def, ci, class, edge, opts.bare_verge) * mult;
     }
-    splat_base_weight(def, ci, class, edge, opts.dry_med_bare_verge)
+    splat_base_weight(def, ci, class, edge, opts.bare_verge)
 }
 
 fn sample_grid_height_bilinear(grid: &SplatGrassGrid<'_>, x_m: f32, y_m: f32) -> Option<f32> {
@@ -4939,9 +5123,13 @@ pub fn generate_splat_grass(
             .iter()
             .any(|d| is_tier3_non_fading_grass_species(d.id)),
         roster_has_far_overlook: roster.iter().any(|d| is_far_overlook_grass_species(d.id)),
-        dry_med_bare_verge: region == FoliageRegion::Mediterranean,
+        bare_verge: match region {
+            FoliageRegion::Mediterranean => BareVergeBoost::DryMed,
+            FoliageRegion::TemperateRainforest => BareVergeBoost::Rainforest,
+            _ => BareVergeBoost::None,
+        },
     };
-    let (factor, edge) = build_splat_factors(grid, grid.layer_classes, opts.dry_med_bare_verge);
+    let (factor, edge) = build_splat_factors(grid, grid.layer_classes, opts.bare_verge);
     let cell_area = grid.cell_m * grid.cell_m;
     let expected_tiers = splat_expected_by_tier(roster, grid, &factor, &edge, cell_area, opts);
     let expected: f64 = expected_tiers.iter().sum();
@@ -5684,6 +5872,11 @@ fn extra_stone_density_mult(region: FoliageRegion) -> f32 {
     }
 }
 
+/// Neutral pebble and rock scatter multipliers on `RED_SCARPS` / `ROCKY_SOIL` / cliff layers
+/// so Mediterranean/gravel scarp walls are not flooded with chalk-white limestone boulders.
+const ROCKY_VERGE_STONE_MULT: f32 = 1.0;
+const ROCKY_VERGE_ROCK_MULT: f32 = 1.0;
+
 fn splat_extra_density(
     def: &GroundcoverSpeciesDef,
     cls: GroundcoverClass,
@@ -5695,6 +5888,7 @@ fn splat_extra_density(
     if !route_dist_m.is_finite() || route_dist_m > SPLAT_EXTRAS_MAX_DIST_M {
         return 0.0;
     }
+    let rocky_or_scarp = flags.is_rocky() || flags.is_scarp();
     match def.id {
         "gc_stone" => {
             if !flags.allows_stones() {
@@ -5710,7 +5904,12 @@ fn splat_extra_density(
             } else {
                 0.0
             };
-            (edge + base) * stone_mult
+            let rocky_mult = if rocky_or_scarp {
+                ROCKY_VERGE_STONE_MULT
+            } else {
+                1.0
+            };
+            (edge + base) * stone_mult * rocky_mult
         }
         "gc_rock" => {
             if !flags.allows_stones() {
@@ -5728,7 +5927,12 @@ fn splat_extra_density(
             } else {
                 0.0
             };
-            (band + base) * stone_mult
+            let rocky_mult = if rocky_or_scarp {
+                ROCKY_VERGE_ROCK_MULT
+            } else {
+                1.0
+            };
+            (band + base) * stone_mult * rocky_mult
         }
         _ => {
             let fade = splat_grass_fade(route_dist_m);
@@ -5760,11 +5964,15 @@ fn splat_extra_density(
 pub const GROUNDCOVER_ROAD_CLEAR_M: f32 = 0.15;
 pub const GROUNDCOVER_STONE_ROAD_CLEAR_M: f32 = 1.20;
 pub const GROUNDCOVER_ROCK_ROAD_CLEAR_M: f32 = 1.25;
+/// Strict minimum upward surface normal Z (`normal_z >= 0.80`, `<= ~36.9 deg`) for scatter stones
+/// and rocks so `gc_stone`/`gc_rock` never paste onto vertical dirt/scarp walls.
+pub const GROUNDCOVER_STONE_MIN_NORMAL_Z: f32 = 0.80;
 pub const GROUNDCOVER_SHRUB_FOOTPRINT_SHARE: f32 = 0.55;
 pub const GROUNDCOVER_ROCK_FOOTPRINT_SHARE: f32 = 0.65;
 
-/// True for stone/pebble groundcover IDs or stock mesh names (`gc_stone*`, `gc_rock*`,
-/// `SM_Rock*`, `SM_Pebble*`) that require widened clearance from paved road edges and curbs.
+/// True for stone/pebble groundcover IDs or stock/WRCG mesh names (`gc_stone*`, `gc_rock*`,
+/// `SM_Rock*`, `PEBBLES_M_*`, `*pebble*`) that require widened clearance from paved road edges
+/// and curbs.
 #[must_use]
 pub fn is_stone_or_pebble_groundcover(name: &str) -> bool {
     let base = name
@@ -5776,6 +5984,7 @@ pub fn is_stone_or_pebble_groundcover(name: &str) -> bool {
         || base.starts_with("gc_rock")
         || base.starts_with("sm_rock")
         || base.starts_with("sm_pebble")
+        || base.contains("pebble")
 }
 
 /// Effective vertical sink (cm; negative lifts) for a groundcover mesh variant at `scale`.
@@ -5844,6 +6053,10 @@ fn emit_splat_extra_instance(ctx: &ExtraEmitCtx<'_>, out: &mut Vec<FoliageInstan
     if ctx.slope > def.max_slope_deg {
         return;
     }
+    let is_stone = def.kind == GroundcoverKind::Rock || is_stone_or_pebble_groundcover(def.id);
+    if is_stone && ctx.slope.to_radians().cos() < GROUNDCOVER_STONE_MIN_NORMAL_Z {
+        return;
+    }
     let variant_idx = (hash_u32(ctx.seed ^ 0x3D) as usize) % def.variant_count();
     let variant = def.resolve_variant(variant_idx);
     let scale_u = f64::from(hash_unit(ctx.seed ^ 0x51));
@@ -5868,11 +6081,14 @@ fn emit_splat_extra_instance(ctx: &ExtraEmitCtx<'_>, out: &mut Vec<FoliageInstan
     };
     let idx = ctx.gy * ctx.grid.width + ctx.gx;
     let fallback_z = ctx.grid.heights_m[idx];
-    let ground_z = ctx
+    let (ground_z, ground_nrm_z) = ctx
         .grid
         .surface_sampler
-        .and_then(|s| s.sample_z(x, y))
-        .unwrap_or(fallback_z);
+        .and_then(|s| s.sample_z_and_normal(x, y))
+        .map_or((fallback_z, None), |(z, n)| (z, Some(n[2])));
+    if is_stone && ground_nrm_z.is_some_and(|nz| nz < GROUNDCOVER_STONE_MIN_NORMAL_Z) {
+        return;
+    }
     if has_cliff_rim_drop(ctx.grid, x, y, ground_z) {
         return;
     }
@@ -6674,29 +6890,56 @@ mod tests {
         assert!(arid_straw > 0);
         assert!(east_asia_straw > 0);
         assert!(PWS_MEDIUM_CANDIDATES.contains(&"gc_straw"));
+    }
 
-        for (region, expected_straw, expected_dry05) in [
-            (FoliageRegion::Mediterranean, [1.05, 2.05], [1.05, 1.75]),
-            (FoliageRegion::AridDesert, [1.05, 1.95], [1.05, 1.75]),
-            (FoliageRegion::Savanna, [1.05, 2.05], [1.05, 1.75]),
-            (FoliageRegion::EastAsia, [1.05, 2.05], [0.0, 0.0]),
-            (FoliageRegion::NordicSnow, [0.0, 0.0], [1.05, 1.75]),
+    #[test]
+    fn dry_grass_regional_scales_match_expected_bounds() {
+        let straw_h = [0.38f32, 0.76];
+        let dry05_h = [0.38f32, 0.66];
+        for (region, species, expected_scale, [min_h, max_h]) in [
+            (
+                FoliageRegion::Mediterranean,
+                "gc_straw",
+                [1.05, 2.05],
+                straw_h,
+            ),
+            (
+                FoliageRegion::Mediterranean,
+                "short_drygrass05",
+                [1.05, 1.75],
+                dry05_h,
+            ),
+            (FoliageRegion::AridDesert, "gc_straw", [1.05, 1.95], straw_h),
+            (
+                FoliageRegion::AridDesert,
+                "short_drygrass05",
+                [1.05, 1.75],
+                dry05_h,
+            ),
+            (
+                FoliageRegion::Savanna,
+                "gc_straw",
+                [0.70, 1.25],
+                [0.25, 0.47],
+            ),
+            (
+                FoliageRegion::Savanna,
+                "short_drygrass05",
+                [0.65, 1.15],
+                [0.23, 0.43],
+            ),
+            (FoliageRegion::EastAsia, "gc_straw", [1.05, 2.05], straw_h),
+            (
+                FoliageRegion::NordicSnow,
+                "short_drygrass05",
+                [1.05, 1.75],
+                dry05_h,
+            ),
         ] {
-            if expected_straw[1] > 0.0 {
-                let straw = regional_groundcover_def(region, "gc_straw").unwrap();
-                assert_eq!(straw.scale, expected_straw, "{region:?} gc_straw scale");
-                assert!(straw.height_m * straw.scale[0] >= 0.38);
-                assert!(straw.height_m * straw.scale[1] <= 0.76);
-            }
-            if expected_dry05[1] > 0.0 {
-                let dry05 = regional_groundcover_def(region, "short_drygrass05").unwrap();
-                assert_eq!(
-                    dry05.scale, expected_dry05,
-                    "{region:?} short_drygrass05 scale"
-                );
-                assert!(dry05.height_m * dry05.scale[0] >= 0.38);
-                assert!(dry05.height_m * dry05.scale[1] <= 0.66);
-            }
+            let def = regional_groundcover_def(region, species).unwrap();
+            assert_eq!(def.scale, expected_scale, "{region:?} {species} scale");
+            assert!(def.height_m * def.scale[0] >= min_h);
+            assert!(def.height_m * def.scale[1] <= max_h);
         }
     }
 
@@ -9593,7 +9836,16 @@ mod tests {
         );
 
         let pt_roster = regional_groundcover_roster(FoliageRegion::Portugal);
-        for forbidden in ["gc_straw", "gc_clump", "gc_long_green", "gc_field"] {
+        for forbidden in [
+            "gc_straw",
+            "gc_clump",
+            "gc_long_green",
+            "gc_field",
+            "short_sorrel",
+            "short_wildgrass03",
+            "short_wildgrass02",
+            "short_servicepark",
+        ] {
             assert!(
                 pt_roster.iter().all(|d| d.id != forbidden),
                 "Portugal groundcover roster must exclude {forbidden}"
@@ -9606,22 +9858,15 @@ mod tests {
                 def.id
             );
         }
-        for required in [
-            "short_greengrass03",
-            "short_wildgrass02",
-            "short_wildgrass03",
-            "short_servicepark",
-        ] {
-            assert!(
-                pt_roster.iter().any(|d| d.id == required),
-                "Portugal groundcover roster must include {required}"
-            );
-        }
+        assert_eq!(pt_roster.len(), 1);
+        assert_eq!(pt_roster[0].id, "short_greengrass03");
+        assert_eq!(pt_roster[0].scale, [0.70, 1.45]);
 
         let pt_extras = regional_groundcover_extras_roster(FoliageRegion::Portugal);
         let willow = pt_extras.iter().find(|d| d.id == "gc_willow").unwrap();
         assert_eq!(willow.scale, [0.95, 1.65]);
         assert!(willow.verge_mix_weight > GC_WILLOW_DEF.verge_mix_weight);
+        assert!(pt_extras.iter().any(|d| d.id == "gc_broom"));
 
         let gr_roster = regional_groundcover_roster(FoliageRegion::Mediterranean);
         assert!(gr_roster.iter().any(|d| d.id == "gc_straw"));
@@ -9632,15 +9877,9 @@ mod tests {
         for raw in ["GRASS_PACK_YELLOW", "GRASS_CUT", "ThickGrass", "Reed_Tall"] {
             for seed in 0..24u32 {
                 let pt_def = pws_grass_species_def(FoliageRegion::Portugal, raw, seed).unwrap();
-                assert!(
-                    matches!(
-                        pt_def.id,
-                        "short_greengrass03"
-                            | "short_wildgrass02"
-                            | "short_wildgrass03"
-                            | "short_servicepark"
-                    ),
-                    "Portugal PWS {raw} must pick verified non-RVT green grass, got {}",
+                assert_eq!(
+                    pt_def.id, "short_greengrass03",
+                    "Portugal PWS {raw} must pick pure olive-green short_greengrass03, got {}",
                     pt_def.id
                 );
                 assert!(
@@ -9675,7 +9914,14 @@ mod tests {
             assert!(
                 !matches!(
                     inst.species.as_str(),
-                    "gc_straw" | "gc_clump" | "gc_long_green" | "gc_field"
+                    "gc_straw"
+                        | "gc_clump"
+                        | "gc_long_green"
+                        | "gc_field"
+                        | "short_sorrel"
+                        | "short_wildgrass03"
+                        | "short_wildgrass02"
+                        | "short_servicepark"
                 ),
                 "Portugal splat grass emitted forbidden species {}",
                 inst.species
@@ -9689,8 +9935,8 @@ mod tests {
         }
         assert!(pt_out.iter().any(|i| i.species == "short_greengrass03"));
 
-        // Tier-3 overlooks on Portugal must stay on verified non-RVT green grass with zero
-        // gc_straw or RVT-black species.
+        // Tier-3 overlooks on Portugal must stay on pure olive-green short_greengrass03 with zero
+        // gc_straw, DryGrass01-backed species, or RVT-black species.
         let route_far = vec![200.0f32; w * h];
         let road_far = vec![50.0f32; w * h];
         let far_grid = grass_grid(&route_far, &road_far, &classes, &heights, w, h, true);
@@ -9705,7 +9951,14 @@ mod tests {
             assert!(
                 !matches!(
                     inst.species.as_str(),
-                    "gc_straw" | "gc_clump" | "gc_long_green" | "gc_field"
+                    "gc_straw"
+                        | "gc_clump"
+                        | "gc_long_green"
+                        | "gc_field"
+                        | "short_sorrel"
+                        | "short_wildgrass03"
+                        | "short_wildgrass02"
+                        | "short_servicepark"
                 ),
                 "Portugal Tier-3 overlook emitted forbidden species {}",
                 inst.species
@@ -9795,5 +10048,311 @@ mod tests {
         assert!(near_out.iter().any(|i| i.species == "gc_straw"));
         assert!(near_out.iter().any(|i| i.species == "short_drygrass05"));
         assert_eq!(blocked_out.len(), 0, "Blocked layer must stay 0.0/m²");
+    }
+
+    #[test]
+    fn birch_and_aspen_route_to_silver_birch_on_summer_regions_only() {
+        for region in [
+            FoliageRegion::CentralEurope,
+            FoliageRegion::Wales,
+            FoliageRegion::Mediterranean,
+            FoliageRegion::TemperateRainforest,
+        ] {
+            for species in ["birch", "aspen", "BIRCH_S_01", "EUROPEAN_ASPEN_01"] {
+                let pool = regional_tree_pool(region, species);
+                assert_eq!(pool.len(), 6);
+                assert!(
+                    pool.iter().all(|(pkg, obj)| pkg.contains("Silverbirch")
+                        && obj.starts_with("SM_Silverbirch")),
+                    "{region:?} {species} must map to stock Silver Birch pool: {pool:?}"
+                );
+            }
+        }
+        assert!((stock_tree_crown_radius_m("SM_Silverbirch12") - 4.04).abs() < 1e-5);
+        assert!((stock_tree_crown_radius_m("SM_Silverbirch14") - 5.91).abs() < 1e-5);
+        // Winter regions keep bare Sweden birches instead of leafy green silver birches.
+        let nordic_birch = regional_tree_pool(FoliageRegion::NordicSnow, "birch");
+        assert!(
+            nordic_birch
+                .iter()
+                .all(|(pkg, _)| !pkg.contains("Silverbirch/"))
+        );
+        assert!(
+            nordic_birch
+                .iter()
+                .any(|(pkg, _)| pkg.contains("BirchBareSweden"))
+        );
+    }
+
+    #[test]
+    fn portugal_omits_sorrel_and_boosts_gravel_grass_and_verge_weights() {
+        let pt = regional_groundcover_roster(FoliageRegion::Portugal);
+        assert!(
+            pt.iter().all(|d| !matches!(
+                d.id,
+                "short_sorrel"
+                    | "short_wildgrass03"
+                    | "short_wildgrass02"
+                    | "short_servicepark"
+                    | "gc_straw"
+            )),
+            "Portugal groundcover must omit short_sorrel, DryGrass01-backed wildgrass/servicepark, and gc_straw"
+        );
+        assert_eq!(pt[0].weights, [1.14, 0.56, 0.55, 0.62, 0.19]);
+        let gravel_sum: f32 = pt.iter().map(|d| d.weights[2]).sum();
+        let verge_sum: f32 = pt.iter().map(|d| d.verge_weight).sum();
+        assert!((gravel_sum - 0.55).abs() < 1e-5, "got {gravel_sum}");
+        assert!((verge_sum - 2.15).abs() < 1e-5, "got {verge_sum}");
+        assert!(pt.iter().all(|d| d.override_materials.is_empty()));
+    }
+
+    #[test]
+    fn savanna_grass_cut_stays_compact_while_mediterranean_stays_golden_straw() {
+        assert_eq!(
+            PWS_SAVANNA_SHORT_CANDIDATES,
+            &["short_drygrass05", "gc_straw"]
+        );
+        let mut saw_dry05 = false;
+        let mut saw_straw = false;
+        for seed in 0..24u32 {
+            let ke = pws_grass_species_def(FoliageRegion::Savanna, "GRASS_CUT", seed).unwrap();
+            assert!(
+                matches!(ke.id, "short_drygrass05" | "gc_straw"),
+                "Savanna GRASS_CUT must stay compact drygrass/straw, got {}",
+                ke.id
+            );
+            assert!(
+                ke.scale[1] <= 1.25 + 1e-5,
+                "Savanna GRASS_CUT {} scale max {} exceeds 1.25",
+                ke.id,
+                ke.scale[1]
+            );
+            assert!(
+                ke.id != "gc_long_dry" && ke.id != "gc_long_halfdry",
+                "Savanna GRASS_CUT must never emit tall {}",
+                ke.id
+            );
+            saw_dry05 |= ke.id == "short_drygrass05";
+            saw_straw |= ke.id == "gc_straw";
+        }
+        assert!(saw_dry05 && saw_straw);
+
+        let straw = regional_groundcover_def(FoliageRegion::Savanna, "gc_straw").unwrap();
+        let high = regional_groundcover_def(FoliageRegion::Savanna, "gc_high").unwrap();
+        assert!(straw.weights[2] <= 0.12 + 1e-5 && straw.verge_weight <= 0.16 + 1e-5);
+        assert!(high.weights[2] <= 0.03 + 1e-5);
+
+        let gr_straw_hits = (0..24u32)
+            .filter(|&seed| {
+                pws_grass_species_def(FoliageRegion::Mediterranean, "GRASS_PACK_YELLOW", seed)
+                    .unwrap()
+                    .id
+                    == "gc_straw"
+            })
+            .count();
+        assert!(
+            gr_straw_hits >= 12,
+            "Mediterranean Greece must stay golden straw, got {gr_straw_hits}/24"
+        );
+    }
+
+    #[test]
+    fn curb_margin_clears_overhanging_grass_and_vertical_wall_crest_survives() {
+        assert!((CURB_EXCLUSION_MARGIN_M - 0.72).abs() < 1e-5);
+
+        // Vertical retaining wall along x = 8.0, y in [0, 16], rising z = 10 -> 14, plus a flat
+        // top-cap triangle at z = 14.0 over x in [8.0, 8.6] and a road cell at z = 10.0.
+        let wall_tris = [
+            ([8.0f32, 0.0, 10.0], [8.0, 16.0, 10.0], [8.0, 16.0, 14.0]),
+            ([8.0, 0.0, 10.0], [8.0, 16.0, 14.0], [8.0, 0.0, 14.0]),
+            ([8.0, 0.0, 14.0], [8.6, 0.0, 14.0], [8.6, 16.0, 14.0]),
+        ];
+        let (fw, fh) = (40usize, 32usize);
+        let mut field = RoadClearanceField {
+            origin_m: [0.0, 0.0],
+            cell_m: 0.5,
+            width: fw,
+            height: fh,
+            dist_m: vec![10.0; fw * fh],
+            road_z_m: vec![f32::NAN; fw * fh],
+            has_road: false,
+        };
+        // Pre-seed a road elevation right at the base of the wall (z = 10.0).
+        let base_idx = field.cell_index(8.1, 8.0).unwrap();
+        field.dist_m[base_idx] = 0.0;
+        field.road_z_m[base_idx] = 10.0;
+        field.apply_wall_and_curb_exclusions(&wall_tris, &[]);
+
+        // Road base and vertical masonry face stay blocked.
+        assert_eq!(field.sample_dist_3d_m(8.1, 8.0, 10.0), 0.0);
+        assert_eq!(field.sample_dist_3d_m(8.1, 8.0, 12.0), 0.0);
+        assert_eq!(field.sample_dist_3d_m(8.1, 8.0, 13.6), 0.0);
+        // Shrub perched at or above wall_crest_z - 0.30 m (13.70 m) survives.
+        assert!(field.sample_dist_3d_m(8.1, 8.0, 13.75).is_infinite());
+        assert!(field.sample_dist_3d_m(8.1, 8.0, 14.0).is_infinite());
+    }
+
+    #[test]
+    fn nz_density_pebble_matching_and_rocky_scarp_stone_scatter() {
+        let wales = regional_groundcover_roster(FoliageRegion::Wales);
+        let grass_sum: f32 = wales.iter().map(|d| d.weights[0]).sum();
+        let gravel_grass_sum: f32 = wales.iter().map(|d| d.weights[2]).sum();
+        let verge_sum: f32 = wales.iter().map(|d| d.verge_weight).sum();
+        assert!(grass_sum >= 1.40, "got {grass_sum}");
+        assert!(gravel_grass_sum >= 0.55, "got {gravel_grass_sum}");
+        assert!(verge_sum >= 2.10, "got {verge_sum}");
+
+        // TemperateRainforest (NZ) gets modest 0.15/m² extra verge grass on Bare edges <= 4 m.
+        let (w, h) = (40usize, 40usize);
+        let route0 = vec![0.0f32; w * h];
+        let road_near = vec![0.5f32; w * h];
+        let road_far = vec![12.0f32; w * h];
+        let bare = vec![GroundcoverClass::Bare; w * h];
+        let heights = vec![10.0f32; w * h];
+        let field = RoadClearanceField {
+            origin_m: [0.0, 0.0],
+            cell_m: 1.0,
+            width: w,
+            height: h,
+            dist_m: vec![20.0f32; w * h],
+            road_z_m: Vec::new(),
+            has_road: true,
+        };
+        let mut near_grid = grass_grid(&route0, &road_near, &bare, &heights, w, h, true);
+        near_grid.road_clearance = Some(&field);
+        let mut far_grid = grass_grid(&route0, &road_far, &bare, &heights, w, h, true);
+        far_grid.road_clearance = Some(&field);
+        let mut near_out = Vec::new();
+        let mut far_out = Vec::new();
+        generate_splat_grass(
+            &near_grid,
+            FoliageRegion::TemperateRainforest,
+            &mut near_out,
+        );
+        generate_splat_grass(&far_grid, FoliageRegion::TemperateRainforest, &mut far_out);
+        let area = (w * h) as f32;
+        assert!(
+            near_out.len() as f32 / area > far_out.len() as f32 / area + 0.12,
+            "NZ Bare verge near road must exceed distant Bare by ~0.15/m² (near={:.3}, far={:.3})",
+            near_out.len() as f32 / area,
+            far_out.len() as f32 / area
+        );
+
+        // Native WRCG pebble names must match pebble clearance.
+        assert!(is_stone_or_pebble_groundcover("PEBBLES_M_01"));
+        assert!(is_stone_or_pebble_groundcover(
+            "native_flora:pebbles_m_group"
+        ));
+        assert!(is_stone_or_pebble_groundcover("pebble"));
+
+        // RED_SCARPS and ROCKY_SOIL keep neutral stone/rock multipliers over plain Gravel.
+        let scarp_flags = classify_layer_flags("RED_SCARPS");
+        let rocky_flags = classify_layer_flags("ROCKY_SOIL");
+        let plain_flags = classify_layer_flags("Gravel");
+        assert!(scarp_flags.is_scarp() && scarp_flags.allows_stones());
+        assert!(rocky_flags.is_rocky() && rocky_flags.allows_stones());
+        assert!(!plain_flags.is_scarp() && !plain_flags.is_rocky());
+        let plain_stone = splat_extra_density(
+            &GC_STONE_DEF,
+            GroundcoverClass::Bare,
+            plain_flags,
+            5.0,
+            2.0,
+            1.0,
+        );
+        let scarp_stone = splat_extra_density(
+            &GC_STONE_DEF,
+            GroundcoverClass::Bare,
+            scarp_flags,
+            5.0,
+            2.0,
+            1.0,
+        );
+        let rocky_rock = splat_extra_density(
+            &GC_ROCK_DEF,
+            GroundcoverClass::Bare,
+            rocky_flags,
+            5.0,
+            2.0,
+            1.0,
+        );
+        let plain_rock = splat_extra_density(
+            &GC_ROCK_DEF,
+            GroundcoverClass::Bare,
+            plain_flags,
+            5.0,
+            2.0,
+            1.0,
+        );
+        assert!((scarp_stone / plain_stone - ROCKY_VERGE_STONE_MULT).abs() < 1e-5);
+        assert!((rocky_rock / plain_rock - ROCKY_VERGE_ROCK_MULT).abs() < 1e-5);
+    }
+
+    #[test]
+    fn stone_and_rock_groundcover_reject_steep_slopes_and_keep_flat_ground() {
+        let (w, h) = (32usize, 32usize);
+        let route_dist = vec![8.0f32; w * h];
+        let road_dist = vec![2.5f32; w * h];
+        let classes = vec![GroundcoverClass::Bare; w * h];
+        let flags = vec![GroundcoverLayerFlags::from_bits(GroundcoverLayerFlags::STONY); w * h];
+
+        let run_heightfield = |normal_z: f32| {
+            // dz/dx = tan(acos(normal_z)) so central-difference normal_z matches target exactly.
+            let dz_dx = (1.0 - normal_z * normal_z).sqrt() / normal_z;
+            let mut heights = Vec::with_capacity(w * h);
+            for _y in 0..h {
+                for x in 0..w {
+                    heights.push(10.0 + x as f32 * dz_dx);
+                }
+            }
+            let mut grid = grass_grid(&route_dist, &road_dist, &classes, &heights, w, h, true);
+            grid.layer_flags = Some(&flags);
+            let mut out = Vec::new();
+            generate_splat_groundcover_extras(&grid, FoliageRegion::Mediterranean, &mut out);
+            out.into_iter()
+                .filter(|i| matches!(i.species.as_str(), "gc_stone" | "gc_rock"))
+                .count()
+        };
+
+        assert_eq!(
+            run_heightfield(0.55),
+            0,
+            "gc_stone and gc_rock must be rejected on steep heightfield slopes (normal_z = 0.55)"
+        );
+        assert!(
+            run_heightfield(0.95) > 0,
+            "gc_stone and gc_rock must survive on gentle/flat ground (normal_z = 0.95)"
+        );
+
+        // Flat heightfield with steep surface-sampler wall (normal_z = 0.55) must also reject.
+        let flat_heights = vec![10.0f32; w * h];
+        let steep_dz_dx = (1.0 - 0.55_f32 * 0.55_f32).sqrt() / 0.55_f32;
+        let max_x = w as f32;
+        let max_y = h as f32;
+        let pos = [
+            [0.0, 0.0, 10.0],
+            [max_x, 0.0, 10.0 + max_x * steep_dz_dx],
+            [max_x, max_y, 10.0 + max_x * steep_dz_dx],
+            [0.0, max_y, 10.0],
+        ];
+        let sampler = TerrainSurfaceSampler::build(&pos, &[[0, 1, 2], [0, 2, 3]], &[0, 0]);
+        let mut sampler_grid =
+            grass_grid(&route_dist, &road_dist, &classes, &flat_heights, w, h, true);
+        sampler_grid.layer_flags = Some(&flags);
+        sampler_grid.surface_sampler = Some(&sampler);
+        let mut sampler_out = Vec::new();
+        generate_splat_groundcover_extras(
+            &sampler_grid,
+            FoliageRegion::Mediterranean,
+            &mut sampler_out,
+        );
+        assert_eq!(
+            sampler_out
+                .iter()
+                .filter(|i| matches!(i.species.as_str(), "gc_stone" | "gc_rock"))
+                .count(),
+            0,
+            "gc_stone and gc_rock must be rejected on steep surface_sampler walls (normal_z = 0.55)"
+        );
     }
 }

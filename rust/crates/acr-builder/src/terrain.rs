@@ -23,9 +23,25 @@ const CONFORM_SKIRT_LIFT_DIST_M: f32 = 1.0;
 const CONFORM_DEEP_SKIRT_LIFT_DIST_M: f32 = 3.5;
 /// Shallow downward deficit (meters) that uses the tight `1.0 m` skirt feather.
 const CONFORM_MAX_UPWARD_LIFT_M: f32 = 0.45;
-/// Maximum downward deficit (meters) lifted upward outside retaining-wall zones (deeper gaps
-/// `> 1.10 m` are bridges/viaducts and remain untouched).
+/// Maximum downward deficit (meters) lifted at full strength outside retaining-wall zones
+/// before C1 smoothstep fading to zero at [`CONFORM_SHOULDER_LIFT_FADE_END_M`].
 const CONFORM_MAX_SHOULDER_LIFT_M: f32 = 1.10;
+/// Downward deficit (meters) where shoulder upward lifting smoothly finishes fading to zero
+/// (bridges/viaducts `>= 2.20 m` remain completely untouched).
+const CONFORM_SHOULDER_LIFT_FADE_END_M: f32 = 2.20;
+/// Excess height above road edge (meters) where moderate roadside banks/snowbanks transition
+/// from the wide `2.5 m` verge feather to the tighter [`CONFORM_HIGH_BANK_SKIRT_M`] ease-out.
+const CONFORM_HIGH_BANK_START_M: f32 = 0.25;
+/// Excess height above road edge (meters) where the tighter embankment skirt reaches full weight.
+const CONFORM_HIGH_BANK_FULL_M: f32 = 0.45;
+/// Tight downward skirt (meters) for moderate elevated embankments/snowbanks (`se_02`, `se_06`)
+/// so terrain rising behind roadside snowbanks is never scooped into a dark recessed trough.
+const CONFORM_HIGH_BANK_SKIRT_M: f32 = 1.25;
+/// Excess height above road edge (meters) where steep open-air canyon walls begin blending back
+/// to the full `2.5 m` shoulder feather so sheer cliff faces do not snap vertically beside asphalt.
+const CONFORM_CANYON_WALL_START_M: f32 = 2.50;
+/// Excess height above road edge (meters) where open-air canyon walls use the full `2.5 m` feather.
+const CONFORM_CANYON_WALL_FULL_M: f32 = 4.00;
 /// Horizontal exclusion/recess margin (meters) around retaining wall footprints. With adaptive
 /// `0.5 m` terrain right up to walls, `0.75 m` clears residual bay/corner toes without gouging
 /// elevated yards/driveways behind the wall.
@@ -51,6 +67,18 @@ const CONFORM_WALL_RECESS_M: f32 = 0.20;
 /// Vertical crest-protection band (meters): terrain vertices with raw height
 /// `>= wall_crest_z - 0.50 m` are elevated yards/driveways/backfill and are never recessed.
 const CONFORM_WALL_CREST_PROTECT_M: f32 = 0.50;
+/// Depth thresholds (meters) below the road edge identifying buried retaining-wall foundations
+/// so road-shoulder vertices sitting near the road deck are never yanked down into a deep trench
+/// (`es_06`), while tall exterior downhill masonry faces (`es_09`) and truly low valley-floor
+/// vertices remain cleanly recessed at the wall toe.
+const CONFORM_WALL_BURIED_FOOT_M: f32 = 0.60;
+const CONFORM_DEEP_WALL_FOOT_M: f32 = 1.50;
+const CONFORM_WALL_EXTERIOR_DEEP_FOOT_M: f32 = 2.50;
+const CONFORM_WALL_EXTERIOR_PROTECT_DIST_M: f32 = 0.90;
+const CONFORM_WALL_ROAD_LIP_OLD_Z_BAND_M: f32 = 0.70;
+const CONFORM_WALL_ROAD_LIP_FULL_M: f32 = 0.75;
+const CONFORM_WALL_ROAD_LIP_FADE_END_M: f32 = 1.15;
+const CONFORM_WALL_ROAD_LIP_MAX_DROP_M: f32 = 0.25;
 /// Adaptive visual terrain subdivision constants (`2.0 m` base -> `4x4` `0.5 m` subquads).
 const ADAPTIVE_CORRIDOR_RADIUS_M: f32 = 8.0;
 const ADAPTIVE_HEIGHT_ERR_THRESHOLD_M: f32 = 0.10;
@@ -65,9 +93,31 @@ const CONFORM_CLIFF_PAD_M: f32 = 0.50;
 /// Maximum road-edge distance (meters) where shallow sunken pockets beside cliff AABBs may lift
 /// smoothly up to road grade so cliff-side shoulders leave no vertical ledge.
 const CONFORM_CLIFF_ALLOW_LIFT_DIST_M: f32 = 1.50;
-/// Maximum downward deficit (meters) lifted upward on gentle cliff-adjacent shoulders (deeper
-/// drops and overhanging cliff faces remain untouched).
+/// Maximum downward deficit (meters) lifted at full strength on cliff-adjacent shoulders
+/// before C1 smoothstep fading to zero at [`CONFORM_CLIFF_LIFT_FADE_END_M`].
 const CONFORM_CLIFF_MAX_LIFT_M: f32 = 0.65;
+/// Downward deficit (meters) where cliff-adjacent upward lifting finishes fading to zero
+/// beyond [`CONFORM_CLIFF_LIP_DIST_M`] from the road lip.
+const CONFORM_CLIFF_LIFT_FADE_END_M: f32 = 1.55;
+/// Road-lip distance (meters) within which cliff-adjacent lift bounds blend smoothly up to
+/// [`CONFORM_MAX_SHOULDER_LIFT_M`] / [`CONFORM_SHOULDER_LIFT_FADE_END_M`] so no vertical step
+/// opens directly against the asphalt edge next to a retaining or rock wall (`es_06`).
+const CONFORM_CLIFF_LIP_DIST_M: f32 = 1.0;
+
+fn smoothstep01(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn shoulder_deficit_fade(deficit: f32, full_lift_m: f32, zero_lift_m: f32) -> f32 {
+    if deficit <= full_lift_m {
+        1.0
+    } else if deficit >= zero_lift_m {
+        0.0
+    } else {
+        1.0 - smoothstep01((deficit - full_lift_m) / (zero_lift_m - full_lift_m))
+    }
+}
 /// Distance (meters) around concrete curb/border aprons where terrain stays recessed below curb base.
 const CONFORM_CURB_MARGIN_M: f32 = 0.65;
 /// Minimum recess (meters) enforced below concrete curb/gutter base Z in all conform branches.
@@ -2277,32 +2327,34 @@ impl RoadShoulderConformer {
 
         if allow_recess
             && (!in_road_interior || toe_grazing_bulge)
-            && let Some(target) = self.eval_wall_river_recess(
-                x,
-                y,
-                old_z,
-                best_edge_z,
-                in_shoulder,
-                toe_grazing_bulge,
-            )
+            && let Some(target) =
+                self.eval_wall_river_recess(x, y, old_z, best_edge_z, dist, toe_grazing_bulge)
         {
             return (target, false, in_shoulder.then_some(best_edge_z));
         }
 
         let (mut z, is_inside_road, edge_opt) = if let Some(z_road) = inside_z {
             let deficit = z_road - old_z;
-            let skip_lift = deficit > CONFORM_MAX_SHOULDER_LIFT_M
-                || (deficit > CONFORM_CLIFF_MAX_LIFT_M && self.is_near_cliff(x, y))
-                || (deficit > CONFORM_MAX_UPWARD_LIFT_M
-                    && self.query_wall_footprint_full(x, y, old_z).0);
-            let z = if skip_lift {
-                // Leave bridges (> 1.10 m), deep cliff pockets (> 0.45 m), and buried
-                // retaining-wall faces below road Z instead of thrusting terrain through rock.
-                old_z
-            } else {
+            let z = if deficit <= 0.0 {
                 // Baked road surface lives directly on the terrain tile: conform terrain vertices
                 // FLUSH (`0.0 cm`) to the road elevation so visual Z == `BakedData` collision Z.
                 z_road
+            } else if deficit > CONFORM_MAX_UPWARD_LIFT_M
+                && self.query_wall_footprint_full(x, y, old_z).0
+            {
+                // Leave buried retaining-wall faces below road Z instead of thrusting terrain
+                // through masonry.
+                old_z
+            } else {
+                // Smoothly fade upward lift across `[1.10 m, 2.20 m]` to match
+                // `eval_shoulder_edge_height` at the road lip (`d = 0`) with zero binary cliff
+                // cutoff while keeping bridges/viaducts (`>= 2.20 m`) untouched.
+                let fade = shoulder_deficit_fade(
+                    deficit,
+                    CONFORM_MAX_SHOULDER_LIFT_M,
+                    CONFORM_SHOULDER_LIFT_FADE_END_M,
+                );
+                old_z + deficit * fade
             };
             (z, true, None)
         } else if has_edge {
@@ -2323,9 +2375,10 @@ impl RoadShoulderConformer {
         y: f32,
         old_z: f32,
         best_edge_z: f32,
-        in_shoulder: bool,
+        edge_dist: f32,
         toe_grazing_bulge: bool,
     ) -> Option<f32> {
+        let in_shoulder = edge_dist <= CONFORM_SHOULDER_M;
         let (near_wall, wall_base_z, wall_crest_z, is_behind_uphill) =
             self.query_wall_footprint_full(x, y, old_z);
         let river_z = if toe_grazing_bulge {
@@ -2361,7 +2414,33 @@ impl RoadShoulderConformer {
                         })
                     };
                     if below_ceiling {
-                        target = target.min(rz - CONFORM_WALL_RECESS_M);
+                        let mut wall_target = rz - CONFORM_WALL_RECESS_M;
+                        let tall_exterior_face = edge_dist > CONFORM_WALL_EXTERIOR_PROTECT_DIST_M
+                            && wall_base_z.is_some_and(|wz| {
+                                wz < best_edge_z - CONFORM_WALL_EXTERIOR_DEEP_FOOT_M
+                            });
+                        let buried_wall_at_road_lip = in_shoulder
+                            && !tall_exterior_face
+                            && edge_dist < CONFORM_WALL_ROAD_LIP_FADE_END_M
+                            && old_z >= best_edge_z - CONFORM_WALL_ROAD_LIP_OLD_Z_BAND_M
+                            && wall_base_z.is_some_and(|wz| {
+                                wz < best_edge_z - CONFORM_DEEP_WALL_FOOT_M
+                                    || (wz < best_edge_z - CONFORM_WALL_BURIED_FOOT_M
+                                        && old_z <= best_edge_z)
+                            });
+                        if buried_wall_at_road_lip {
+                            let lip_w = 1.0
+                                - smoothstep01(
+                                    (edge_dist - CONFORM_WALL_ROAD_LIP_FULL_M)
+                                        / (CONFORM_WALL_ROAD_LIP_FADE_END_M
+                                            - CONFORM_WALL_ROAD_LIP_FULL_M),
+                                );
+                            let lip_floor = best_edge_z - CONFORM_WALL_ROAD_LIP_MAX_DROP_M;
+                            if lip_floor > wall_target {
+                                wall_target += (lip_floor - wall_target) * lip_w;
+                            }
+                        }
+                        target = target.min(wall_target);
                     }
                 }
             }
@@ -2406,13 +2485,29 @@ impl RoadShoulderConformer {
             return old_z;
         }
         // Feather the `2.5 m` outside shoulder smoothly from the exact road edge elevation
-        // (`dist = 0`) into surrounding high terrain. For low terrain beneath hovering road
-        // edges, keep the tight `1.0 m` feather for shallow dips (`<= 0.45 m`) and smoothly
-        // expand to `3.5 m` for `0.45..1.10 m` drops outside retaining-wall zones.
+        // (`dist = 0`) into surrounding high terrain, tightening moderate roadside embankments /
+        // snowbanks (`0.45..2.50 m` above edge) to a `1.25 m` zero-initial-slope `smoothstep01`
+        // skirt so snow hillsides are never scooped into troughs (`se_02`, `se_06`) and `0.5 m`
+        // road-lip chords stay below curved/banked asphalt (`es_06`, `fr_09`). Steep open-air
+        // canyon walls (`>= 4.0 m`) retain the full `2.5 m` feather.
         if old_z > best_edge_z && dist < CONFORM_SHOULDER_M {
-            let s = (dist / CONFORM_SHOULDER_M).clamp(0.0, 1.0);
-            let blend = s * s * (3.0 - 2.0 * s);
-            return best_edge_z + (old_z - best_edge_z) * blend;
+            let excess = old_z - best_edge_z;
+            let wide_blend = smoothstep01(dist / CONFORM_SHOULDER_M);
+            let high_bank_w = smoothstep01(
+                (excess - CONFORM_HIGH_BANK_START_M)
+                    / (CONFORM_HIGH_BANK_FULL_M - CONFORM_HIGH_BANK_START_M),
+            ) * (1.0
+                - smoothstep01(
+                    (excess - CONFORM_CANYON_WALL_START_M)
+                        / (CONFORM_CANYON_WALL_FULL_M - CONFORM_CANYON_WALL_START_M),
+                ));
+            let blend = if high_bank_w > 0.0 {
+                let tight_blend = smoothstep01(dist / CONFORM_HIGH_BANK_SKIRT_M);
+                wide_blend + (tight_blend - wide_blend) * high_bank_w
+            } else {
+                wide_blend
+            };
+            return best_edge_z + excess * blend;
         }
         if old_z >= best_edge_z {
             return old_z;
@@ -2427,19 +2522,34 @@ impl RoadShoulderConformer {
         } else {
             raw_lift_dist
         };
-        let blocked_by_cliff = near_cliff
-            && (deficit > CONFORM_CLIFF_MAX_LIFT_M || dist > CONFORM_CLIFF_ALLOW_LIFT_DIST_M);
-        let allow_lift = deficit <= CONFORM_MAX_SHOULDER_LIFT_M
-            && dist < lift_dist
-            && !blocked_by_cliff
-            && !(deficit > CONFORM_MAX_UPWARD_LIFT_M
-                && self.query_wall_footprint_full(x, y, old_z).0);
-        if !allow_lift {
+        if dist >= lift_dist {
             return old_z;
         }
-        let t = (1.0 - dist / lift_dist).clamp(0.0, 1.0);
-        let lift_w = t * t * (3.0 - 2.0 * t);
-        old_z + deficit * lift_w
+        if deficit > CONFORM_MAX_UPWARD_LIFT_M && self.query_wall_footprint_full(x, y, old_z).0 {
+            return old_z;
+        }
+        let (full_lift_m, fade_end_m) = if near_cliff {
+            // Within the immediate road lip (`d < 1.0 m`), smoothly blend up to normal shoulder
+            // lift bounds so retaining/rock walls never carve a vertical hole against asphalt.
+            let lip_w = 1.0 - smoothstep01(dist / CONFORM_CLIFF_LIP_DIST_M);
+            (
+                CONFORM_CLIFF_MAX_LIFT_M
+                    + (CONFORM_MAX_SHOULDER_LIFT_M - CONFORM_CLIFF_MAX_LIFT_M) * lip_w,
+                CONFORM_CLIFF_LIFT_FADE_END_M
+                    + (CONFORM_SHOULDER_LIFT_FADE_END_M - CONFORM_CLIFF_LIFT_FADE_END_M) * lip_w,
+            )
+        } else {
+            (
+                CONFORM_MAX_SHOULDER_LIFT_M,
+                CONFORM_SHOULDER_LIFT_FADE_END_M,
+            )
+        };
+        let fade = shoulder_deficit_fade(deficit, full_lift_m, fade_end_m);
+        if fade <= 0.0 {
+            return old_z;
+        }
+        let lift_w = smoothstep01(1.0 - dist / lift_dist);
+        old_z + deficit * lift_w * fade
     }
 
     /// Evaluate the conformed terrain height at `(x, y, old_z)` in WRCG meters.
@@ -3847,6 +3957,7 @@ struct AdaptiveLatticeCtx<'a> {
     base_z: &'a [f32],
     remap: &'a mut [u32],
     local_pos: &'a mut Vec<[f32; 3]>,
+    vert_elig: &'a mut Vec<f32>,
     accum_norm: &'a mut Vec<Vec3>,
     indices: &'a mut Vec<u32>,
 }
@@ -3861,10 +3972,18 @@ impl AdaptiveLatticeCtx<'_> {
         let step_m = TILE_BASE_CELL_M / self.sub as f32;
         let wx = self.x0 + lx as f32 * step_m;
         let wy = self.y0 + ly as f32 * step_m;
+        let is_tile_border = lx == 0 || lx + 1 == self.stride || ly == 0 || ly + 1 == self.stride;
+        let mut elig = 0.0f32;
         let wz = if lx.is_multiple_of(self.sub) && ly.is_multiple_of(self.sub) {
             let cx = lx / self.sub;
             let cy = ly / self.sub;
-            self.base_z[cy * TILE_BASE_VERTS + cx]
+            let z = self.base_z[cy * TILE_BASE_VERTS + cx];
+            if let Some(s1c) = self.input.section1_conformer
+                && !is_tile_border
+            {
+                elig = s1c.eval_recess_base(wx, wy, z, false).1;
+            }
+            z
         } else {
             let cx = (lx / self.sub).min(TILE_BASE_CELLS - 1);
             let cy = (ly / self.sub).min(TILE_BASE_CELLS - 1);
@@ -3880,11 +3999,20 @@ impl AdaptiveLatticeCtx<'_> {
                     z = sc.eval_visual_height(wx, wy, z);
                 }
                 if let Some(s1c) = self.input.section1_conformer {
-                    z = s1c.eval_recessed_height(wx, wy, z);
+                    let (rz, w) = s1c.eval_recess_base(wx, wy, z, false);
+                    z = rz;
+                    if !is_tile_border {
+                        elig = w;
+                    }
                 }
                 z
             } else {
                 // `base_z` is already conformed and recessed, so avoid applying `sc`/`s1c` twice.
+                if let Some(s1c) = self.input.section1_conformer
+                    && !is_tile_border
+                {
+                    elig = s1c.eval_recess_base(wx, wy, bilin_z, false).1;
+                }
                 bilin_z
             }
         };
@@ -3895,6 +4023,9 @@ impl AdaptiveLatticeCtx<'_> {
             -(wy - shift[1]) * 100.0,
             (wz - shift[2]) * 100.0,
         ]);
+        if self.input.section1_conformer.is_some() {
+            self.vert_elig.push(elig);
+        }
         self.accum_norm.push(Vec3::ZERO);
         self.remap[slot] = idx;
         idx
@@ -4084,6 +4215,50 @@ impl AdaptiveLatticeCtx<'_> {
                 self.emit_tri(vm, vb, ctr);
             } else {
                 self.emit_tri(va, vb, ctr);
+            }
+        }
+    }
+
+    fn emit_plan_cells(&mut self, plan: &AdaptiveTilePlan, sub_u8: u8, borders: &TileBorderMap) {
+        let sub = self.sub;
+        for cy in 0..TILE_BASE_CELLS {
+            for cx in 0..TILE_BASE_CELLS {
+                let ci = cy * TILE_BASE_CELLS + cx;
+                let cnt = plan.cell_tri_count[ci];
+                if cnt == 0 {
+                    continue;
+                }
+                if cnt != 2 {
+                    if let Some(ptris) = plan.partial_tris.get(&(cx as u8, cy as u8)) {
+                        for &tri in ptris {
+                            let mut lv = [0u32; 3];
+                            for k in 0..3 {
+                                let p = self.input.visual_positions_2m_m[tri[k] as usize];
+                                let gx = ((p[0] - self.x0) / TILE_BASE_CELL_M).round() as usize;
+                                let gy = ((p[1] - self.y0) / TILE_BASE_CELL_M).round() as usize;
+                                lv[k] = self.get_vert(gx * sub, gy * sub);
+                            }
+                            self.emit_tri(lv[0], lv[1], lv[2]);
+                        }
+                    }
+                    continue;
+                }
+                let bx = cx * sub;
+                let by = cy * sub;
+                if !plan.subdiv_mask[ci] {
+                    let v00 = self.get_vert(bx, by);
+                    let v10 = self.get_vert(bx + sub, by);
+                    let v11 = self.get_vert(bx + sub, by + sub);
+                    let v01 = self.get_vert(bx, by + sub);
+                    self.emit_quad(v00, v10, v11, v01);
+                    continue;
+                }
+                let edges = borders.cell_edges(plan, sub_u8, cx, cy);
+                if sub == 4 {
+                    self.emit_subdiv_cell_4(bx, by, edges);
+                } else {
+                    self.emit_subdiv_cell_2(bx, by, edges);
+                }
             }
         }
     }
@@ -4433,6 +4608,80 @@ impl TileBorderMap {
     }
 }
 
+fn relax_adaptive_tile_clearance(
+    s1c: &RoadShoulderConformer,
+    shift_m: [f32; 3],
+    local_pos: &mut [[f32; 3]],
+    vert_elig: &[f32],
+    indices: &[u32],
+    accum_norm: &mut [Vec3],
+) {
+    if indices.is_empty() || s1c.road_tris.is_empty() || vert_elig.len() != local_pos.len() {
+        return;
+    }
+    let mut remap: HashMap<u32, u32> = HashMap::new();
+    let mut orig_verts: Vec<u32> = Vec::new();
+    let mut compact_pos: Vec<[f32; 3]> = Vec::new();
+    let mut compact_elig: Vec<f32> = Vec::new();
+    let mut compact_tris: Vec<[u32; 3]> = Vec::new();
+    for tri in indices.as_chunks::<3>().0 {
+        if vert_elig[tri[0] as usize] <= 0.0
+            && vert_elig[tri[1] as usize] <= 0.0
+            && vert_elig[tri[2] as usize] <= 0.0
+        {
+            continue;
+        }
+        let mut ct = [0u32; 3];
+        for (k, &vi) in tri.iter().enumerate() {
+            ct[k] = *remap.entry(vi).or_insert_with(|| {
+                let ci = compact_pos.len() as u32;
+                let p = local_pos[vi as usize];
+                orig_verts.push(vi);
+                compact_pos.push([
+                    p[0] * 0.01 + shift_m[0],
+                    -p[1] * 0.01 + shift_m[1],
+                    p[2] * 0.01 + shift_m[2],
+                ]);
+                compact_elig.push(vert_elig[vi as usize]);
+                ci
+            });
+        }
+        compact_tris.push(ct);
+    }
+    if compact_tris.is_empty() {
+        return;
+    }
+    let orig_z: Vec<f32> = compact_pos.iter().map(|p| p[2]).collect();
+    let mut seen = Vec::new();
+    let mut constraints = Vec::new();
+    for &ct in &compact_tris {
+        s1c.collect_tri_clearance_constraints(&compact_pos, ct, &mut seen, &mut constraints);
+    }
+    if constraints.is_empty() {
+        return;
+    }
+    relax_clearance_constraints(&mut compact_pos, &compact_elig, &constraints, false);
+    let mut moved = false;
+    for ((&orig_vi, p), &oz) in orig_verts.iter().zip(&compact_pos).zip(&orig_z) {
+        if (p[2] - oz).abs() > 1e-6 {
+            local_pos[orig_vi as usize][2] = (p[2] - shift_m[2]) * 100.0;
+            moved = true;
+        }
+    }
+    if moved {
+        accum_norm.fill(Vec3::ZERO);
+        for tri in indices.as_chunks::<3>().0 {
+            let a = Vec3::from_array(local_pos[tri[0] as usize]);
+            let b = Vec3::from_array(local_pos[tri[1] as usize]);
+            let c = Vec3::from_array(local_pos[tri[2] as usize]);
+            let fnrm = (c - a).cross(b - a);
+            accum_norm[tri[0] as usize] += fnrm;
+            accum_norm[tri[1] as usize] += fnrm;
+            accum_norm[tri[2] as usize] += fnrm;
+        }
+    }
+}
+
 fn emit_adaptive_tile(
     plan: AdaptiveTilePlan,
     base_z: &[f32],
@@ -4453,6 +4702,11 @@ fn emit_adaptive_tile(
     let stride = TILE_BASE_CELLS * sub + 1;
     let mut remap = vec![u32::MAX; stride * stride];
     let mut local_pos = Vec::with_capacity(TILE_BASE_VERTS * TILE_BASE_VERTS * 2);
+    let mut vert_elig = if input.section1_conformer.is_some() {
+        Vec::with_capacity(TILE_BASE_VERTS * TILE_BASE_VERTS * 2)
+    } else {
+        Vec::new()
+    };
     let mut accum_norm = Vec::with_capacity(TILE_BASE_VERTS * TILE_BASE_VERTS * 2);
     let mut indices = Vec::with_capacity(TILE_BASE_CELLS * TILE_BASE_CELLS * 8);
     let x0 = plan.tx as f32 * TILE_SIZE_M;
@@ -4469,49 +4723,22 @@ fn emit_adaptive_tile(
         base_z,
         remap: &mut remap,
         local_pos: &mut local_pos,
+        vert_elig: &mut vert_elig,
         accum_norm: &mut accum_norm,
         indices: &mut indices,
     };
 
-    for cy in 0..TILE_BASE_CELLS {
-        for cx in 0..TILE_BASE_CELLS {
-            let ci = cy * TILE_BASE_CELLS + cx;
-            let cnt = plan.cell_tri_count[ci];
-            if cnt == 0 {
-                continue;
-            }
-            if cnt != 2 {
-                if let Some(ptris) = plan.partial_tris.get(&(cx as u8, cy as u8)) {
-                    for &tri in ptris {
-                        let mut lv = [0u32; 3];
-                        for k in 0..3 {
-                            let p = input.visual_positions_2m_m[tri[k] as usize];
-                            let gx = ((p[0] - x0) / TILE_BASE_CELL_M).round() as usize;
-                            let gy = ((p[1] - y0) / TILE_BASE_CELL_M).round() as usize;
-                            lv[k] = ctx.get_vert(gx * sub, gy * sub);
-                        }
-                        ctx.emit_tri(lv[0], lv[1], lv[2]);
-                    }
-                }
-                continue;
-            }
-            let bx = cx * sub;
-            let by = cy * sub;
-            if !plan.subdiv_mask[ci] {
-                let v00 = ctx.get_vert(bx, by);
-                let v10 = ctx.get_vert(bx + sub, by);
-                let v11 = ctx.get_vert(bx + sub, by + sub);
-                let v01 = ctx.get_vert(bx, by + sub);
-                ctx.emit_quad(v00, v10, v11, v01);
-                continue;
-            }
-            let edges = borders.cell_edges(&plan, sub_u8, cx, cy);
-            if sub == 4 {
-                ctx.emit_subdiv_cell_4(bx, by, edges);
-            } else {
-                ctx.emit_subdiv_cell_2(bx, by, edges);
-            }
-        }
+    ctx.emit_plan_cells(&plan, sub_u8, borders);
+
+    if let Some(s1c) = input.section1_conformer {
+        relax_adaptive_tile_clearance(
+            s1c,
+            input.shift_m,
+            &mut local_pos,
+            &vert_elig,
+            &indices,
+            &mut accum_norm,
+        );
     }
 
     let normals = accum_norm
@@ -6274,16 +6501,21 @@ mod tests {
         let mut terrain_pos = vec![
             [5.0f32, 5.9, 403.55], // inside road within wall margin, -1.10 m buried -> untouched
             [5.0, 6.26, 404.19],   // within wall margin, -0.46 m buried -> untouched/recessed
-            [15.0, 6.26, 403.30],  // outside wall, bridge drop -1.35 m (> 1.10 m) -> untouched
-            [15.0, 6.26, 403.90],  // outside wall, -0.75 m hovering edge -> lifts smoothly!
-            [15.0, 8.00, 403.90],  // outside wall, 2.0 m out across 3.5 m feather -> partial lift
-            [15.0, 9.60, 403.90],  // outside wall, 3.6 m out (> 3.5 m feather) -> untouched
-            [15.0, 6.26, 404.25],  // shallow -0.40 m dip (<= 0.45 m) still lifts over 1.0 m
+            [15.0, 6.26, 403.30], // outside wall, -1.35 m fade zone [1.10, 2.20] -> smooth partial lift
+            [15.0, 6.26, 403.90], // outside wall, -0.75 m hovering edge -> lifts smoothly!
+            [15.0, 8.00, 403.90], // outside wall, 2.0 m out across 3.5 m feather -> partial lift
+            [15.0, 9.60, 403.90], // outside wall, 3.6 m out (> 3.5 m feather) -> untouched
+            [15.0, 6.26, 404.25], // shallow -0.40 m dip (<= 0.45 m) still lifts over 1.0 m
+            [15.0, 6.26, 402.15], // outside wall, true bridge drop -2.50 m (>= 2.20 m) -> untouched
         ];
         conform_terrain_with_conformer(&mut terrain_pos, &sc);
         assert!((terrain_pos[0][2] - 403.55).abs() < 1e-5);
         assert!(terrain_pos[1][2] <= 404.19 + 1e-5);
-        assert!((terrain_pos[2][2] - 403.30).abs() < 1e-5);
+        assert!(
+            terrain_pos[2][2] > 403.30 && terrain_pos[2][2] < 404.65,
+            "-1.35 m drop inside [1.10, 2.20] fade must lift smoothly without a binary cliff step, got {}",
+            terrain_pos[2][2]
+        );
         assert!(
             terrain_pos[3][2] > 404.55 && terrain_pos[3][2] <= 404.65 + 1e-5,
             "jp_08/jp_09 hovering edge (-0.75 m) must lift smoothly, got {}",
@@ -6296,6 +6528,11 @@ mod tests {
         );
         assert!((terrain_pos[5][2] - 403.90).abs() < 1e-5);
         assert!(terrain_pos[6][2] > 404.55 && terrain_pos[6][2] <= 404.65 + 1e-5);
+        assert!(
+            (terrain_pos[7][2] - 402.15).abs() < 1e-5,
+            "bridge drop >= 2.20 m must remain untouched, got {}",
+            terrain_pos[7][2]
+        );
     }
 
     #[test]
@@ -6839,8 +7076,9 @@ mod tests {
         };
         let sub = 4usize;
         let stride = TILE_BASE_CELLS * sub + 1;
-        let (mut remap, mut local_pos, mut accum_norm, mut indices) = (
+        let (mut remap, mut local_pos, mut vert_elig, mut accum_norm, mut indices) = (
             vec![u32::MAX; stride * stride],
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -6855,6 +7093,7 @@ mod tests {
             base_z: &base_z,
             remap: &mut remap,
             local_pos: &mut local_pos,
+            vert_elig: &mut vert_elig,
             accum_norm: &mut accum_norm,
             indices: &mut indices,
         };
@@ -7044,8 +7283,9 @@ mod tests {
             [23.0, 8.0, 9.60], // 6: z-fighting riverbed inside river (riv_z + 0.10) -> recessed to 9.35 (-0.15 m)
             [23.0, 5.0, 10.00], // 7: river under road asphalt -> stays flush at 10.0 (no trench)
             [26.15, 8.0, 9.60], // 8: 0.15 m river bank margin (<= 0.25 m) -> recessed to 9.35 (-0.15 m)
-            [4.0, 6.3, 9.20],   // 9: deep cliff pocket (0.80 m > 0.45 m) -> stays unlifted at 9.20
+            [4.0, 6.3, 9.20],   // 9: 0.80 m cliff pocket near road lip (0.30 m) -> smooth lip lift
             [13.0, 6.25, 11.94], // 10: well above curb (> +1.50 m ceiling) -> not recessed to 9.91
+            [4.0, 6.3, 7.50],   // 11: deep 2.50 m cliff wall -> stays unlifted at 7.50
         ];
         conform_terrain_with_conformer(&mut pos, &sc);
 
@@ -7083,14 +7323,19 @@ mod tests {
             pos[8][2]
         );
         assert!(
-            (pos[9][2] - 9.20).abs() < 1e-5,
-            "deep cliff pocket (> 0.45 m) must remain unlifted, got {}",
+            pos[9][2] > 9.20 && pos[9][2] <= 10.0 + 1e-5,
+            "0.80 m cliff pocket near road lip must lift smoothly without a vertical hole, got {}",
             pos[9][2]
         );
         assert!(
             pos[10][2] > 10.0,
             "terrain > 1.50 m above curb base must bypass curb ceiling (9.91) and follow shoulder feather, got {}",
             pos[10][2]
+        );
+        assert!(
+            (pos[11][2] - 7.50).abs() < 1e-5,
+            "deep 2.50 m cliff drop must remain unlifted, got {}",
+            pos[11][2]
         );
     }
 
@@ -7696,7 +7941,7 @@ mod tests {
     }
 
     #[test]
-    fn cliff_adjacent_sunken_shoulder_lifts_only_shallow_deficit() {
+    fn cliff_adjacent_sunken_shoulder_fades_smoothly_and_preserves_deep_drops() {
         let road_tris = [
             ([0.0f32, 0.0, 10.0], [20.0, 0.0, 10.0], [20.0, 6.0, 10.0]),
             ([0.0, 0.0, 10.0], [20.0, 6.0, 10.0], [0.0, 6.0, 10.0]),
@@ -7704,8 +7949,11 @@ mod tests {
         let sc = RoadShoulderConformer::build(&road_tris)
             .with_cliff_footprints(&[([0.0f32, 5.5], [20.0, 12.0])]);
         let mut pts = vec![
-            [10.0f32, 6.20, 9.42], // 0.58 m deficit (<= 0.65 m), 0.20 m out -> lifts smoothly
-            [10.0, 6.20, 9.25],    // deep 0.75 m deficit (> 0.65 m) -> stays suppressed
+            [10.0f32, 6.20, 9.42], // 0: 0.58 m deficit (<= 0.65 m), 0.20 m out -> lifts smoothly
+            [10.0, 6.20, 9.25],    // 1: 0.75 m deficit at road lip (0.20 m) -> smooth lip lift
+            [10.0, 7.05, 8.90],    // 2: 1.10 m deficit at 1.05 m -> partial fade in [0.65, 1.55]
+            [10.0, 6.20, 7.50],    // 3: deep 2.50 m cliff drop at 0.20 m -> stays suppressed
+            [10.0, 7.10, 8.40],    // 4: 1.60 m deficit at 1.10 m (>= 1.55 m) -> stays suppressed
         ];
         conform_terrain_with_conformer(&mut pts, &sc);
         assert!(
@@ -7714,9 +7962,24 @@ mod tests {
             pts[0][2]
         );
         assert!(
-            (pts[1][2] - 9.25).abs() < 1e-5,
-            "deep cliff pocket (> 0.65 m) must stay unlifted, got {}",
+            pts[1][2] > 9.85 && pts[1][2] <= 10.0 + 1e-5,
+            "road-lip cliff pocket (0.75 m at 0.20 m) must lift smoothly without a hole, got {}",
             pts[1][2]
+        );
+        assert!(
+            pts[2][2] > 8.90 && pts[2][2] < 9.20,
+            "outer cliff fade (1.10 m at 1.05 m) must lift partially, got {}",
+            pts[2][2]
+        );
+        assert!(
+            (pts[3][2] - 7.50).abs() < 1e-5,
+            "deep cliff drop (2.50 m) must stay unlifted, got {}",
+            pts[3][2]
+        );
+        assert!(
+            (pts[4][2] - 8.40).abs() < 1e-5,
+            "outer cliff drop (1.60 m at 1.10 m) must stay unlifted, got {}",
+            pts[4][2]
         );
     }
 
@@ -7830,6 +8093,295 @@ mod tests {
         assert!(
             (got - expected).abs() < 0.001,
             "rendered 0.5 m sampler mismatch: got={got}, expected={expected}"
+        );
+    }
+
+    #[test]
+    fn shoulder_lift_ramp_is_continuous_across_065_and_110_and_leaves_bridges_untouched() {
+        let road_tris = [
+            ([0.0f32, 0.0, 10.0], [20.0, 0.0, 10.0], [20.0, 6.0, 10.0]),
+            ([0.0, 0.0, 10.0], [20.0, 6.0, 10.0], [0.0, 6.0, 10.0]),
+        ];
+        let normal_sc = RoadShoulderConformer::build(&road_tris);
+        let cliff_sc = RoadShoulderConformer::build(&road_tris)
+            .with_cliff_footprints(&[([0.0f32, 5.5], [20.0, 12.0])]);
+
+        for (label, sc, dists) in [
+            ("normal", &normal_sc, [0.0f32, 0.25, 0.80]),
+            ("cliff", &cliff_sc, [0.0f32, 0.25, 1.05]),
+        ] {
+            for dist in dists {
+                let mut prev_z: Option<f32> = None;
+                for step in 0..=52 {
+                    let deficit = step as f32 * 0.05; // 0.00..=2.60 m
+                    let old_z = 10.0 - deficit;
+                    let z = sc.eval_shoulder_edge_height(10.0, 6.0 + dist, old_z, dist, 10.0);
+                    if let Some(pz) = prev_z {
+                        let jump = (z - pz).abs();
+                        assert!(
+                            jump <= 0.25,
+                            "{label} shoulder dist={dist:.2} jumped {jump:.3} m across deficit {:.2}->{deficit:.2}",
+                            deficit - 0.05
+                        );
+                    }
+                    if dist == 0.0 {
+                        let inside_z = sc.eval_point_with_options(10.0, 5.99, old_z, true).0;
+                        assert!(
+                            (z - inside_z).abs() < 1e-5,
+                            "{label} lip mismatch at deficit={deficit:.2}: shoulder={z}, inside={inside_z}"
+                        );
+                    }
+                    if deficit >= 2.50 {
+                        assert!(
+                            (z - old_z).abs() < 1e-5,
+                            "{label} tall bridge/cliff deficit={deficit:.2} must not lift, got {z} vs {old_z}"
+                        );
+                    }
+                    prev_z = Some(z);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_snowbank_embankment_does_not_carve_trough_behind_125cm_skirt() {
+        let road_tris = [
+            ([0.0f32, 0.0, 10.0], [20.0, 0.0, 10.0], [20.0, 6.0, 10.0]),
+            ([0.0, 0.0, 10.0], [20.0, 6.0, 10.0], [0.0, 6.0, 10.0]),
+        ];
+        let distances = [0.0f32, 0.25, 0.50, 1.00, 1.25, 1.50, 2.00, 2.50];
+        let mut bank_pos: Vec<[f32; 3]> =
+            distances.iter().map(|&d| [10.0, 6.0 + d, 11.50]).collect();
+        conform_terrain_to_roads(&mut bank_pos, &road_tris);
+
+        assert!((bank_pos[0][2] - 10.0).abs() < 1e-5, "d=0 stays flush");
+        let lift_frac_25cm = (bank_pos[1][2] - 10.0) / 1.50;
+        assert!(
+            lift_frac_25cm > 0.0 && lift_frac_25cm < 0.12,
+            "smoothstep skirt at d=0.25 m must lift < 12% of excess (was 36%), got {lift_frac_25cm:.4}"
+        );
+        assert!(
+            bank_pos[2][2] > 10.50,
+            "0.5 m behind road should retain embankment rise under smoothstep01, got {}",
+            bank_pos[2][2]
+        );
+        assert!(
+            bank_pos[3][2] > 11.30,
+            "1.0 m behind road should retain ~90% embankment rise, got {}",
+            bank_pos[3][2]
+        );
+        for (idx, &d) in distances[4..].iter().enumerate() {
+            let z = bank_pos[idx + 4][2];
+            assert!(
+                (z - 11.50).abs() < 1e-5,
+                "snowbank at d={d:.2} m must not be excavated downward, got {z}"
+            );
+        }
+        for w in bank_pos[..5].windows(2) {
+            assert!(
+                w[1][2] > w[0][2],
+                "bank skirt must rise monotonically: {w:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn buried_wall_foot_at_road_lip_never_yanks_shoulder_into_death_hole() {
+        // Reproduces both:
+        // - es_06 right inner curve: road-side shoulder between asphalt and stone parapet wall
+        //   (edge_dist = 0.35..0.75 m, old_z = 238.40 m) over buried foundation z = 234.40 m.
+        // - es_09 downhill curved stone wall: exterior masonry face (edge_dist = 1.00..1.40 m,
+        //   old_z dropping -1.10 m below deck) on a tall retaining wall footed at z = 234.02 m.
+        let road_tris = [
+            (
+                [0.0f32, 0.0, 239.02],
+                [45.0, 0.0, 239.02],
+                [45.0, 6.0, 239.02],
+            ),
+            ([0.0, 0.0, 239.02], [45.0, 6.0, 239.02], [0.0, 6.0, 239.02]),
+        ];
+        let wall_tris = [
+            (
+                [0.0f32, 6.45, 234.40],
+                [15.0, 6.45, 234.40],
+                [15.0, 6.45, 240.50],
+            ),
+            (
+                [15.0, 7.55, 234.02],
+                [30.0, 7.55, 234.02],
+                [30.0, 7.55, 240.50],
+            ),
+            (
+                [30.0, 6.85, 234.40],
+                [45.0, 6.85, 234.40],
+                [45.0, 6.85, 240.50],
+            ),
+        ];
+        let sc = RoadShoulderConformer::build(&road_tris).with_wall_footprint_tris(&wall_tris);
+        let mut pts = vec![
+            [5.0f32, 6.35, 238.40], // 0: es_06 rd=0.35 m, raw just below road deck -> stays flush
+            [5.0, 6.35, 239.02],    // 1: es_06 rd=0.35 m, raw flush with road deck -> >= 238.77
+            [5.0, 6.35, 239.25], // 2: es_06 rd=0.35 m, raw slightly above road -> clamped to 238.77
+            [5.0, 6.10, 239.30], // 3: es_06 rd=0.10 m toe-grazing bulge -> clamped to 238.77
+            [37.0, 6.75, 238.40], // 4: es_06 rd=0.75 m outer lip edge -> stays flush
+            [22.0, 7.40, 237.92], // 5: es_09 rd=1.40 m, old_z=-1.10 m exterior face -> 233.82
+            [22.0, 7.00, 238.90], // 6: es_09 rd=1.00 m tall wall exterior face -> 233.82
+            [5.0, 6.35, 234.60], // 7: truly down at valley floor -> still recessed to 234.20
+        ];
+        conform_terrain_with_conformer(&mut pts, &sc);
+        for (i, label) in [(0, "es_06 rd=0.35"), (4, "es_06 rd=0.75")] {
+            assert!(
+                (pts[i][2] - 238.40).abs() < 1e-4,
+                "{label} vertex raw=238.40 must stay filled flush, got {}",
+                pts[i][2]
+            );
+        }
+        for (i, label) in [
+            (1, "rd=0.35 flush"),
+            (2, "rd=0.35 +0.23m"),
+            (3, "rd=0.10 toe-grazing"),
+        ] {
+            assert!(
+                pts[i][2] >= 239.02 - CONFORM_WALL_ROAD_LIP_MAX_DROP_M - 1e-4
+                    && pts[i][2] <= 239.02 + 1e-4,
+                "{label} must clamp near road lip without -4.8 m trench, got {}",
+                pts[i][2]
+            );
+        }
+        for (i, label) in [
+            (5, "es_09 rd=1.40 exterior"),
+            (6, "es_09 rd=1.00 tall face"),
+        ] {
+            assert!(
+                pts[i][2] <= 233.82 + 1e-4,
+                "{label} must stay recessed at wall_base_z - 0.20 (233.82) to prevent poke-through, got {}",
+                pts[i][2]
+            );
+        }
+        assert!(
+            pts[7][2] <= 234.20 + 1e-4,
+            "valley-floor vertex truly near buried wall foot must stay recessed, got {}",
+            pts[7][2]
+        );
+    }
+
+    #[test]
+    fn adaptive_05m_bake_relaxes_banked_road_edge_chords_and_locks_tile_borders() {
+        use wrcg_formats::terrain_extract::{
+            PWS_TILE_VERTS, PwsFineHeightMap, PwsFineHeightTile, PwsNode,
+        };
+
+        // Road slab spans x in [0, 27.8], y in [20, 28], sloping down 4% toward x = 27.8
+        // (between 0.5 m lattice lines x=27.5 and x=28.0), meeting a +0.60 m raised bank
+        // outside x = 27.8 (without relaxation, even smoothstep01 leaves +17 mm poke-through
+        // at x = 27.8). Also touches x = 0.0 to verify tile-border vertices stay locked.
+        let road_z = |x: f32| 10.0 - 0.04 * (x - 20.0).max(0.0);
+        let z_edge = road_z(27.8);
+        let road_tris = [
+            (
+                [0.0f32, 20.0, road_z(0.0)],
+                [27.8, 20.0, z_edge],
+                [27.8, 28.0, z_edge],
+            ),
+            (
+                [0.0, 20.0, road_z(0.0)],
+                [27.8, 28.0, z_edge],
+                [0.0, 28.0, road_z(0.0)],
+            ),
+        ];
+        let raw_z = |x: f32, _y: f32| {
+            if x <= 27.8 { road_z(x) } else { z_edge + 0.60 }
+        };
+        let mut heights = vec![10.0f32; PWS_TILE_VERTS * PWS_TILE_VERTS];
+        for r in 0..PWS_TILE_VERTS {
+            let wy = 32.0 - r as f32 * 0.5;
+            for c in 0..PWS_TILE_VERTS {
+                let wx = c as f32 * 0.5;
+                heights[r * PWS_TILE_VERTS + c] = raw_z(wx, wy);
+            }
+        }
+        let fine = PwsFineHeightMap::from_tiles(vec![PwsFineHeightTile {
+            node: PwsNode {
+                index: 1,
+                level: 7,
+                x0_m: 0.0,
+                y0_m: 0.0,
+                size_m: 32.0,
+                offset: 0,
+                compressed_size: 1,
+            },
+            heights,
+        }]);
+        let (mut pos_2m, tris_2m, layers_2m) = build_2m_grid(64, 64, 0.0, 0.0, raw_z);
+        let sc = RoadShoulderConformer::build(&road_tris);
+        conform_terrain_with_conformer(&mut pos_2m, &sc);
+        let vis_2m = sc.build_visual_section0_terrain_positions(&pos_2m, &tris_2m, &layers_2m);
+        let terrain = empty_terrain_with_fine_map(fine);
+        let tiles = bake_terrain_tiles_adaptive_05m(&AdaptiveTerrainBakeInput {
+            terrain: &terrain,
+            visual_positions_2m_m: &vis_2m,
+            triangles_2m: &tris_2m,
+            tri_layers_2m: &layers_2m,
+            conformer: Some(&sc),
+            section1_conformer: Some(&sc),
+            road_tris_m: &road_tris,
+            wall_tris_m: &[],
+            cliff_footprints: &[],
+            shift_m: [0.0, 0.0, 0.0],
+        });
+        assert_eq!(tiles.len(), 1);
+        assert_banked_road_tile_clearance(&tiles[0], &road_tris, road_z(0.0));
+    }
+
+    fn assert_banked_road_tile_clearance(
+        tile: &TerrainTile,
+        road_tris: &[([f32; 3], [f32; 3], [f32; 3])],
+        road_z_0: f32,
+    ) {
+        let mut saw_border_road = false;
+        let mut max_over_road = f32::NEG_INFINITY;
+        for tri in tile.indices.as_chunks::<3>().0 {
+            let p = [
+                tile.positions_cm[tri[0] as usize],
+                tile.positions_cm[tri[1] as usize],
+                tile.positions_cm[tri[2] as usize],
+            ]
+            .map(|v| [v[0] * 0.01, -v[1] * 0.01, v[2] * 0.01]);
+            for v in p {
+                if v[0].abs() < 1e-4 && (22.0..=26.0).contains(&v[1]) {
+                    saw_border_road = true;
+                    assert!(
+                        (v[2] - (road_z_0 - ROAD_COL_RECESS_M)).abs() < 1e-4,
+                        "tile-border vertex must stay locked at base_z, got {}",
+                        v[2]
+                    );
+                }
+            }
+            for &r_tri in road_tris {
+                let (poly, len) =
+                    clip_road_to_terrain_tri_xy(p[0], p[1], p[2], r_tri.0, r_tri.1, r_tri.2);
+                for &(px, py) in &poly[..len] {
+                    let wx = f64::from(p[0][0]) + px;
+                    let wy = f64::from(p[0][1]) + py;
+                    if !((20.5..=27.8).contains(&wx) && (21.0..=27.0).contains(&wy)) {
+                        continue;
+                    }
+                    let Some(w) = barycentric_weights_local_xy(px, py, p[0], p[1], p[2]) else {
+                        continue;
+                    };
+                    let Some(zr) = barycentric_z_local_xy(px, py, p[0], r_tri.0, r_tri.1, r_tri.2)
+                    else {
+                        continue;
+                    };
+                    let zt = w[0] * p[0][2] + w[1] * p[1][2] + w[2] * p[2][2];
+                    max_over_road = max_over_road.max(zt - zr);
+                }
+            }
+        }
+        assert!(saw_border_road, "expected road vertices on x=0 tile border");
+        assert!(
+            max_over_road < 0.0,
+            "adaptive 0.5 m chords near banked road edge must stay strictly below asphalt, got max delta {max_over_road:+.5} m"
         );
     }
 }

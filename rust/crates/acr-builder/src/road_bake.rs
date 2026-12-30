@@ -74,7 +74,9 @@ const ROAD_GRAVEL_EDGE_TINT_BLEND: f32 = 0.82;
 pub(crate) const TERRAIN_GLOBAL_COLOR_INTENSITY: f32 = 1.00;
 /// Chromaticity blend strength pulling gravel toward the stage's own mean `.PWS` terrain albedo.
 /// Disabled (`0.00`) to preserve WRCG's authored gravel road hues (e.g. Kenya red terracotta,
-/// Estonia yellow sand, NZ neutral grey) instead of muddying them toward green grass/savanna.
+/// Estonia yellow sand, NZ neutral grey) instead of muddying them toward green grass/savanna;
+/// Iter 16 keeps it at `0.00` because `gr_05` edge continuity belongs in `M_RoadSurface_Layered`
+/// height+noise external blending rather than tinting gravel toward green terrain.
 pub(crate) const GRAVEL_ROAD_CHROMA_HARMONIZE_STRENGTH: f32 = 0.00;
 /// Edge-band tint strength blending outer snow road pixels toward adjacent terrain albedo.
 const ROAD_SNOW_EDGE_TINT_BLEND: f32 = 0.35;
@@ -485,6 +487,7 @@ pub struct RoadBakeScene {
     tris: Vec<RoadBakeTri>,
     grid: HashMap<(i32, i32), Vec<u32>>,
     section1_tris: Vec<Section1RoadTri>,
+    section1_outer_drape: Vec<OuterEdgeDrape>,
     section1_grid: HashMap<(i32, i32), Vec<u32>>,
     /// Dropped outer `.PRM` shoulder triangles (`keep == false`, e.g. `sub1` `c0->c1` & `c7->c8`)
     /// welded at exact `z_prm` (`0.000 cm`) into `Section 0` (`MI_Terrain_*`) with planar tile `UV0`.
@@ -639,18 +642,17 @@ impl RoadBakeScene {
                 .as_deref()
                 .map_or(u32::MAX, |u| textures.load(u, false)),
         };
-        let (tris, section1_tris, section0_shoulder_tris, buried_tunnel_tris) =
-            collect_ground_triangles(
-                input,
-                &mut textures,
-                bases,
-                &variants.slot_by_uri,
-                &variants.slot_textures,
-                variants.planar_slot,
-            );
-        let grid = build_road_grid(&tris);
-        let section1_grid = build_section1_grid(&section1_tris);
-        let section0_shoulder_grid = build_section1_grid(&section0_shoulder_tris);
+        let collected = collect_ground_triangles(
+            input,
+            &mut textures,
+            bases,
+            &variants.slot_by_uri,
+            &variants.slot_textures,
+            variants.planar_slot,
+        );
+        let grid = build_road_grid(&collected.tris);
+        let section1_grid = build_section1_grid(&collected.section1_tris);
+        let section0_shoulder_grid = build_section1_grid(&collected.section0_shoulder_tris);
         let (overlay_diffuse_scales, overlay_diffuse_interior_luma) =
             compute_overlay_diffuse_calibration(&textures.diffuse_textures, surface_class);
         let (route, route_s) = build_route_polyline(input.route);
@@ -659,13 +661,14 @@ impl RoadBakeScene {
         let dominant_road_normal =
             (bases.road_normal != u32::MAX).then_some(bases.road_normal as usize);
         Self {
-            tris,
+            tris: collected.tris,
             grid,
-            section1_tris,
+            section1_tris: collected.section1_tris,
+            section1_outer_drape: collected.section1_outer_drape,
             section1_grid,
-            section0_shoulder_tris,
+            section0_shoulder_tris: collected.section0_shoulder_tris,
             section0_shoulder_grid,
-            buried_tunnel_tris,
+            buried_tunnel_tris: collected.buried_tunnel_tris,
             diffuse_textures: textures.diffuse_textures,
             normal_textures: textures.normal_textures,
             tire_textures: textures.tire_textures,
@@ -900,6 +903,151 @@ impl RoadBakeScene {
         self.section0_shoulder_tris =
             conform_shoulder_tris_to_terrain(&self.section0_shoulder_tris, visual_sampler);
         self.section0_shoulder_grid = build_section1_grid(&self.section0_shoulder_tris);
+    }
+
+    fn is_masked_outer_edge_slot(&self, slot: u16) -> bool {
+        if Some(slot) == self.planar_intersection_slot {
+            return false;
+        }
+        let class = self
+            .road_variant_classes
+            .get(slot as usize)
+            .copied()
+            .unwrap_or(self.surface_class);
+        matches!(
+            class,
+            RoadSurfaceClass::GravelOrDirt | RoadSurfaceClass::Snow
+        )
+    }
+
+    /// True when this scene contains any masked `GravelOrDirt`/`Snow` procedural `Section 1`
+    /// triangle eligible for outer `c0`/`c8` draping onto terrain.
+    #[must_use]
+    pub fn has_masked_section1_outer_edges(&self) -> bool {
+        self.section1_tris.iter().enumerate().any(|(i, tri)| {
+            self.section1_outer_drape.get(i).copied() != Some(OuterEdgeDrape::Skip)
+                && self.is_masked_outer_edge_slot(tri.material_slot)
+        })
+    }
+
+    /// Drape the outer band (`edge_u < 0.165`) of masked `GravelOrDirt`/`Snow` procedural
+    /// `Section 1` triangles flush to `+9 mm` over the actual emitted `0.5 m` `Section 0` mesh
+    /// (`terrain_sampler` built from rendered `baked_tiles`), using a flat flush outer plateau
+    /// across `edge_u <= 0.092` (covering 100% of Greece `0.073`, Kenya `0.085`, Portugal
+    /// `0.080..0.087`, and the BC3 `alpha >= 85` cutout band + `c0`/`c8`)
+    /// and a smooth inner taper across `0.092..0.165` while leaving the entire inner drivable
+    /// lane (`edge_u >= 0.165`) 100% untouched in Pass 1.
+    ///
+    /// Pass 2 samples draped triangle edges and centroids against `terrain_sampler` to detect
+    /// convex `0.5 m` terrain crests bulging above long (`2–4 m`) chords, and Pass 3 applies
+    /// those lifts uniformly via a `1 cm` XY vertex map so shared vertices stay 100% welded with
+    /// zero cracks and zero poke-through while flat/gentle edges remain `+9 mm` flush.
+    ///
+    /// Skips planar intersections, world-paving submeshes, non-procedural submeshes, and `Tarmac`
+    /// slots. Downward drops clamp to [`SHOULDER_MAX_DOWNWARD_DROP_M`] (`0.45 m`), upward lifts
+    /// clamp to [`MASKED_SEC1_OUTER_MAX_UP_LIFT_M`] (`0.15 m`), and vertices within the cutbank
+    /// lift envelope never plunge below `z_sec0 + 9 mm`.
+    pub fn conform_masked_section1_outer_edges_to_terrain(
+        &mut self,
+        terrain_sampler: &TerrainSurfaceSampler,
+    ) {
+        let mut eligible = vec![false; self.section1_tris.len()];
+        // Pass 1: Vertex draping onto emitted Section 0 terrain (+9 mm clearance).
+        for (i, tri) in self.section1_tris.iter_mut().enumerate() {
+            if self.section1_outer_drape.get(i).copied() == Some(OuterEdgeDrape::Skip)
+                || Some(tri.material_slot) == self.planar_intersection_slot
+            {
+                continue;
+            }
+            let class = self
+                .road_variant_classes
+                .get(tri.material_slot as usize)
+                .copied()
+                .unwrap_or(self.surface_class);
+            if !matches!(
+                class,
+                RoadSurfaceClass::GravelOrDirt | RoadSurfaceClass::Snow
+            ) {
+                continue;
+            }
+            eligible[i] = true;
+            for k in 0..3 {
+                let Some(edge_u) = masked_outer_edge_u(tri.uv0[k]) else {
+                    continue;
+                };
+                if edge_u >= MASKED_SEC1_TAPER_END_U {
+                    continue;
+                }
+                let outer_w = if edge_u <= MASKED_SEC1_FLUSH_PLATEAU_U {
+                    1.0
+                } else {
+                    let t = (1.0
+                        - (edge_u - MASKED_SEC1_FLUSH_PLATEAU_U)
+                            / (MASKED_SEC1_TAPER_END_U - MASKED_SEC1_FLUSH_PLATEAU_U))
+                        .clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                if outer_w <= 1e-5 {
+                    continue;
+                }
+                let Some((z_sec0, nrm_sec0)) =
+                    terrain_sampler.sample_z_and_normal(tri.pos[k][0], tri.pos[k][1])
+                else {
+                    continue;
+                };
+                let orig_z = tri.pos[k][2];
+                let floor_z = z_sec0 + MASKED_SEC1_OUTER_CLEARANCE_M;
+                let z_target = floor_z.clamp(
+                    orig_z - SHOULDER_MAX_DOWNWARD_DROP_M,
+                    orig_z + MASKED_SEC1_OUTER_MAX_UP_LIFT_M,
+                );
+                let mut new_z = orig_z * (1.0 - outer_w) + z_target * outer_w;
+                if orig_z >= z_sec0 - MASKED_SEC1_OUTER_MAX_UP_LIFT_M {
+                    new_z = new_z.max(floor_z);
+                }
+                tri.pos[k][2] = new_z;
+                let nrm_w = MASKED_SEC1_OUTER_NORMAL_BLEND_MAX * outer_w;
+                if nrm_w > 1e-4 {
+                    let mut blended = (Vec3::from_array(tri.nrm[k]) * (1.0 - nrm_w)
+                        + Vec3::from_array(nrm_sec0) * nrm_w)
+                        .normalize_or(Vec3::Z);
+                    if blended.z < 0.0 {
+                        blended = -blended;
+                    }
+                    tri.nrm[k] = blended.to_array();
+                }
+            }
+        }
+
+        // Pass 2: Watertight convex-crest interior-chord clearance lift accumulation.
+        let mut vert_chord_lift: HashMap<[i32; 2], f32> = HashMap::new();
+        for (i, tri) in self.section1_tris.iter().enumerate() {
+            if !eligible[i] {
+                continue;
+            }
+            let touches_outer_band = tri
+                .uv0
+                .iter()
+                .any(|&uv| masked_outer_edge_u(uv).is_some_and(|u| u < MASKED_SEC1_TAPER_END_U));
+            if touches_outer_band {
+                sample_masked_tri_chord_lifts(tri, terrain_sampler, &mut vert_chord_lift);
+            }
+        }
+
+        // Pass 3: Apply shared chord lifts uniformly so adjacent triangles stay welded.
+        if vert_chord_lift.is_empty() {
+            return;
+        }
+        for (i, tri) in self.section1_tris.iter_mut().enumerate() {
+            if !eligible[i] {
+                continue;
+            }
+            for v in &mut tri.pos {
+                if let Some(&lift) = vert_chord_lift.get(&quant_xy_cm(*v)) {
+                    v[2] += lift;
+                }
+            }
+        }
     }
 
     /// True when this scene contains any ground-level road triangle (fallback safety).
@@ -1827,12 +1975,22 @@ const NON_SNOW_ROAD_MAX_LINEAR_LUMA: f32 = 0.28;
 const NON_SNOW_ROAD_TARGET_LINEAR_LUMA: f32 = 0.26;
 const GRAVEL_ROAD_MAX_LINEAR_LUMA: f32 = 0.175;
 const GRAVEL_ROAD_TARGET_LINEAR_LUMA: f32 = 0.160;
-const GRAVEL_NORMAL_NOISE_MEAN_ABS_DX_THRESHOLD: f32 = 22.0;
-const GRAVEL_NORMAL_XY_ATTENUATION: f32 = 0.65;
+const GRAVEL_NORMAL_NOISE_THRESHOLD: f32 = 18.0;
+const GRAVEL_NORMAL_EXCESS_SLOPE: f32 = 0.10;
 
-/// Blend overly spiky `GravelOrDirt` tangent-space `RoadSimpleN` maps `0.65×` toward flat
-/// `(128, 128)` when mean `|nx - 128| > 22`, then renormalize unit `nz` while leaving alpha
-/// untouched. Calm gravel, tarmac, and snow normal maps are returned unchanged.
+fn gravel_normal_xy_scale(mean_abs: f32) -> f32 {
+    if !mean_abs.is_finite() || mean_abs <= GRAVEL_NORMAL_NOISE_THRESHOLD {
+        return 1.0;
+    }
+    let target = GRAVEL_NORMAL_NOISE_THRESHOLD
+        + (mean_abs - GRAVEL_NORMAL_NOISE_THRESHOLD) * GRAVEL_NORMAL_EXCESS_SLOPE;
+    (target / mean_abs).clamp(0.0, 1.0)
+}
+
+/// Smoothly attenuate overly spiky `GravelOrDirt` tangent-space `RoadSimpleN` maps toward
+/// `18.0 + (mean - 18.0) * 0.10` when mean `max(|nx - 128|, |ny - 128|) > 18.0`, then
+/// renormalize unit `nz` while leaving alpha untouched. Calm gravel (`<= 18.0`), tarmac, and
+/// snow normal maps are returned unchanged.
 fn attenuate_noisy_gravel_normal_rgba(normal_rgba: &mut [u8], surface_class: RoadSurfaceClass) {
     if surface_class != RoadSurfaceClass::GravelOrDirt {
         return;
@@ -1841,17 +1999,21 @@ fn attenuate_noisy_gravel_normal_rgba(normal_rgba: &mut [u8], surface_class: Roa
     if pixels.is_empty() {
         return;
     }
-    let mean_abs_dx = pixels
-        .iter()
-        .map(|px| (f32::from(px[0]) - 128.0).abs())
-        .sum::<f32>()
-        / pixels.len() as f32;
-    if !mean_abs_dx.is_finite() || mean_abs_dx <= GRAVEL_NORMAL_NOISE_MEAN_ABS_DX_THRESHOLD {
+    let (sum_abs_dx, sum_abs_dy) = pixels.iter().fold((0.0_f64, 0.0_f64), |(ax, ay), px| {
+        (
+            ax + (f64::from(px[0]) - 128.0).abs(),
+            ay + (f64::from(px[1]) - 128.0).abs(),
+        )
+    });
+    let inv_len = 1.0 / pixels.len() as f64;
+    let mean_abs = (sum_abs_dx * inv_len).max(sum_abs_dy * inv_len) as f32;
+    let scale = gravel_normal_xy_scale(mean_abs);
+    if scale >= 1.0 {
         return;
     }
     for px in pixels.iter_mut() {
-        let dx = (f32::from(px[0]) - 128.0) * GRAVEL_NORMAL_XY_ATTENUATION;
-        let dy = (f32::from(px[1]) - 128.0) * GRAVEL_NORMAL_XY_ATTENUATION;
+        let dx = (f32::from(px[0]) - 128.0) * scale;
+        let dy = (f32::from(px[1]) - 128.0) * scale;
         let nx = (dx / 127.5).clamp(-0.995, 0.995);
         let ny = (dy / 127.5).clamp(-0.995, 0.995);
         let xy_sq = nx * nx + ny * ny;
@@ -2927,6 +3089,87 @@ fn road_uv_density_per_m(
     }
 }
 
+/// Maximum elevation delta (meters) for trimming secondary `OFFROAD` `Section 1` triangles
+/// that overlap a main `ROAD` ribbon (preserves bridges/overpasses with larger `|dz|`).
+const OFFROAD_MAIN_ROAD_TRIM_MAX_DZ_M: f32 = 0.60;
+/// Minimum inward distance (m) from a main `ROAD` triangle edge for a single overlapping
+/// `OFFROAD` vertex to drop diagonal sawtooth triangles while keeping clean butt-joints intact.
+const OFFROAD_MAIN_ROAD_TRIM_INSET_M: f32 = 0.08;
+/// Minimum mean vertex-color red channel (`vc.R`) identifying uniform world-space paving plazas
+/// (e.g. `PT2_SS4_ROAD_15/16` with `vc.R = 255` projecting `WS_COBBLESTONE_*` across all columns).
+const WORLD_PAVING_MEAN_VC_RED_MIN: f32 = 240.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section1RoadRole {
+    MainRoad,
+    Offroad,
+    Other,
+}
+
+fn prm_filename_upper(virtual_path: &str) -> String {
+    virtual_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(virtual_path)
+        .to_ascii_uppercase()
+}
+
+fn is_secondary_offroad_prm(asset: &ExtractedPrmAsset) -> bool {
+    if asset.kind == PrmSourceKind::Intersection {
+        return false;
+    }
+    let file = prm_filename_upper(&asset.virtual_path);
+    if file.contains("CROSSROAD") || (!file.contains("OFFROAD") && !file.contains("OFF_ROAD")) {
+        return false;
+    }
+    let stripped = file.replace("OFFROAD", "").replace("OFF_ROAD", "");
+    !stripped.contains("ROAD")
+}
+
+fn classify_section1_road_role(asset: &ExtractedPrmAsset) -> Section1RoadRole {
+    if is_secondary_offroad_prm(asset) {
+        return Section1RoadRole::Offroad;
+    }
+    if asset.kind == PrmSourceKind::Road {
+        let file = prm_filename_upper(&asset.virtual_path);
+        if file.contains("ROAD") && !file.contains("CROSSROAD") {
+            return Section1RoadRole::MainRoad;
+        }
+    }
+    Section1RoadRole::Other
+}
+
+fn is_world_paving_uri(uri: &str) -> bool {
+    let name = prm_filename_upper(uri);
+    !name.contains("UNPAVE")
+        && ["COBBLE", "PAVING", "PAVE", "BRICK", "STONE"]
+            .iter()
+            .any(|tok| name.contains(tok))
+}
+
+/// True when a procedural road submesh projects a world-space cobble/paving/brick/stone
+/// `MaterialWorldMap` across the entire ribbon (`mean vc.R >= 240`), so outer shoulder
+/// columns must stay unified in `Section 1` rather than being split onto `Section 0`.
+fn is_world_space_paving_submesh(
+    sub: &wrcg_formats::prm::PrmSubmesh,
+    mat: &wrcg_formats::prm::PrmMaterial,
+) -> bool {
+    if !mat.is_procedural_road()
+        || sub.colors_raw.is_empty()
+        || sub.colors_raw.len() != sub.positions.len()
+    {
+        return false;
+    }
+    let Some(world_uri) = mat.world_diffuse_map() else {
+        return false;
+    };
+    if !is_world_paving_uri(world_uri) {
+        return false;
+    }
+    let sum_r: u64 = sub.colors_raw.iter().map(|c| u64::from(c[0])).sum();
+    (sum_r as f32 / sub.colors_raw.len() as f32) >= WORLD_PAVING_MEAN_VC_RED_MIN
+}
+
 struct SubmeshGroundCtx<'a, 'b> {
     input: &'a RoadBakeSceneInput<'b>,
     textures: &'a mut RoadTextureLoader<'b>,
@@ -2936,6 +3179,7 @@ struct SubmeshGroundCtx<'a, 'b> {
     planar_slot: Option<u16>,
     asset: &'a ExtractedPrmAsset,
     asset_idx: usize,
+    role: Section1RoadRole,
     xf: Mat4,
 }
 
@@ -2946,12 +3190,28 @@ struct OrderedBakeTri {
     tri: RoadBakeTri,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OuterEdgeDrape {
+    Eligible,
+    Skip,
+}
+
+struct CollectedGroundTriangles {
+    tris: Vec<RoadBakeTri>,
+    section1_tris: Vec<Section1RoadTri>,
+    section1_outer_drape: Vec<OuterEdgeDrape>,
+    section0_shoulder_tris: Vec<Section1RoadTri>,
+    buried_tunnel_tris: Vec<WorldTri>,
+}
+
 struct TaggedSection1Tri {
     asset_idx: usize,
     priority: usize,
+    role: Section1RoadRole,
     is_intersection: bool,
     has_explicit_road_slot: bool,
     is_planar_uv: bool,
+    outer_drape: OuterEdgeDrape,
     tri: Section1RoadTri,
 }
 
@@ -3012,7 +3272,12 @@ fn unify_intersection_section1_slots(tagged: &mut [TaggedSection1Tri]) {
     }
 }
 
-fn point_in_tri_xy_coplanar(pt: [f32; 3], tri: &Section1RoadTri) -> bool {
+fn point_in_tri_xy_within_dz(
+    pt: [f32; 3],
+    tri: &Section1RoadTri,
+    max_dz: f32,
+    edge_eps: f32,
+) -> bool {
     let [a, b, c] = tri.pos;
     let v0x = b[0] - a[0];
     let v0y = b[1] - a[1];
@@ -3027,21 +3292,124 @@ fn point_in_tri_xy_coplanar(pt: [f32; 3], tri: &Section1RoadTri) -> bool {
     let dy = pt[1] - a[1];
     let u = (dx * v1y - v1x * dy) * inv;
     let v = (v0x * dy - dx * v0y) * inv;
-    if u < -1e-4 || v < -1e-4 || u + v > 1.0 + 1e-4 {
+    if u < edge_eps || v < edge_eps || u + v > 1.0 - edge_eps {
         return false;
     }
     let w = 1.0 - u - v;
     let z = w * a[2] + u * b[2] + v * c[2];
-    (pt[2] - z).abs() <= 0.02
+    (pt[2] - z).abs() <= max_dz
 }
 
-fn trim_occluded_coplanar_section1_tris(tagged: &[TaggedSection1Tri]) -> Vec<Section1RoadTri> {
+fn point_in_tri_xy_within_dz_inset_m(
+    pt: [f32; 3],
+    tri: &Section1RoadTri,
+    max_dz: f32,
+    inset_m: f32,
+) -> bool {
+    if !point_in_tri_xy_within_dz(pt, tri, max_dz, 1e-4) {
+        return false;
+    }
+    let [a, b, c] = tri.pos;
+    let dist_to_edge = |p0: [f32; 3], p1: [f32; 3]| -> f32 {
+        let ex = p1[0] - p0[0];
+        let ey = p1[1] - p0[1];
+        let len = ex.hypot(ey);
+        if len <= 1e-6 {
+            return 0.0;
+        }
+        ((pt[0] - p0[0]) * ey - (pt[1] - p0[1]) * ex).abs() / len
+    };
+    dist_to_edge(a, b) >= inset_m && dist_to_edge(b, c) >= inset_m && dist_to_edge(c, a) >= inset_m
+}
+
+fn point_in_tri_xy_coplanar(pt: [f32; 3], tri: &Section1RoadTri) -> bool {
+    point_in_tri_xy_within_dz(pt, tri, 0.02, -1e-4)
+}
+
+/// Drop secondary `OFFROAD` `Section 1` triangles whose centroid lands inside a main `ROAD`
+/// triangle, that have `>= 2` strictly interior vertices, or that have `>= 1` vertex at least
+/// `0.08 m` inside a main `ROAD` triangle edge in XY within `|dz| <= 0.60 m`, preventing diagonal
+/// sawtooth spurs (e.g. `KE_SS1_OFFROAD_06`) from overlapping main rally ribbons while preserving
+/// non-overlapping spur geometry, clean butt-joints, and overpasses.
+fn trim_overlapping_offroad_section1_tris(
+    tagged: Vec<TaggedSection1Tri>,
+) -> Vec<TaggedSection1Tri> {
+    let main_road_tris: Vec<Section1RoadTri> = tagged
+        .iter()
+        .filter_map(|item| (item.role == Section1RoadRole::MainRoad).then_some(item.tri))
+        .collect();
+    if main_road_tris.is_empty() || !tagged.iter().any(|t| t.role == Section1RoadRole::Offroad) {
+        return tagged;
+    }
+    let grid = build_world_tri_grid(
+        main_road_tris
+            .iter()
+            .map(|t| (t.pos[0], t.pos[1], t.pos[2])),
+    );
+    let point_hits_main_road = |pt: [f32; 3], edge_eps: f32| -> bool {
+        let cx = (pt[0] / ROAD_GRID_CELL_M).floor() as i32;
+        let cy = (pt[1] / ROAD_GRID_CELL_M).floor() as i32;
+        grid.get(&(cx, cy)).is_some_and(|cands| {
+            cands.iter().any(|&gi| {
+                point_in_tri_xy_within_dz(
+                    pt,
+                    &main_road_tris[gi as usize],
+                    OFFROAD_MAIN_ROAD_TRIM_MAX_DZ_M,
+                    edge_eps,
+                )
+            })
+        })
+    };
+    let point_deep_inside_main_road = |pt: [f32; 3]| -> bool {
+        let cx = (pt[0] / ROAD_GRID_CELL_M).floor() as i32;
+        let cy = (pt[1] / ROAD_GRID_CELL_M).floor() as i32;
+        grid.get(&(cx, cy)).is_some_and(|cands| {
+            cands.iter().any(|&gi| {
+                point_in_tri_xy_within_dz_inset_m(
+                    pt,
+                    &main_road_tris[gi as usize],
+                    OFFROAD_MAIN_ROAD_TRIM_MAX_DZ_M,
+                    OFFROAD_MAIN_ROAD_TRIM_INSET_M,
+                )
+            })
+        })
+    };
+    let mut kept = Vec::with_capacity(tagged.len());
+    for item in tagged {
+        if item.role != Section1RoadRole::Offroad {
+            kept.push(item);
+            continue;
+        }
+        let p = item.tri.pos;
+        let centroid = [
+            (p[0][0] + p[1][0] + p[2][0]) / 3.0,
+            (p[0][1] + p[1][1] + p[2][1]) / 3.0,
+            (p[0][2] + p[1][2] + p[2][2]) / 3.0,
+        ];
+        if point_hits_main_road(centroid, -1e-4) {
+            continue;
+        }
+        let interior_verts = p.iter().filter(|&&v| point_hits_main_road(v, 1e-3)).count();
+        if interior_verts >= 2
+            || (interior_verts >= 1 && p.iter().any(|&v| point_deep_inside_main_road(v)))
+        {
+            continue;
+        }
+        kept.push(item);
+    }
+    kept
+}
+
+fn trim_occluded_coplanar_section1_tris(
+    tagged: &[TaggedSection1Tri],
+) -> (Vec<Section1RoadTri>, Vec<OuterEdgeDrape>) {
     let grid = build_world_tri_grid(
         tagged
             .iter()
             .map(|t| (t.tri.pos[0], t.tri.pos[1], t.tri.pos[2])),
     );
     let mut kept = Vec::with_capacity(tagged.len());
+    let mut outer_drape = Vec::with_capacity(tagged.len());
     for item in tagged {
         let p = item.tri.pos;
         let mid = |a: [f32; 3], b: [f32; 3]| {
@@ -3078,9 +3446,10 @@ fn trim_occluded_coplanar_section1_tris(tagged: &[TaggedSection1Tri]) -> Vec<Sec
         });
         if !fully_occluded {
             kept.push(item.tri);
+            outer_drape.push(item.outer_drape);
         }
     }
-    kept
+    (kept, outer_drape)
 }
 
 fn collect_ground_triangles<'a>(
@@ -3090,12 +3459,7 @@ fn collect_ground_triangles<'a>(
     slot_by_uri: &HashMap<String, u16>,
     slot_textures: &[(u32, u32)],
     planar_slot: Option<u16>,
-) -> (
-    Vec<RoadBakeTri>,
-    Vec<Section1RoadTri>,
-    Vec<Section1RoadTri>,
-    Vec<WorldTri>,
-) {
+) -> CollectedGroundTriangles {
     let mut ordered_bake: Vec<OrderedBakeTri> = Vec::new();
     let mut tagged_section1: Vec<TaggedSection1Tri> = Vec::new();
     let mut section0_shoulder_tris: Vec<Section1RoadTri> = Vec::new();
@@ -3107,8 +3471,9 @@ fn collect_ground_triangles<'a>(
         if asset.kind == PrmSourceKind::SplineSkinned {
             continue;
         }
-        let up = asset.virtual_path.to_ascii_uppercase();
-        let primary = asset.kind == PrmSourceKind::Intersection || !up.contains("OFF_ROAD");
+        let role = classify_section1_road_role(asset);
+        let primary =
+            asset.kind == PrmSourceKind::Intersection || role != Section1RoadRole::Offroad;
         let asset_priority = input.conformer.priority(asset_idx).unwrap_or(asset_idx);
         let mut ctx = SubmeshGroundCtx {
             input,
@@ -3119,6 +3484,7 @@ fn collect_ground_triangles<'a>(
             planar_slot,
             asset,
             asset_idx,
+            role,
             xf: Mat4::IDENTITY,
         };
         for section in &asset.prm.sections {
@@ -3162,8 +3528,10 @@ fn collect_ground_triangles<'a>(
             }
         }
     }
+    let mut tagged_section1 = trim_overlapping_offroad_section1_tris(tagged_section1);
     unify_intersection_section1_slots(&mut tagged_section1);
-    let section1_tris = trim_occluded_coplanar_section1_tris(&tagged_section1);
+    let (section1_tris, section1_outer_drape) =
+        trim_occluded_coplanar_section1_tris(&tagged_section1);
     // Sort overlapping ground triangles by actual .PRM elevation (5 mm quantization bands) so
     // higher-Z road/apron surfaces dominate junctions regardless of OFF_ROAD vs ROAD naming.
     ordered_bake.sort_by(|a, b| {
@@ -3174,12 +3542,13 @@ fn collect_ground_triangles<'a>(
             .then_with(|| a.seq.cmp(&b.seq))
     });
     let tris = ordered_bake.into_iter().map(|o| o.tri).collect();
-    (
+    CollectedGroundTriangles {
         tris,
         section1_tris,
+        section1_outer_drape,
         section0_shoulder_tris,
         buried_tunnel_tris,
-    )
+    }
 }
 
 fn quant_xyz_cm(p: [f32; 3]) -> (i64, i64, i64) {
@@ -3273,15 +3642,31 @@ fn collect_section_lateral_border_verts(
     (welded_per_sub, lateral_verts)
 }
 
+/// True when a procedural road submesh uses `GravelOrDirt` or `Snow`, which render full-width
+/// `u ∈ [0, 1]` through `M_MasterMaskedSurfaces` so outer columns `c0->c1` and `c7->c8` stay
+/// inside `Section 1` without a `Section 0` shoulder seam.
+fn is_masked_gravel_or_snow_submesh(mat: &wrcg_formats::prm::PrmMaterial) -> bool {
+    let uri = mat
+        .road_space_diffuse_map()
+        .filter(|u| !is_world_overlay_uri(u))
+        .or_else(|| mat.world_diffuse_map());
+    matches!(
+        RoadSurfaceClass::classify_uri(uri),
+        RoadSurfaceClass::GravelOrDirt | RoadSurfaceClass::Snow
+    )
+}
+
 /// Compute per-triangle Section 1 keep flags across **all submeshes of a `.PRM` section LOD0
-/// combined** after dropping lateral outer-1-column triangles.
+/// combined** after dropping lateral outer-1-column triangles for tarmac roads.
 ///
-/// WRCG procedural `.PRM` pieces split inner columns (`sub0`: `c1..c7`) and outer border columns
-/// (`sub1`: `c0->c1` & `c7->c8`) into separate submeshes sharing vertex positions; evaluating the
-/// `> 75%` drop guard per-section instead of per-submesh prevents reinstating 100% of `sub1`.
-/// Narrow (`C <= 3`) or non-grid sections where trimming would drop `> 75%` of procedural
-/// triangles still reinstate 100% so narrow paths/driveways never vanish. (`C = 4` keeps `33%`,
-/// `C = 9` keeps `75%`, `C = 11` keeps `80%`.)
+/// `GravelOrDirt` and `Snow` procedural roads keep all columns (`c0..c8`) inside `Section 1` so
+/// masked edge cutouts span the full `u = 0.0..1.0` ribbon over terrain without a `c1`/`c7` seam.
+/// WRCG procedural tarmac `.PRM` pieces split inner columns (`sub0`: `c1..c7`) and outer border
+/// columns (`sub1`: `c0->c1` & `c7->c8`) into separate submeshes sharing vertex positions;
+/// evaluating the `> 75%` drop guard per-section instead of per-submesh prevents reinstating 100%
+/// of `sub1`. Narrow (`C <= 3`) or non-grid sections where trimming would drop `> 75%` of
+/// procedural triangles still reinstate 100% so narrow paths/driveways never vanish. (`C = 4` keeps
+/// `33%`, `C = 9` keeps `75%`, `C = 11` keeps `80%`.)
 fn build_section_section1_keep_masks(
     asset: &ExtractedPrmAsset,
     lod0: &wrcg_formats::prm::PrmLod,
@@ -3295,12 +3680,12 @@ fn build_section_section1_keep_masks(
 
     for (sub_idx, sub) in lod0.submeshes.iter().enumerate() {
         let tri_count = sub.indices.len() / 3;
-        let is_proc = asset
-            .prm
-            .materials
-            .get(sub.material_index as usize)
-            .is_some_and(wrcg_formats::prm::PrmMaterial::is_procedural_road);
-        if !is_proc || lateral_verts.is_empty() || tri_count == 0 {
+        let mat = asset.prm.materials.get(sub.material_index as usize);
+        let is_proc = mat.is_some_and(wrcg_formats::prm::PrmMaterial::is_procedural_road);
+        let keep_full_width = mat.is_some_and(|m| {
+            is_world_space_paving_submesh(sub, m) || is_masked_gravel_or_snow_submesh(m)
+        });
+        if !is_proc || keep_full_width || lateral_verts.is_empty() || tri_count == 0 {
             masks.push(vec![true; tri_count]);
             is_proc_sub.push(false);
             continue;
@@ -3551,6 +3936,25 @@ fn classify_submesh_tri_zones(
     classify_prm_tri_zones_coherent(&raw_tris, raw_terrain_sampler, terrain)
 }
 
+fn submesh_can_drape_masked_outer(
+    mat: SubmeshMaterial,
+    sub: &wrcg_formats::prm::PrmSubmesh,
+    prm_mat: Option<&wrcg_formats::prm::PrmMaterial>,
+) -> bool {
+    matches!(mat.kind, SubmeshMaterialKind::Procedural { .. })
+        && prm_mat.is_some_and(|m| {
+            !is_world_space_paving_submesh(sub, m) && is_masked_gravel_or_snow_submesh(m)
+        })
+}
+
+fn tri_vertex_alphas(colors_raw: &[[u8; 4]], vert_count: usize, idx: [usize; 3]) -> [f32; 3] {
+    if colors_raw.len() == vert_count {
+        idx.map(|i| f32::from(colors_raw[i][3]) / 255.0)
+    } else {
+        [1.0, 1.0, 1.0]
+    }
+}
+
 fn push_submesh_ground_tris(
     ctx: &mut SubmeshGroundCtx<'_, '_>,
     asset_priority: usize,
@@ -3561,6 +3965,11 @@ fn push_submesh_ground_tris(
     out: &mut GroundTriBuffers<'_>,
 ) {
     let mat = resolve_submesh_material(ctx, sub.material_index as usize);
+    let can_drape_masked_outer = submesh_can_drape_masked_outer(
+        mat,
+        sub,
+        ctx.asset.prm.materials.get(sub.material_index as usize),
+    );
     let uvs = sub.uv0();
     let raw_world: Vec<[f32; 3]> = sub
         .positions
@@ -3614,15 +4023,7 @@ fn push_submesh_ground_tris(
             raw_uv,
             mat.uv_scale,
             layer,
-            if sub.colors_raw.len() == raw_world.len() {
-                [
-                    f32::from(sub.colors_raw[i0][3]) / 255.0,
-                    f32::from(sub.colors_raw[i1][3]) / 255.0,
-                    f32::from(sub.colors_raw[i2][3]) / 255.0,
-                ]
-            } else {
-                [1.0, 1.0, 1.0]
-            },
+            tri_vertex_alphas(&sub.colors_raw, raw_world.len(), [i0, i1, i2]),
         ));
 
         let is_kept = section1_keep_mask.get(tri_idx).copied().unwrap_or(false);
@@ -3647,12 +4048,20 @@ fn push_submesh_ground_tris(
                 mat.material_slot,
             ),
         };
+        let is_planar_uv = degenerate && ctx.planar_slot.is_some();
+        let outer_drape = if can_drape_masked_outer && !mat.is_intersection() && !is_planar_uv {
+            OuterEdgeDrape::Eligible
+        } else {
+            OuterEdgeDrape::Skip
+        };
         let tag = Section1TriTag {
             asset_idx: ctx.asset_idx,
             priority: asset_priority,
+            role: ctx.role,
             is_intersection: mat.is_intersection(),
             has_explicit_road_slot: mat.has_explicit_road_slot(),
-            is_planar_uv: degenerate && ctx.planar_slot.is_some(),
+            is_planar_uv,
+            outer_drape,
         };
         push_section_tri(&input, is_kept, tag, out);
     }
@@ -3714,9 +4123,11 @@ fn build_road_bake_tri(
 struct Section1TriTag {
     asset_idx: usize,
     priority: usize,
+    role: Section1RoadRole,
     is_intersection: bool,
     has_explicit_road_slot: bool,
     is_planar_uv: bool,
+    outer_drape: OuterEdgeDrape,
 }
 
 fn push_section_tri(
@@ -3730,9 +4141,11 @@ fn push_section_tri(
         out.section1.push(TaggedSection1Tri {
             asset_idx: tag.asset_idx,
             priority: tag.priority,
+            role: tag.role,
             is_intersection: tag.is_intersection,
             has_explicit_road_slot: tag.has_explicit_road_slot,
             is_planar_uv: tag.is_planar_uv,
+            outer_drape: tag.outer_drape,
             tri: sec_tri,
         });
     } else {
@@ -3860,6 +4273,123 @@ const SHOULDER_MAX_DOWNWARD_DROP_M: f32 = 0.45;
 /// steep climbing cutbanks soften into the flat inner road edge (`c1`) without a sharp concave
 /// lighting crease.
 const SHOULDER_OUTER_NORMAL_BLEND_MAX: f32 = 0.48;
+/// Flat flush outer plateau (`edge_u <= 0.092`) of masked `GravelOrDirt`/`Snow` `Section 1`
+/// strips, covering 100% of the BC3 cutout band plus outer road columns across Greece (`0.073`),
+/// Portugal (`0.080..0.087`), and Kenya (`0.085`).
+const MASKED_SEC1_FLUSH_PLATEAU_U: f32 = 0.092;
+/// End of smooth outer-edge drape taper (`0.092..0.165`); leaves inner drivable lanes
+/// (`edge_u >= 0.165`) 100% untouched (`0.0 mm`).
+const MASKED_SEC1_TAPER_END_U: f32 = 0.165;
+/// Flush clearance (meters) over emitted `0.5 m` `Section 0` terrain in the masked outer band.
+const MASKED_SEC1_OUTER_CLEARANCE_M: f32 = 0.009;
+/// Minimum chord clearance (meters) enforced over convex `0.5 m` terrain crests between draped
+/// masked `Section 1` vertices.
+const MASKED_SEC1_CHORD_CLEARANCE_M: f32 = 0.008;
+/// Maximum upward lift (meters) allowed when draping masked outer edges along steep cutbanks.
+const MASKED_SEC1_OUTER_MAX_UP_LIFT_M: f32 = 0.15;
+/// Maximum terrain-normal blend weight applied at masked outer edge `c0`/`c8`.
+const MASKED_SEC1_OUTER_NORMAL_BLEND_MAX: f32 = 0.40;
+
+fn masked_outer_edge_u(uv0: [f32; 2]) -> Option<f32> {
+    let u = uv0[0];
+    (-0.001..=1.001).contains(&u).then(|| {
+        let uc = u.clamp(0.0, 1.0);
+        uc.min(1.0 - uc)
+    })
+}
+
+fn quant_xy_cm(p: [f32; 3]) -> [i32; 2] {
+    [(p[0] * 100.0).round() as i32, (p[1] * 100.0).round() as i32]
+}
+
+fn record_chord_lift(vert_lift: &mut HashMap<[i32; 2], f32>, keys: &[[i32; 2]], lift: f32) {
+    if lift <= 0.0 {
+        return;
+    }
+    for &key in keys {
+        let entry = vert_lift.entry(key).or_insert(0.0);
+        if lift > *entry {
+            *entry = lift;
+        }
+    }
+}
+
+fn convex_chord_lift_for_sample(
+    sp: [f32; 3],
+    base_terrain_z: f32,
+    terrain_sampler: &TerrainSurfaceSampler,
+) -> f32 {
+    let Some(z_sec0) = terrain_sampler.sample_z(sp[0], sp[1]) else {
+        return 0.0;
+    };
+    let bulge = z_sec0 - base_terrain_z;
+    if bulge <= 0.0 {
+        return 0.0;
+    }
+    let needed = z_sec0 + MASKED_SEC1_CHORD_CLEARANCE_M - sp[2];
+    needed
+        .min(bulge)
+        .clamp(0.0, MASKED_SEC1_OUTER_MAX_UP_LIFT_M)
+}
+
+fn sample_masked_tri_chord_lifts(
+    tri: &Section1RoadTri,
+    terrain_sampler: &TerrainSurfaceSampler,
+    vert_lift: &mut HashMap<[i32; 2], f32>,
+) {
+    let p = tri.pos;
+    let keys = [quant_xy_cm(p[0]), quant_xy_cm(p[1]), quant_xy_cm(p[2])];
+    let z_vert = [
+        terrain_sampler.sample_z(p[0][0], p[0][1]),
+        terrain_sampler.sample_z(p[1][0], p[1][1]),
+        terrain_sampler.sample_z(p[2][0], p[2][1]),
+    ];
+
+    for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+        let (Some(za), Some(zb)) = (z_vert[i], z_vert[j]) else {
+            continue;
+        };
+        let (a, b) = (p[i], p[j]);
+        let len_xy = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let steps = if len_xy > 1.5 {
+            ((len_xy / 0.5).ceil() as usize).clamp(3, 16)
+        } else {
+            2
+        };
+        for s in 1..steps {
+            let t = s as f32 / steps as f32;
+            let sp = [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ];
+            let base_z = za + (zb - za) * t;
+            let sag = convex_chord_lift_for_sample(sp, base_z, terrain_sampler);
+            record_chord_lift(vert_lift, &[keys[i], keys[j]], sag);
+        }
+        if steps % 2 == 1 {
+            let sp = [
+                f32::midpoint(a[0], b[0]),
+                f32::midpoint(a[1], b[1]),
+                f32::midpoint(a[2], b[2]),
+            ];
+            let base_z = f32::midpoint(za, zb);
+            let sag = convex_chord_lift_for_sample(sp, base_z, terrain_sampler);
+            record_chord_lift(vert_lift, &[keys[i], keys[j]], sag);
+        }
+    }
+
+    if let (Some(z0), Some(z1), Some(z2)) = (z_vert[0], z_vert[1], z_vert[2]) {
+        let centroid = [
+            (p[0][0] + p[1][0] + p[2][0]) / 3.0,
+            (p[0][1] + p[1][1] + p[2][1]) / 3.0,
+            (p[0][2] + p[1][2] + p[2][2]) / 3.0,
+        ];
+        let base_z = (z0 + z1 + z2) / 3.0;
+        let sag = convex_chord_lift_for_sample(centroid, base_z, terrain_sampler);
+        record_chord_lift(vert_lift, &keys, sag);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ShoulderVert {
@@ -4816,6 +5346,7 @@ mod tests {
             tris,
             grid,
             section1_tris: Vec::new(),
+            section1_outer_drape: Vec::new(),
             section1_grid: HashMap::new(),
             section0_shoulder_tris: Vec::new(),
             section0_shoulder_grid: HashMap::new(),
@@ -5058,6 +5589,7 @@ mod tests {
             overlay_diffuse_interior_luma: Vec::new(),
             terrain_mean_linear_rgb: None,
             section1_tris: Vec::new(),
+            section1_outer_drape: Vec::new(),
             section1_grid: HashMap::new(),
             section0_shoulder_tris: Vec::new(),
             section0_shoulder_grid: HashMap::new(),
@@ -7961,25 +8493,31 @@ mod tests {
             TaggedSection1Tri {
                 asset_idx: 0,
                 priority: 0,
+                role: Section1RoadRole::Other,
                 is_intersection: true,
                 has_explicit_road_slot: false,
                 is_planar_uv: false,
+                outer_drape: OuterEdgeDrape::Skip,
                 tri: mk_tri(0.0, 10.0, 0.0, 10.0, 10.0, 0),
             },
             TaggedSection1Tri {
                 asset_idx: 1,
                 priority: 1,
+                role: Section1RoadRole::MainRoad,
                 is_intersection: false,
                 has_explicit_road_slot: true,
                 is_planar_uv: false,
+                outer_drape: OuterEdgeDrape::Eligible,
                 tri: mk_tri(2.0, 6.0, 1.0, 5.0, 9.9985, 2),
             },
             TaggedSection1Tri {
                 asset_idx: 2,
                 priority: 2,
+                role: Section1RoadRole::MainRoad,
                 is_intersection: false,
                 has_explicit_road_slot: true,
                 is_planar_uv: false,
+                outer_drape: OuterEdgeDrape::Eligible,
                 tri: mk_tri(0.0, 16.0, 0.0, 6.0, 9.998, 2),
             },
         ];
@@ -7988,7 +8526,7 @@ mod tests {
             tagged[0].tri.material_slot, 2,
             "intersection must inherit dominant adjacent road slot"
         );
-        let kept = trim_occluded_coplanar_section1_tris(&tagged);
+        let (kept, _) = trim_occluded_coplanar_section1_tris(&tagged);
         assert_eq!(
             kept.len(),
             2,
@@ -8162,17 +8700,21 @@ mod tests {
             TaggedSection1Tri {
                 asset_idx: 0,
                 priority: 0,
+                role: Section1RoadRole::Other,
                 is_intersection: true,
                 has_explicit_road_slot: false,
                 is_planar_uv: true,
+                outer_drape: OuterEdgeDrape::Skip,
                 tri: mk_tri(0.0, 8.0, 0.0, 8.0, 10.0, 1),
             },
             TaggedSection1Tri {
                 asset_idx: 1,
                 priority: 1,
+                role: Section1RoadRole::MainRoad,
                 is_intersection: false,
                 has_explicit_road_slot: true,
                 is_planar_uv: false,
+                outer_drape: OuterEdgeDrape::Eligible,
                 tri: mk_tri(0.0, 8.0, 0.0, 8.0, 10.0, 0),
             },
         ];
@@ -8183,32 +8725,76 @@ mod tests {
         );
     }
 
+    fn make_flat_gravel_normal(w: u32, h: u32, dx: i16, dy: i16) -> Vec<u8> {
+        let nx = f32::from(dx) / 127.5;
+        let ny = f32::from(dy) / 127.5;
+        let nz = (1.0 - nx * nx - ny * ny).max(0.01).sqrt();
+        let px = [
+            (128.0 + f32::from(dx)).round().clamp(0.0, 255.0) as u8,
+            (128.0 + f32::from(dy)).round().clamp(0.0, 255.0) as u8,
+            (128.0 + nz * 127.5).round().clamp(0.0, 255.0) as u8,
+            255,
+        ];
+        px.repeat((w * h) as usize)
+    }
+
+    fn mean_abs_normal_dx(rgba: &[u8]) -> f32 {
+        let px = rgba.as_chunks::<4>().0;
+        px.iter()
+            .map(|p| (f32::from(p[0]) - 128.0).abs())
+            .sum::<f32>()
+            / px.len() as f32
+    }
+
+    #[test]
+    fn rocky_gravel_normal_40_attenuates_below_21_while_smooth_12_stays_untouched() {
+        let (w, h) = (32u32, 32u32);
+        let diff = [120u8, 100, 82, 255].repeat((w * h) as usize);
+        let rocky_nrm = make_flat_gravel_normal(w, h, 40, -40);
+        let rocky_strip = build_detiled_road_simple_strip_for_surface_with_tire_map(
+            &[RoadSimpleVariantRgba {
+                width: w,
+                height: h,
+                diffuse_rgba: &diff,
+                normal_rgba: Some((w, h, &rocky_nrm)),
+            }],
+            w,
+            RoadSurfaceClass::GravelOrDirt,
+            "DATA:/ROADS/RS_GRAVEL_ROCKY_WHITE_01_01_DIFF.PTX",
+            None,
+        )
+        .expect("rocky gravel strip");
+        let rocky_out = rocky_strip.normal_rgba.expect("rocky gravel normal");
+        let rocky_dx = mean_abs_normal_dx(&rocky_out);
+        let rocky_dy = (f32::from(rocky_out[1]) - 128.0).abs();
+        assert!(
+            rocky_dx < 21.0 && rocky_dy < 21.0,
+            "expected rocky gravel |dxy|=40 attenuated below 21.0, got ({rocky_dx:.2}, {rocky_dy:.2})"
+        );
+        assert!(
+            rocky_out[2] > rocky_nrm[2],
+            "renormalized nz must increase after XY attenuation: {} -> {}",
+            rocky_nrm[2],
+            rocky_out[2]
+        );
+        assert_eq!(rocky_out[3], 255);
+
+        let mut smooth_nrm = make_flat_gravel_normal(w, h, 12, -10);
+        let smooth_before = smooth_nrm.clone();
+        attenuate_noisy_gravel_normal_rgba(&mut smooth_nrm, RoadSurfaceClass::GravelOrDirt);
+        assert_eq!(smooth_nrm, smooth_before);
+    }
+
     #[test]
     fn noisy_gravel_road_simple_normal_attenuates_xy_while_keeping_calm_and_tarmac() {
         let (w, h) = (32u32, 32u32);
         let diff = [120u8, 100, 82, 255].repeat((w * h) as usize);
-        let make_normal = |dx: i16, dy: i16| -> Vec<u8> {
-            let nx = f32::from(dx) / 127.5;
-            let ny = f32::from(dy) / 127.5;
-            let nz = (1.0 - nx * nx - ny * ny).max(0.01).sqrt();
-            let px = [
-                (128.0 + f32::from(dx)).round().clamp(0.0, 255.0) as u8,
-                (128.0 + f32::from(dy)).round().clamp(0.0, 255.0) as u8,
-                (128.0 + nz * 127.5).round().clamp(0.0, 255.0) as u8,
-                255,
-            ];
-            px.repeat((w * h) as usize)
-        };
-        let mean_abs_dx = |rgba: &[u8]| -> f32 {
-            let px = rgba.as_chunks::<4>().0;
-            px.iter()
-                .map(|p| (f32::from(p[0]) - 128.0).abs())
-                .sum::<f32>()
-                / px.len() as f32
-        };
+        let make_normal = |dx: i16, dy: i16| make_flat_gravel_normal(w, h, dx, dy);
+        let mean_abs_dx = mean_abs_normal_dx;
 
-        // Noisy gravel (mean |nx - 128| = 50 > 22) blends XY 0.65x toward (128, 128) and raises nz.
+        // Noisy gravel (mean |nx - 128| = 50 > 18) attenuates progressively toward ~21.2.
         let noisy_nrm = make_normal(50, -40);
+        let exp_noisy_scale = gravel_normal_xy_scale(50.0);
         let noisy_strip = build_detiled_road_simple_strip_for_surface_with_tire_map(
             &[RoadSimpleVariantRgba {
                 width: w,
@@ -8225,13 +8811,15 @@ mod tests {
         let out_nrm = noisy_strip.normal_rgba.expect("noisy gravel normal");
         let out_dx = mean_abs_dx(&out_nrm);
         assert!(
-            (out_dx - 50.0 * GRAVEL_NORMAL_XY_ATTENUATION).abs() <= 1.0,
-            "expected noisy gravel |nx-128| attenuated to ~32.5, got {out_dx:.2}"
+            (out_dx - 50.0 * exp_noisy_scale).abs() <= 1.0,
+            "expected noisy gravel |nx-128| attenuated to ~{:.2}, got {out_dx:.2}",
+            50.0 * exp_noisy_scale
         );
         let out_dy = (f32::from(out_nrm[1]) - 128.0).abs();
         assert!(
-            (out_dy - 40.0 * GRAVEL_NORMAL_XY_ATTENUATION).abs() <= 1.0,
-            "expected noisy gravel |ny-128| attenuated to ~26.0, got {out_dy:.2}"
+            (out_dy - 40.0 * exp_noisy_scale).abs() <= 1.0,
+            "expected noisy gravel |ny-128| attenuated to ~{:.2}, got {out_dy:.2}",
+            40.0 * exp_noisy_scale
         );
         assert!(
             out_nrm[2] > noisy_nrm[2],
@@ -8268,32 +8856,473 @@ mod tests {
         .expect("planar gravel strip");
         let planar_dx = mean_abs_dx(&planar_strip.normal_rgba.expect("planar gravel normal"));
         assert!(
-            (planar_dx - 50.0 * GRAVEL_NORMAL_XY_ATTENUATION).abs() <= 1.5,
-            "expected planar gravel |nx-128| attenuated to ~32.5, got {planar_dx:.2}"
+            (planar_dx - 50.0 * exp_noisy_scale).abs() <= 1.5,
+            "expected planar gravel |nx-128| attenuated to ~{:.2}, got {planar_dx:.2}",
+            50.0 * exp_noisy_scale
         );
 
-        // Moderate spiky gravel (mean |nx - 128| = 25 > 22) is softly attenuated too.
+        // Moderate spiky gravel (mean |dxy| = 25 > 18) is softly attenuated too.
         let mut moderate_nrm = make_normal(25, -20);
+        let exp_mod_scale = gravel_normal_xy_scale(25.0);
         attenuate_noisy_gravel_normal_rgba(&mut moderate_nrm, RoadSurfaceClass::GravelOrDirt);
         let moderate_dx = mean_abs_dx(&moderate_nrm);
         assert!(
-            (moderate_dx - 25.0 * GRAVEL_NORMAL_XY_ATTENUATION).abs() <= 1.0,
-            "expected moderate gravel |nx-128| attenuated to ~16.25, got {moderate_dx:.2}"
+            (moderate_dx - 25.0 * exp_mod_scale).abs() <= 1.0,
+            "expected moderate gravel |nx-128| attenuated to ~{:.2}, got {moderate_dx:.2}",
+            25.0 * exp_mod_scale
         );
 
-        // Calm gravel (mean |nx - 128| = 18 <= 22) stays unchanged.
-        let mut calm_nrm = make_normal(18, -12);
-        let calm_before = calm_nrm.clone();
-        attenuate_noisy_gravel_normal_rgba(&mut calm_nrm, RoadSurfaceClass::GravelOrDirt);
-        assert_eq!(calm_nrm, calm_before);
+        // Smooth gravel (mean |dxy| = 12 <= 18) and threshold boundary (18 <= 18) stay unchanged.
+        for (dx, dy) in [(12, -10), (18, -12)] {
+            let mut calm_nrm = make_normal(dx, dy);
+            let calm_before = calm_nrm.clone();
+            attenuate_noisy_gravel_normal_rgba(&mut calm_nrm, RoadSurfaceClass::GravelOrDirt);
+            assert_eq!(calm_nrm, calm_before);
+        }
 
-        // Tarmac and Snow stay untouched even when mean |nx - 128| > 22.
+        // Tarmac and Snow stay untouched even when mean |dxy| > 18.
         let mut tarmac_nrm = noisy_nrm.clone();
         attenuate_noisy_gravel_normal_rgba(&mut tarmac_nrm, RoadSurfaceClass::Tarmac);
         assert_eq!(tarmac_nrm, noisy_nrm);
         let mut snow_nrm = noisy_nrm.clone();
         attenuate_noisy_gravel_normal_rgba(&mut snow_nrm, RoadSurfaceClass::Snow);
         assert_eq!(snow_nrm, noisy_nrm);
+    }
+
+    fn make_test_road_tri_asset(
+        path: &str,
+        kind: PrmSourceKind,
+        tris: Vec<[[f32; 3]; 3]>,
+    ) -> ExtractedPrmAsset {
+        use wrcg_formats::prm::{
+            PrmFile, PrmLod, PrmMatValue, PrmMaterial, PrmSection, PrmSubmesh,
+        };
+        let mut positions = Vec::with_capacity(tris.len() * 3);
+        let mut uv_raw = Vec::with_capacity(tris.len() * 3);
+        let mut indices = Vec::with_capacity(tris.len() * 3);
+        for tri in tris {
+            let base = positions.len() as u32;
+            for (k, p) in tri.into_iter().enumerate() {
+                positions.push(p);
+                let u = if k == 1 { 4096 } else { 0 };
+                let v = if k == 2 { 4096 } else { 0 };
+                uv_raw.push([u, v, 0, 0]);
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2]);
+        }
+        let mut props = BTreeMap::new();
+        props.insert(
+            "MaterialMap1".to_string(),
+            PrmMatValue::Str("DATA:/ROADS/RS_GRAVEL_DIFF.PTX".to_string()),
+        );
+        ExtractedPrmAsset {
+            virtual_path: path.to_string(),
+            kind,
+            node_id: None,
+            materials: Vec::new(),
+            prm: PrmFile {
+                materials: vec![PrmMaterial {
+                    shader: "PROCEDURALROAD.PMA".to_string(),
+                    flags: 0,
+                    properties: props,
+                }],
+                sections: vec![PrmSection {
+                    transform: Mat4::IDENTITY,
+                    lods: vec![PrmLod {
+                        lod_index: 0,
+                        submeshes: vec![PrmSubmesh {
+                            geom_index: 0,
+                            material_index: 0,
+                            positions,
+                            normals: Vec::new(),
+                            uv_raw,
+                            tangents_raw: Vec::new(),
+                            colors_raw: Vec::new(),
+                            wet_raw: Vec::new(),
+                            indices,
+                        }],
+                    }],
+                }],
+                phys_meshes: Vec::new(),
+            },
+            phys_triangle_count: 0,
+            surface_tokens: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn offroad_section1_overlap_trims_inside_main_road_and_keeps_spur_and_butt_joint() {
+        let main_road = make_test_road_tri_asset(
+            "COMMON/LEVELS/KE/ROADBUILDSTEP/KE_SS1_ROAD_16.2523533408.PRM",
+            PrmSourceKind::Road,
+            vec![
+                [[0.0, 0.0, 10.0], [8.0, 0.0, 10.0], [8.0, 12.0, 10.0]],
+                [[0.0, 0.0, 10.0], [8.0, 12.0, 10.0], [0.0, 12.0, 10.0]],
+            ],
+        );
+        let offroad = make_test_road_tri_asset(
+            "COMMON/LEVELS/KE/ROADBUILDSTEP/KE_SS1_OFFROAD_06.2355917712.PRM",
+            PrmSourceKind::Road,
+            vec![
+                [[1.0, 2.0, 10.11], [7.0, 2.0, 10.11], [4.0, 9.0, 10.11]],
+                [[8.0, 2.0, 10.05], [14.0, 5.0, 10.05], [8.0, 8.0, 10.05]],
+                [[12.0, 2.0, 10.0], [18.0, 2.0, 10.0], [15.0, 8.0, 10.0]],
+                [[1.0, 2.0, 15.0], [7.0, 2.0, 15.0], [4.0, 9.0, 15.0]],
+            ],
+        );
+        let mut crossroad = make_test_road_tri_asset(
+            "COMMON/LEVELS/KE/ROADBUILDSTEP/KE_SS1_CROSSROAD_01.PRM",
+            PrmSourceKind::Intersection,
+            vec![],
+        );
+        assert_eq!(
+            classify_section1_road_role(&main_road),
+            Section1RoadRole::MainRoad
+        );
+        assert_eq!(
+            classify_section1_road_role(&offroad),
+            Section1RoadRole::Offroad
+        );
+        assert_eq!(
+            classify_section1_road_role(&crossroad),
+            Section1RoadRole::Other
+        );
+        crossroad.kind = PrmSourceKind::Road;
+        assert_eq!(
+            classify_section1_road_role(&crossroad),
+            Section1RoadRole::Other
+        );
+
+        let mut terrain = flat_test_terrain();
+        terrain.positions = vec![
+            [-16.0, -16.0, 10.0],
+            [32.0, -16.0, 10.0],
+            [32.0, 32.0, 10.0],
+            [-16.0, 32.0, 10.0],
+        ];
+        let raw_sampler = TerrainSurfaceSampler::build(
+            &terrain.positions,
+            &terrain.triangles,
+            &terrain.tri_layers,
+        );
+        let conformer = PrmJunctionConformer::build(&[]);
+        let fs = WrcgFs::new(
+            std::path::PathBuf::from("__missing__"),
+            std::path::PathBuf::from("__missing__"),
+        );
+        let scene = RoadBakeScene::build(&RoadBakeSceneInput {
+            prm_assets: &[main_road, offroad],
+            route: &[],
+            terrain: &terrain,
+            raw_terrain_sampler: &raw_sampler,
+            wrcg_fs: &fs,
+            conformer: &conformer,
+            road_albedo: 1.0,
+            tyre_marks: false,
+        });
+        assert_eq!(
+            scene.section1_tris.len(),
+            4,
+            "expected 2 main ROAD + 2 kept ground OFFROAD tris (overlap trimmed, butt-joint/spur kept; 5 m bridge filtered by zone split)"
+        );
+        assert!(
+            scene
+                .section1_tris
+                .iter()
+                .all(|t| !((t.pos[0][2] - 10.11).abs() < 1e-3 && t.pos[0][0] < 7.9)),
+            "overlapping OFFROAD smudge triangle inside main ROAD must be trimmed"
+        );
+        assert!(
+            scene
+                .section1_tris
+                .iter()
+                .any(|t| (t.pos[0][0] - 8.0).abs() < 1e-3 && (t.pos[1][0] - 14.0).abs() < 1e-3),
+            "clean butt-joint OFFROAD triangle touching x=8.0 edge must survive"
+        );
+    }
+
+    #[test]
+    fn offroad_overlap_trim_preserves_elevated_overpass_dz_5m() {
+        let mk_tagged = |role: Section1RoadRole, pos: [[f32; 3]; 3]| TaggedSection1Tri {
+            asset_idx: usize::from(role == Section1RoadRole::Offroad),
+            priority: usize::from(role == Section1RoadRole::Offroad),
+            role,
+            is_intersection: false,
+            has_explicit_road_slot: true,
+            is_planar_uv: false,
+            outer_drape: OuterEdgeDrape::Eligible,
+            tri: Section1RoadTri {
+                pos,
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                outer_weight: [0.0; 3],
+                material_slot: 0,
+            },
+        };
+        let direct_kept = trim_overlapping_offroad_section1_tris(vec![
+            mk_tagged(
+                Section1RoadRole::MainRoad,
+                [[0.0, 0.0, 10.0], [8.0, 0.0, 10.0], [8.0, 12.0, 10.0]],
+            ),
+            mk_tagged(
+                Section1RoadRole::MainRoad,
+                [[0.0, 0.0, 10.0], [8.0, 12.0, 10.0], [0.0, 12.0, 10.0]],
+            ),
+            mk_tagged(
+                Section1RoadRole::Offroad,
+                [[1.0, 2.0, 10.11], [7.0, 2.0, 10.11], [4.0, 9.0, 10.11]],
+            ),
+            mk_tagged(
+                Section1RoadRole::Offroad,
+                [[1.0, 2.0, 15.0], [7.0, 2.0, 15.0], [4.0, 9.0, 15.0]],
+            ),
+        ]);
+        assert_eq!(
+            direct_kept.len(),
+            3,
+            "coplanar overlap must drop while |dz|=5.0 m overpass survives"
+        );
+        assert!(
+            direct_kept
+                .iter()
+                .any(|t| (t.tri.pos[0][2] - 15.0).abs() < 1e-3),
+            "elevated OFFROAD overpass (dz=5.0 m) must survive trim_overlapping_offroad_section1_tris"
+        );
+    }
+
+    #[test]
+    fn offroad_overlap_trim_drops_single_vertex_sawtooth_and_keeps_butt_joint() {
+        let mk_tagged = |role: Section1RoadRole, pos: [[f32; 3]; 3]| TaggedSection1Tri {
+            asset_idx: usize::from(role == Section1RoadRole::Offroad),
+            priority: usize::from(role == Section1RoadRole::Offroad),
+            role,
+            is_intersection: false,
+            has_explicit_road_slot: true,
+            is_planar_uv: false,
+            outer_drape: OuterEdgeDrape::Eligible,
+            tri: Section1RoadTri {
+                pos,
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                outer_weight: [0.0; 3],
+                material_slot: 0,
+            },
+        };
+        let kept = trim_overlapping_offroad_section1_tris(vec![
+            mk_tagged(
+                Section1RoadRole::MainRoad,
+                [[0.0, 0.0, 10.0], [8.0, 0.0, 10.0], [8.0, 12.0, 10.0]],
+            ),
+            mk_tagged(
+                Section1RoadRole::MainRoad,
+                [[0.0, 0.0, 10.0], [8.0, 12.0, 10.0], [0.0, 12.0, 10.0]],
+            ),
+            // Diagonal sawtooth: exactly 1 vertex pokes 0.15 m inside x=8.0 (centroid stays outside).
+            mk_tagged(
+                Section1RoadRole::Offroad,
+                [[7.85, 4.0, 10.15], [14.0, 2.0, 10.15], [14.0, 7.0, 10.15]],
+            ),
+            // Clean butt-joint touching the exact x=8.0 edge must survive.
+            mk_tagged(
+                Section1RoadRole::Offroad,
+                [[8.0, 2.0, 10.05], [14.0, 5.0, 10.05], [8.0, 8.0, 10.05]],
+            ),
+        ]);
+        assert_eq!(kept.len(), 3);
+        assert!(
+            kept.iter().all(|t| (t.tri.pos[0][0] - 7.85).abs() > 1e-3),
+            "1-vertex diagonal sawtooth poking 0.15 m into MainRoad must be dropped"
+        );
+        assert!(
+            kept.iter().any(|t| (t.tri.pos[0][0] - 8.0).abs() < 1e-3),
+            "clean butt-joint triangle touching x=8.0 must survive"
+        );
+    }
+
+    #[test]
+    fn masked_gravel_and_snow_roads_keep_full_width_in_section1_while_tarmac_splits() {
+        use wrcg_formats::prm::PrmMatValue;
+        let mut terrain = flat_test_terrain();
+        terrain.positions = vec![
+            [-16.0, -16.0, 10.0],
+            [32.0, -16.0, 10.0],
+            [32.0, 32.0, 10.0],
+            [-16.0, 32.0, 10.0],
+        ];
+        let sampler = TerrainSurfaceSampler::build(
+            &terrain.positions,
+            &terrain.triangles,
+            &terrain.tri_layers,
+        );
+        let fs = WrcgFs::new(
+            std::path::PathBuf::from("__missing_install__"),
+            std::path::PathBuf::from("__missing_cache__"),
+        );
+        let (cols, rows) = (9usize, 5usize);
+        let full_tris = (cols - 1) * (rows - 1) * 2;
+        let outer_tris = 2 * (rows - 1) * 2;
+
+        for (uri, expect_full) in [
+            (
+                "DATA:/GRAPH/ROADS_PROCEDURAL/GRAVEL/TEXTURES/RS_GRAVEL_02_DIFF.PTX",
+                true,
+            ),
+            (
+                "DATA:/GRAPH/ROADS_PROCEDURAL/SNOW/TEXTURES/RS_SNOW_BLUE_01_DIFF.PTX",
+                true,
+            ),
+            (
+                "DATA:/GRAPH/ROADS_PROCEDURAL/ASPHALT/TEXTURES/RS_ASPHALT_01_DIFF.PTX",
+                false,
+            ),
+        ] {
+            let mut asset = synthetic_two_submesh_road_asset(
+                cols,
+                rows,
+                1.0,
+                "COMMON/LEVELS/TEST/ROADBUILDSTEP/ROAD_03.1.PRM",
+                true,
+            );
+            for mat in &mut asset.prm.materials {
+                mat.properties.insert(
+                    "MaterialMap1".to_string(),
+                    PrmMatValue::Str(uri.to_string()),
+                );
+            }
+            let assets = [asset];
+            let conformer = crate::pipeline_pkg::build_prm_junction_conformer(&assets, &[]);
+            let scene = RoadBakeScene::build(&RoadBakeSceneInput {
+                prm_assets: &assets,
+                route: &[],
+                terrain: &terrain,
+                raw_terrain_sampler: &sampler,
+                wrcg_fs: &fs,
+                conformer: &conformer,
+                road_albedo: 1.0,
+                tyre_marks: false,
+            });
+            if expect_full {
+                assert_eq!(
+                    scene.section1_tris.len(),
+                    full_tris,
+                    "{uri} must keep full c0..c8 width in Section 1"
+                );
+                assert!(
+                    scene.section0_shoulder_tris.is_empty(),
+                    "{uri} must not split outer columns into Section 0"
+                );
+                let min_u = scene
+                    .section1_tris
+                    .iter()
+                    .flat_map(|t| t.uv0.iter().map(|uv| uv[0]))
+                    .fold(f32::INFINITY, f32::min);
+                let max_u = scene
+                    .section1_tris
+                    .iter()
+                    .flat_map(|t| t.uv0.iter().map(|uv| uv[0]))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                assert!(min_u.abs() < 1e-3 && (max_u - 1.0).abs() < 1e-3);
+            } else {
+                assert_eq!(
+                    scene.section1_tris.len(),
+                    full_tris - outer_tris,
+                    "{uri} tarmac must continue splitting outer columns"
+                );
+                assert_eq!(scene.section0_shoulder_tris.len(), outer_tris);
+            }
+        }
+    }
+
+    #[test]
+    fn world_space_cobblestone_plaza_keeps_outer_shoulder_columns_in_section1() {
+        use wrcg_formats::prm::PrmMatValue;
+        let mut terrain = flat_test_terrain();
+        terrain.positions = vec![
+            [-16.0, -16.0, 10.0],
+            [32.0, -16.0, 10.0],
+            [32.0, 32.0, 10.0],
+            [-16.0, 32.0, 10.0],
+        ];
+        let sampler = TerrainSurfaceSampler::build(
+            &terrain.positions,
+            &terrain.triangles,
+            &terrain.tri_layers,
+        );
+        let fs = WrcgFs::new(
+            std::path::PathBuf::from("__missing_install__"),
+            std::path::PathBuf::from("__missing_cache__"),
+        );
+        let rows = 5usize;
+        let cols = 9usize;
+
+        let build_plaza_asset = |world_uri: &str, vc_red: u8| {
+            let mut asset = synthetic_two_submesh_road_asset(
+                cols,
+                rows,
+                1.0,
+                "COMMON/LEVELS/PT/ROADBUILDSTEP/PT2_SS4_ROAD_15.PRM",
+                true,
+            );
+            for mat in &mut asset.prm.materials {
+                mat.properties.insert(
+                    "MaterialWorldMap".to_string(),
+                    PrmMatValue::Str(world_uri.to_string()),
+                );
+            }
+            for sub in &mut asset.prm.sections[0].lods[0].submeshes {
+                sub.colors_raw = vec![[vc_red, 0, 0, 255]; sub.positions.len()];
+            }
+            asset
+        };
+
+        // vc.R = 255 + WS_COBBLESTONE -> keep ALL 8 columns (inner + outer shoulders) in Section 1.
+        let cobble_full =
+            build_plaza_asset("DATA:/ROADS/WS_COBBLESTONE_SANDY_BROWN_01_DIFF.PTX", 255);
+        let assets_full = [cobble_full];
+        let conf_full = crate::pipeline_pkg::build_prm_junction_conformer(&assets_full, &[]);
+        let scene_full = RoadBakeScene::build(&RoadBakeSceneInput {
+            prm_assets: &assets_full,
+            route: &[],
+            terrain: &terrain,
+            raw_terrain_sampler: &sampler,
+            wrcg_fs: &fs,
+            conformer: &conf_full,
+            road_albedo: 1.0,
+            tyre_marks: false,
+        });
+        assert_eq!(
+            scene_full.section1_tris.len(),
+            (cols - 1) * (rows - 1) * 2,
+            "uniform world-space cobblestone plaza must keep all columns in Section 1"
+        );
+        assert!(
+            scene_full.section0_shoulder_tris.is_empty(),
+            "uniform world-space cobblestone plaza must not split shoulders into Section 0"
+        );
+
+        // Low vc.R (128) or non-paving WS_GRAVEL still splits outer shoulders to Section 0.
+        for (world_uri, vc_red) in [
+            ("DATA:/ROADS/WS_COBBLESTONE_SANDY_BROWN_01_DIFF.PTX", 128),
+            ("DATA:/ROADS/WS_GRAVEL_SANDY_01_DIFF.PTX", 255),
+        ] {
+            let assets = [build_plaza_asset(world_uri, vc_red)];
+            let conf = crate::pipeline_pkg::build_prm_junction_conformer(&assets, &[]);
+            let scene = RoadBakeScene::build(&RoadBakeSceneInput {
+                prm_assets: &assets,
+                route: &[],
+                terrain: &terrain,
+                raw_terrain_sampler: &sampler,
+                wrcg_fs: &fs,
+                conformer: &conf,
+                road_albedo: 1.0,
+                tyre_marks: false,
+            });
+            assert_eq!(
+                scene.section0_shoulder_tris.len(),
+                2 * (rows - 1) * 2,
+                "uri={world_uri} vc_red={vc_red} should still split outer shoulder columns"
+            );
+        }
     }
 
     #[test]
@@ -8398,6 +9427,165 @@ mod tests {
                 && (shoulder - inside).abs() <= 1.5
                 && (outside - shoulder).abs() <= 1.5,
             "expected seamless linear sandy gravel across Sec1<->Sec0: inside={inside:.1} shoulder={shoulder:.1} outside={outside:.1} expected={expected:.1}"
+        );
+    }
+
+    #[test]
+    fn masked_gravel_outer_edge_drapes_flush_to_terrain_and_keeps_inner_track_untouched() {
+        let mk = |pos: [[f32; 3]; 3], uv0: [[f32; 2]; 3], material_slot: u16| Section1RoadTri {
+            pos,
+            nrm: [[0.0, 0.0, 1.0]; 3],
+            uv0,
+            outer_weight: [0.0; 3],
+            material_slot,
+        };
+        // Flat terrain at z = 10.0 spanning x = [-2, 14], y = [-2, 14].
+        let pos = [
+            [-2.0, -2.0, 10.0],
+            [14.0, -2.0, 10.0],
+            [14.0, 14.0, 10.0],
+            [-2.0, 14.0, 10.0],
+        ];
+        let sampler = TerrainSurfaceSampler::build(&pos, &[[0, 1, 2], [0, 2, 3]], &[0, 0]);
+        let mut scene = RoadBakeScene {
+            surface_class: RoadSurfaceClass::GravelOrDirt,
+            road_variant_classes: vec![RoadSurfaceClass::GravelOrDirt, RoadSurfaceClass::Tarmac],
+            planar_intersection_slot: Some(2),
+            section1_tris: vec![
+                // 0: Flat flush plateau (u = 0.0, 0.073 Greece, 0.092) hovering +10 cm over z = 10.0.
+                mk(
+                    [[0.0, 0.0, 10.10], [1.0, 0.0, 10.10], [2.0, 2.0, 10.10]],
+                    [[0.0, 0.0], [0.073, 0.0], [0.092, 1.0]],
+                    0,
+                ),
+                // 1: Taper band (u = 0.125) plus inner track boundary/interior (u = 0.165, 0.80).
+                mk(
+                    [[2.0, 0.0, 10.10], [3.0, 0.0, 10.10], [6.0, 4.0, 10.10]],
+                    [[0.125, 0.0], [0.165, 0.0], [0.80, 1.0]],
+                    0,
+                ),
+                // 2: Right edge (u = 1.0), bridge drop (> 0.45 m clamp), and cutbank lift clamp.
+                mk(
+                    [[8.0, 0.0, 10.10], [9.0, 2.0, 10.60], [10.0, 4.0, 9.70]],
+                    [[1.0, 0.0], [1.0, 0.5], [1.0, 1.0]],
+                    0,
+                ),
+                // 3: Anti-plunge check over a 0.5 m bump (orig_z = 9.95 within +0.15 m of 10.0).
+                mk(
+                    [[4.0, 2.0, 9.95], [5.0, 2.0, 9.95], [6.0, 2.0, 9.95]],
+                    [[0.05, 0.0], [0.12, 0.0], [0.165, 0.0]],
+                    0,
+                ),
+                // 4: Tarmac slot hovering +10 cm at u = 0.0 / 1.0 (must stay untouched).
+                mk(
+                    [[0.0, 6.0, 10.10], [8.0, 6.0, 10.10], [8.0, 10.0, 10.10]],
+                    [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+                    1,
+                ),
+                // 5: Planar intersection slot at u = 0.0 (must stay untouched).
+                mk(
+                    [[0.0, 10.0, 10.10], [2.0, 10.0, 10.10], [2.0, 12.0, 10.10]],
+                    [[0.0, 0.0], [0.05, 0.0], [0.05, 0.1]],
+                    2,
+                ),
+            ],
+            ..RoadBakeScene::default()
+        };
+        assert!(scene.has_masked_section1_outer_edges());
+        scene.conform_masked_section1_outer_edges_to_terrain(&sampler);
+
+        let zs = |ti: usize| scene.section1_tris[ti].pos.map(|p| p[2]);
+        assert!(zs(0).into_iter().all(|z| (z - 10.009).abs() < 1e-5));
+        let [z_125, z_165, z_80] = zs(1);
+        assert!(z_125 > 10.009 && z_125 < 10.10, "u=0.125 got {z_125}");
+        assert!((z_165 - 10.10).abs() < 1e-6 && (z_80 - 10.10).abs() < 1e-6);
+        let [z_r, z_drop, z_lift] = zs(2);
+        assert!((z_r - 10.009).abs() < 1e-5);
+        assert!((z_drop - 10.15).abs() < 1e-5 && (z_lift - 9.85).abs() < 1e-5);
+        let [z_ap0, z_ap1, z_ap_in] = zs(3);
+        assert!((z_ap0 - 10.009).abs() < 1e-5 && (z_ap1 - 10.009).abs() < 1e-5);
+        assert!((z_ap_in - 9.95).abs() < 1e-6);
+        assert!(zs(4).into_iter().all(|z| (z - 10.10).abs() < 1e-6));
+        assert!(zs(5).into_iter().all(|z| (z - 10.10).abs() < 1e-6));
+    }
+
+    #[test]
+    fn masked_gravel_convex_crest_chord_lift_prevents_pokethrough_without_cracks() {
+        let mk = |pos: [[f32; 3]; 3], uv0: [[f32; 2]; 3]| Section1RoadTri {
+            pos,
+            nrm: [[0.0, 0.0, 1.0]; 3],
+            uv0,
+            outer_weight: [0.0; 3],
+            material_slot: 0,
+        };
+        // 0.5 m terrain grid covering x in [0, 14], y in [-2, 2] at z = 10.0, except a localized
+        // convex crest vertex at (1.5, 0.0) bulging +25 mm above the endpoints (0, 0) and (3, 0).
+        let (nx, ny) = (29usize, 9usize);
+        let mut pos = Vec::with_capacity(nx * ny);
+        for iy in 0..ny {
+            let y = -2.0 + iy as f32 * 0.5;
+            for ix in 0..nx {
+                let x = ix as f32 * 0.5;
+                let z = if (x - 1.5).abs() < 1e-4 && y.abs() < 1e-4 {
+                    10.025
+                } else {
+                    10.0
+                };
+                pos.push([x, y, z]);
+            }
+        }
+        let mut tris = Vec::with_capacity((nx - 1) * (ny - 1) * 2);
+        for iy in 0..(ny - 1) {
+            for ix in 0..(nx - 1) {
+                let a = (iy * nx + ix) as u32;
+                let b = a + 1;
+                let c = a + nx as u32;
+                let d = c + 1;
+                tris.push([a, b, d]);
+                tris.push([a, d, c]);
+            }
+        }
+        let layers = vec![0u8; tris.len()];
+        let sampler = TerrainSurfaceSampler::build(&pos, &tris, &layers);
+        let mut scene = RoadBakeScene {
+            surface_class: RoadSurfaceClass::GravelOrDirt,
+            road_variant_classes: vec![RoadSurfaceClass::GravelOrDirt],
+            section1_outer_drape: vec![OuterEdgeDrape::Eligible; 3],
+            section1_tris: vec![
+                // Adjacent 3 m draped road triangles sharing edge (0, 0) <-> (3, 0) over the crest.
+                mk(
+                    [[0.0, 0.0, 10.05], [3.0, 0.0, 10.05], [1.5, 1.5, 10.05]],
+                    [[0.0, 0.0], [0.0, 1.0], [0.06, 0.5]],
+                ),
+                mk(
+                    [[0.0, 0.0, 10.05], [1.5, -1.5, 10.05], [3.0, 0.0, 10.05]],
+                    [[0.0, 0.0], [0.16, 0.5], [0.0, 1.0]],
+                ),
+                // Distant 3 m triangle on completely flat z = 10.0 terrain (must get sag == 0.0).
+                mk(
+                    [[10.0, 0.0, 10.05], [13.0, 0.0, 10.05], [11.5, 1.5, 10.05]],
+                    [[0.0, 0.0], [0.0, 1.0], [0.06, 0.5]],
+                ),
+            ],
+            ..RoadBakeScene::default()
+        };
+        scene.conform_masked_section1_outer_edges_to_terrain(&sampler);
+
+        let t0 = scene.section1_tris[0].pos;
+        let t1 = scene.section1_tris[1].pos;
+        let t2 = scene.section1_tris[2].pos;
+        let mid_z = f32::midpoint(t0[0][2], t0[1][2]);
+        assert!(
+            mid_z >= 10.025 + 0.007,
+            "convex crest midpoint must stay >= z_crest + 0.007 (10.032), got {mid_z}"
+        );
+        assert!(
+            t0[0][2].to_bits() == t1[0][2].to_bits() && t0[1][2].to_bits() == t1[2][2].to_bits(),
+            "shared edge vertices must remain welded with dz == 0.0"
+        );
+        assert!(
+            t2.into_iter().all(|v| (v[2] - 10.009).abs() < 1e-5),
+            "flat terrain triangle must stay flush at +0.009 m, got {t2:?}"
         );
     }
 }

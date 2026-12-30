@@ -372,13 +372,14 @@ impl StaticMeshLodBuilder {
         enable_collision: bool,
         cast_shadow: bool,
     ) {
-        let mut flag_bits = StaticMeshSectionFlags::VISIBLE_IN_RAY_TRACING
-            | StaticMeshSectionFlags::AFFECT_DISTANCE_FIELD_LIGHTING;
+        let mut flag_bits = 0;
         if enable_collision {
             flag_bits |= StaticMeshSectionFlags::ENABLE_COLLISION;
         }
         if cast_shadow {
-            flag_bits |= StaticMeshSectionFlags::CAST_SHADOW;
+            flag_bits |= StaticMeshSectionFlags::CAST_SHADOW
+                | StaticMeshSectionFlags::VISIBLE_IN_RAY_TRACING
+                | StaticMeshSectionFlags::AFFECT_DISTANCE_FIELD_LIGHTING;
         }
         self.add_section_with_flags(
             material_index,
@@ -2492,7 +2493,20 @@ mod tests {
         assert_eq!(decoded.lods[0].sections.len(), 4);
         assert_eq!(decoded.lods[0].sections[2].material_index, 2);
         assert_eq!(decoded.lods[0].sections[3].material_index, 3);
+        assert!(decoded.lods[0].sections[0].flags.cast_shadow());
+        assert!(decoded.lods[0].sections[0].flags.visible_in_ray_tracing());
+        assert!(
+            decoded.lods[0].sections[0]
+                .flags
+                .affect_distance_field_lighting()
+        );
         assert!(!decoded.lods[0].sections[3].flags.cast_shadow());
+        assert!(!decoded.lods[0].sections[3].flags.visible_in_ray_tracing());
+        assert!(
+            !decoded.lods[0].sections[3]
+                .flags
+                .affect_distance_field_lighting()
+        );
 
         let tmp = std::env::temp_dir().join("ue_asset_sm_multimat_test");
         let _ = stage_core::fs_ops::remove_dir_retry(&tmp);

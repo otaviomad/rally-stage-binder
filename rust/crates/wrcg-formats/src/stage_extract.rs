@@ -18,8 +18,8 @@ use crate::p3d::{
 };
 use crate::pkg::PkgCollection;
 use crate::plm::{
-    PlmScene, PlmSpline, PlmTerrainLayer, PlmVegetationType, STAGE_SELECTIVE_LOAD_BITS, read_plm,
-    selective_load_mask_matches,
+    PlmNode, PlmScene, PlmSpline, PlmTerrainLayer, PlmVegetationType, STAGE_SELECTIVE_LOAD_BITS,
+    read_plm, selective_load_mask_matches,
 };
 pub use crate::plm::{PlmWaterPlane, PlmWaterPlaneKind};
 use crate::prm::{PrmFile, PrmMaterial, read_prm};
@@ -1139,6 +1139,41 @@ struct RawPropPlacement {
     custom_color: Option<[f32; 4]>,
 }
 
+/// High flag bit marking night-lighting-only `.PLM` scene nodes (no lower stage bits).
+const NIGHT_LIGHTING_ONLY_MASK: u32 = 0x0800_0000;
+
+/// True when a daytime `.PLM` `Mesh` node belongs to night-only lighting (`unk16 == 0x0800_0000`
+/// either referencing a portable `CONSTRUCTION_LIGHT` fixture or nested under a `NightLighting`
+/// ancestor group). Combined stage-bit masks like `0x0800_00c3` and non-night shared nodes stay.
+fn is_night_only_mesh_node(scene: &PlmScene, node: &PlmNode, norm_uri: &str) -> bool {
+    if (node.unk16 as u32) != NIGHT_LIGHTING_ONLY_MASK {
+        return false;
+    }
+    if norm_uri.contains("CONSTRUCTION_LIGHT") {
+        return true;
+    }
+    let mut cur = node.parent_index;
+    let mut steps = 0usize;
+    while let Some(pi) = cur {
+        let Some(parent) = scene.nodes.get(pi) else {
+            break;
+        };
+        let lower = parent.name.to_ascii_lowercase();
+        if lower.contains("nightlighting")
+            || lower.contains("night_lighting")
+            || lower.contains("light_night")
+        {
+            return true;
+        }
+        cur = parent.parent_index;
+        steps += 1;
+        if steps > 64 {
+            break;
+        }
+    }
+    false
+}
+
 fn extract_placed_props(
     fs: &WrcgFs,
     pkgs: Option<&PkgCollection>,
@@ -1167,11 +1202,14 @@ fn extract_placed_props(
         if !selective_load_mask_matches(node.unk16, stage_mask) {
             continue;
         }
+        let norm_uri = resolve_data_uri(raw_uri).to_ascii_uppercase();
+        if is_night_only_mesh_node(scene, node, &norm_uri) {
+            continue;
+        }
         let world_transform = scene.node_world_matrix(node.index);
         if world_transform.w_axis.truncate().length() < 1e-2 {
             continue;
         }
-        let norm_uri = resolve_data_uri(raw_uri).to_ascii_uppercase();
         placements.push(RawPropPlacement {
             node_id: comp.node_id,
             node_name: node.name.clone(),
@@ -1354,7 +1392,7 @@ fn available_parked_car_psis(
         .collect()
 }
 
-fn node_has_sound_ancestor(scene: &PlmScene, node: &crate::plm::PlmNode) -> bool {
+fn node_has_sound_ancestor(scene: &PlmScene, node: &PlmNode) -> bool {
     let mut ancestors = Vec::new();
     let mut cursor = node.parent_index;
     while let Some(parent_idx) = cursor {
@@ -3017,9 +3055,20 @@ mod tests {
 
     fn assert_panzerplatte_prop_counts(props: &[PlacedPropInstance]) {
         // 363 visible dynamic node props - 45 unplaced `(0,0,0)` RailClone/vegetation template
-        // prototypes + 1,060 baked SoA static props + 27 parked `Car 18` `PublicComponent`
-        // vehicles = 1,405 (512 hidden `Visible == 0` spectator pool templates are also skipped).
-        assert_eq!(props.len(), 1405, "Expected 1,405 visible prop instances");
+        // prototypes - 17 night-only `Light_night` `CONSTRUCTION_LIGHT` nodes (`unk16 ==
+        // 0x0800_0000`) + 1,060 baked SoA static props + 27 parked `Car 18` `PublicComponent`
+        // vehicles = 1,388 (512 hidden `Visible == 0` spectator pool templates are also skipped).
+        assert_eq!(
+            props.len(),
+            1388,
+            "Expected 1,388 visible daytime prop instances"
+        );
+        assert!(
+            !props
+                .iter()
+                .any(|p| p.psi_path.contains("CONSTRUCTION_LIGHT")),
+            "Night-only CONSTRUCTION_LIGHT props should be excluded from daytime extracts"
+        );
         assert!(
             props
                 .iter()
@@ -4421,8 +4470,8 @@ mod tests {
         pos: Vec3,
         rot_deg: Vec3,
         unk16: i32,
-    ) -> crate::plm::PlmNode {
-        crate::plm::PlmNode {
+    ) -> PlmNode {
+        PlmNode {
             index,
             node_id,
             parent_id: parent.map_or(0, |(_, pid)| pid),
@@ -4788,6 +4837,80 @@ mod tests {
             snow_props
                 .iter()
                 .all(|p| p.psi_path == "WIN32/GRAPH/PROPS/VEHICLES/COMMON_CARS/CAR_01_SNOW.PSI")
+        );
+    }
+
+    #[test]
+    fn extract_placed_props_excludes_night_only_construction_lights_and_night_group() {
+        use crate::plm::PlmNode;
+
+        let mk_node =
+            |index: usize, node_id: u32, parent: Option<(usize, u32)>, name: &str, unk16: i32| {
+                PlmNode {
+                    index,
+                    node_id,
+                    parent_id: parent.map_or(0, |(_, pid)| pid),
+                    parent_index: parent.map(|(pi, _)| pi),
+                    name: name.into(),
+                    pos: Vec3::new(10.0 + index as f32, 20.0, 5.0),
+                    rot_deg: Vec3::ZERO,
+                    scale: Vec3::ONE,
+                    unk16,
+                    child_count: 0,
+                    comp_count: 1,
+                    depth: u16::from(parent.is_some()),
+                    flags: 0,
+                }
+            };
+        let mesh = "PlayAll::GameServices::Mesh";
+        let night_flag = NIGHT_LIGHTING_ONLY_MASK as i32;
+        let nodes = vec![
+            mk_node(0, 100, None, "NightLighting", 0),
+            mk_node(1, 101, None, "DL_CONSTRUCTION_LIGHT_SPOT_9", night_flag),
+            mk_node(2, 102, Some((0, 100)), "Night_TopLamp", night_flag),
+            mk_node(3, 103, Some((0, 100)), "Night_StreetLamp", night_flag),
+            mk_node(4, 104, None, "Day_RoadSign", 0),
+            mk_node(5, 105, None, "Stage_StreetLamp", 0x10),
+            mk_node(6, 106, None, "Shared_Combined_Mask", 0x0800_0010_u32 as i32),
+            mk_node(7, 107, None, "Global_Barrier", -1),
+        ];
+        let components = vec![
+            test_plm_comp(
+                mesh,
+                101,
+                &[("ResourceID", "DATA:/CONSTRUCTION_LIGHT_01_02.PSI")],
+            ),
+            test_plm_comp(mesh, 102, &[("ResourceID", "DATA:/TOP_LAMP_01_01.PSI")]),
+            test_plm_comp(
+                mesh,
+                103,
+                &[("ResourceID", "DATA:/EU_STREET_LAMP_01_01.PSI")],
+            ),
+            test_plm_comp(mesh, 104, &[("ResourceID", "DATA:/ROAD_SIGN.PSI")]),
+            test_plm_comp(
+                mesh,
+                105,
+                &[("ResourceID", "DATA:/EU_STREET_LAMP_01_01.PSI")],
+            ),
+            test_plm_comp(
+                mesh,
+                106,
+                &[("ResourceID", "DATA:/CONSTRUCTION_LIGHT_02_01.PSI")],
+            ),
+            test_plm_comp(mesh, 107, &[("ResourceID", "DATA:/BARRIER.PSI")]),
+        ];
+        let scene = PlmScene::from_parts_for_test(nodes, components);
+        let fs = WrcgFs::new(PathBuf::from("__no_inst__"), PathBuf::from("__no_cache__"));
+        let (_, props) = extract_placed_props(&fs, None, &scene, Some(0x10));
+        let kept: BTreeSet<&str> = props.iter().map(|p| p.node_name.as_str()).collect();
+        assert_eq!(
+            kept,
+            BTreeSet::from([
+                "Day_RoadSign",
+                "Stage_StreetLamp",
+                "Shared_Combined_Mask",
+                "Global_Barrier",
+            ])
         );
     }
 }

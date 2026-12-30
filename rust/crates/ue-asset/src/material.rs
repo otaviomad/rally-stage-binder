@@ -178,6 +178,38 @@ pub struct SnowRockCloneRequest {
     /// Optional `Tex Packed` ORM texture `(package_path, object_name)`.
     pub packed_orm: Option<(String, String)>,
 }
+
+/// Request to clone a zero-VT, zero-VC per-pixel world-up snow rock donor such as
+/// `/Game/Props/MonteCarloProps/MonSisCliffs/MI_MonSisCliffParent` (`EnableMat3 = true`,
+/// `Mat3_AdditionalBlendFromTop = true`, `EnableTerrainMaterialBlend = false`,
+/// `VertexPaintBlend_Enable = false`).
+///
+/// Binds the rock's own `.P3D` `UV0` PBR maps to `Mat1` (and mirrors them onto `Mat2` as a
+/// safe fallback) while projecting a cool powdery Nordic snow cap onto world `+Z` faces via
+/// `Mat3` in world space (`Mat3Size` in meters).
+#[derive(Debug, Clone)]
+pub struct WorldUpSnowRockCloneRequest {
+    pub target_package_path: String,
+    pub target_object_name: String,
+    /// Rock base-color texture (`Mat1_BaseColor(B)` and fallback `Mat2_BaseColor(B)`).
+    pub rock_base_color: (String, String),
+    /// Optional rock normal texture (`Mat1_Normal(N)` and fallback `Mat2_Normal(N)`).
+    pub rock_normal: Option<(String, String)>,
+    /// Optional rock ORM packed texture (`Mat1_Packed(L)` and fallback `Mat2_Packed(L)`).
+    pub rock_packed_orm: Option<(String, String)>,
+    /// World-up snow cap base-color texture (`Mat3TextureColor`).
+    pub snow_base_color: (String, String),
+    /// Optional world-up snow cap normal texture (`Mat3TextureNormal`).
+    pub snow_normal: Option<(String, String)>,
+    /// Optional world-up snow cap ORM packed texture (`Mat3TexturePacked`).
+    pub snow_packed_orm: Option<(String, String)>,
+    /// World-space snow cap repeat size in meters (`Mat3Size`; default `3.0`).
+    pub snow_size_m: Option<f32>,
+    /// `Mat3_AdditionalBlendFromTop_Amount` (default `1.10`).
+    pub snow_blend_amount: Option<f32>,
+    /// `Mat3_AdditionalBlendFromTop_Sharpness` (default `5.5`).
+    pub snow_blend_sharpness: Option<f32>,
+}
 /// Exact `ExpressionGUID` for `M_Simple`'s `Specular` scalar parameter, extracted from cooked
 /// `MI_WalesGravelScatter.uexp` (also compiled into `MI_ItaLivPoles` and `MI_MonBolStoneWallB`).
 const M_SIMPLE_SPECULAR_EXPRESSION_GUID: [u8; 16] = [
@@ -881,6 +913,133 @@ impl MaterialInstanceCloner {
         self.clone_binary(&spec)
     }
 
+    /// Return `true` if this donor exposes `Mat3` world-up top-blending parameters
+    /// (e.g. `MI_MonSisCliffParent`, zero-VT / zero-VC per-pixel world-up snow rock).
+    pub fn is_world_up_snow_rock_donor(&self) -> bool {
+        let params = self.inspect_parameters();
+        params.contains_key("Mat1_BaseColor(B)")
+            && params.contains_key("Mat3TextureColor")
+            && params.contains_key("Mat3_AdditionalBlendFromTop_Amount")
+            && params.contains_key("Mat3_AdditionalBlendFromTop_Sharpness")
+    }
+
+    /// Build a [`MaterialCloneSpec`] for a zero-VT, zero-VC per-pixel world-up snow rock donor
+    /// (`MI_MonSisCliffParent`), binding the rock's own `.P3D` `UV0` maps onto `Mat1` (and
+    /// mirroring onto `Mat2`) and the powdery Nordic snow cap onto world-space `Mat3`.
+    pub fn build_world_up_snow_rock_spec(
+        &self,
+        req: &WorldUpSnowRockCloneRequest,
+    ) -> MaterialCloneSpec {
+        let params = self.inspect_parameters();
+        let mut spec = MaterialCloneSpec {
+            target_package_path: req.target_package_path.clone(),
+            target_object_name: req.target_object_name.clone(),
+            ..Default::default()
+        };
+        apply_two_tileable_world_up_snow_overrides(&mut spec, &params, req);
+        spec
+    }
+
+    /// Clone a zero-VT per-pixel world-up snow rock donor (`MI_MonSisCliffParent`) in a single
+    /// call, preserving its cooked static switches (`EnableMat3 = true`,
+    /// `Mat3_AdditionalBlendFromTop = true`, `EnableTerrainMaterialBlend = false`,
+    /// `VertexPaintBlend_Enable = false`) and shader tail byte-for-byte.
+    pub fn clone_world_up_snow_rock(
+        &self,
+        req: &WorldUpSnowRockCloneRequest,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let spec = self.build_world_up_snow_rock_spec(req);
+        self.clone_binary(&spec)
+    }
+
+    /// Return `true` if this donor is a zero-VT `M_MasterMaskedSurfaces` material instance
+    /// suitable for masked road overlays (e.g. `MI_MetalConstructionFenceAOpacity`:
+    /// `Texture Color/Opacity`, `Texture Normal`, `Texture AO/Rough/Metal`, `Tiling`,
+    /// zero Virtual Textures, zero `PM_WallMetalPole`).
+    pub fn is_masked_road_donor(&self) -> bool {
+        if self
+            .parent_material()
+            .is_none_or(|(_, p)| p != "M_MasterMaskedSurfaces")
+        {
+            return false;
+        }
+        if self
+            .header
+            .names
+            .iter()
+            .any(|n| n.contains("VT_") || n.contains("VirtualTexture"))
+        {
+            return false;
+        }
+        let params = self.inspect_parameters();
+        matches!(
+            params.get("Texture Color/Opacity"),
+            Some(MaterialParamValue::Texture { .. })
+        ) && matches!(
+            params.get("Texture Normal"),
+            Some(MaterialParamValue::Texture { .. })
+        ) && matches!(
+            params.get("Texture AO/Rough/Metal"),
+            Some(MaterialParamValue::Texture { .. })
+        ) && matches!(
+            params.get("Tiling"),
+            Some(MaterialParamValue::Scalar { .. })
+        )
+    }
+
+    /// Clone a zero-VT `M_MasterMaskedSurfaces` donor (e.g. `MI_MetalConstructionFenceAOpacity`)
+    /// into a masked road overlay MIC, binding the three PBR texture slots, forcing `Tiling = 1.0`,
+    /// leaving `OpacityPowerClose/Far` at `1.0` and `Simple_BaseColorTintMultiply = [1,1,1,1]`
+    /// when present, and keeping the cooked `.uexp` shader tail byte-identical.
+    pub fn clone_masked_road_surface(
+        &self,
+        package_path: &str,
+        asset_name: &str,
+        base_color_tex: (&str, &str),
+        normal_tex: (&str, &str),
+        orm_tex: (&str, &str),
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        if !self.is_masked_road_donor() {
+            bail!(
+                "Donor is not a zero-VT M_MasterMaskedSurfaces masked road donor with Color/Normal/ORM + Tiling slots"
+            );
+        }
+        let params = self.inspect_parameters();
+        let mut spec = MaterialCloneSpec {
+            target_package_path: package_path.to_string(),
+            target_object_name: asset_name.to_string(),
+            ..Default::default()
+        };
+        spec.texture_overrides.insert(
+            "Texture Color/Opacity".to_string(),
+            (base_color_tex.0.to_string(), base_color_tex.1.to_string()),
+        );
+        spec.texture_overrides.insert(
+            "Texture Normal".to_string(),
+            (normal_tex.0.to_string(), normal_tex.1.to_string()),
+        );
+        spec.texture_overrides.insert(
+            "Texture AO/Rough/Metal".to_string(),
+            (orm_tex.0.to_string(), orm_tex.1.to_string()),
+        );
+        spec.scalar_overrides.insert("Tiling".to_string(), 1.0);
+        for name in ["OpacityPowerClose", "OpacityPowerFar"] {
+            if matches!(params.get(name), Some(MaterialParamValue::Scalar { .. })) {
+                spec.scalar_overrides.insert(name.to_string(), 1.0);
+            }
+        }
+        if matches!(
+            params.get("Simple_BaseColorTintMultiply"),
+            Some(MaterialParamValue::Vector { .. })
+        ) {
+            spec.vector_overrides.insert(
+                "Simple_BaseColorTintMultiply".to_string(),
+                [1.0, 1.0, 1.0, 1.0],
+            );
+        }
+        self.clone_binary(&spec)
+    }
+
     /// Build a [`MaterialCloneSpec`] for a zero-VT 4-layer world-space terrain MIC cloned from
     /// `MI_WalesTerrainServicePark` or `MI_AlsaceServiceParkTerrain` (`M_ServiceParkTerrain`).
     ///
@@ -931,7 +1090,7 @@ impl MaterialInstanceCloner {
             ("Slope Mask Intensity", 0.0),
             ("Fade Offset", req.fade_offset_cm.unwrap_or(13_500.0)),
             ("Fade Lenght", req.fade_length_cm.unwrap_or(15_000.0)),
-            ("BlendingNoiseContrast", 0.85),
+            ("BlendingNoiseContrast", 0.65),
             ("BlendingNoiseMultiply", 0.8),
             ("BlendingNoiseTiling1", 0.003),
         ];
@@ -1495,7 +1654,7 @@ impl TerrainLayerStyle {
                 specular: 0.08,
             },
             4 => Self {
-                blend_contrast: 0.15,
+                blend_contrast: 0.22,
                 specular: 0.10,
             },
             _ => Self::default(),
@@ -1602,6 +1761,91 @@ fn apply_decal_master_overrides(
         spec.scalar_overrides
             .insert("RoughnessMax".to_string(), r_max);
     }
+}
+
+fn apply_two_tileable_world_up_snow_overrides(
+    spec: &mut MaterialCloneSpec,
+    params: &BTreeMap<String, MaterialParamValue>,
+    req: &WorldUpSnowRockCloneRequest,
+) {
+    let set_tex = |spec: &mut MaterialCloneSpec, slot: &str, tex: Option<&(String, String)>| {
+        if let Some(t) = tex
+            && matches!(params.get(slot), Some(MaterialParamValue::Texture { .. }))
+        {
+            spec.texture_overrides.insert(slot.to_string(), t.clone());
+        }
+    };
+    let set_scalar = |spec: &mut MaterialCloneSpec, name: &str, val: f32| {
+        if matches!(params.get(name), Some(MaterialParamValue::Scalar { .. })) {
+            spec.scalar_overrides.insert(name.to_string(), val);
+        }
+    };
+    let set_vec = |spec: &mut MaterialCloneSpec, name: &str, rgba: [f32; 4]| {
+        if matches!(params.get(name), Some(MaterialParamValue::Vector { .. })) {
+            spec.vector_overrides.insert(name.to_string(), rgba);
+        }
+    };
+
+    // Rock base on Mat1 (`.P3D` UV0) and mirrored on Mat2 as a safe fallback.
+    for prefix in ["Mat1", "Mat2"] {
+        set_tex(
+            spec,
+            &format!("{prefix}_BaseColor(B)"),
+            Some(&req.rock_base_color),
+        );
+        set_tex(
+            spec,
+            &format!("{prefix}_Normal(N)"),
+            req.rock_normal.as_ref(),
+        );
+        set_tex(
+            spec,
+            &format!("{prefix}_Packed(L)"),
+            req.rock_packed_orm.as_ref(),
+        );
+        set_scalar(spec, &format!("{prefix}_UVTiling"), 1.0);
+        set_scalar(spec, &format!("{prefix}_NormalStrength"), 1.0);
+        set_scalar(spec, &format!("{prefix}Specular1"), 0.08);
+        set_scalar(spec, &format!("{prefix}_RoughnessMin"), 0.72);
+        set_scalar(spec, &format!("{prefix}_RoughnessMax"), 0.96);
+        set_vec(spec, &format!("{prefix}_TintMult"), [1.0, 1.0, 1.0, 0.0]);
+        set_vec(
+            spec,
+            &format!("{prefix}_AlbedoControls"),
+            [1.0, 1.0, 1.0, 0.0],
+        );
+        set_vec(
+            spec,
+            &format!("{prefix}_ColorVariationTintMult"),
+            [1.0, 1.0, 1.0, 0.0],
+        );
+    }
+    set_scalar(spec, "Mat1_DetailNormal_Strength", 0.0);
+    set_scalar(spec, "BaseColorIntensity", 1.0);
+
+    // World-up powdery Nordic snow cap on Mat3 (world-space XY projection; Mat3Size in meters).
+    set_tex(spec, "Mat3TextureColor", Some(&req.snow_base_color));
+    set_tex(spec, "Mat3TextureNormal", req.snow_normal.as_ref());
+    set_tex(spec, "Mat3TexturePacked", req.snow_packed_orm.as_ref());
+    set_scalar(spec, "Mat3Size", req.snow_size_m.unwrap_or(3.0));
+    set_scalar(
+        spec,
+        "Mat3_AdditionalBlendFromTop_Amount",
+        req.snow_blend_amount.unwrap_or(1.10),
+    );
+    set_scalar(
+        spec,
+        "Mat3_AdditionalBlendFromTop_Sharpness",
+        req.snow_blend_sharpness.unwrap_or(5.5),
+    );
+    set_scalar(spec, "Mat3Specular1", 0.06);
+    set_scalar(spec, "Mat3NormalIntensity", 1.25);
+    set_scalar(spec, "Mat3RoughnessMin", 0.84);
+    set_scalar(spec, "Mat3RoughnessMax", 0.98);
+    set_scalar(spec, "Mat3AOPower", 0.5);
+    set_scalar(spec, "SnowLayer_VerticalNormalContribution", 0.0);
+    set_vec(spec, "Mat3Tint", [1.0, 1.0, 1.0, 0.0]);
+    set_vec(spec, "Mat3AlbedoControls", [1.0, 1.0, 1.0, 0.0]);
 }
 
 fn apply_numbered_terrain_layer(
@@ -3384,7 +3628,7 @@ mod tests {
             ("Material1BlendContrast", 0.10),
             ("Material2BlendContrast", 0.15),
             ("Material3BlendContrast", 0.15),
-            ("Material4BlendContrast", 0.15),
+            ("Material4BlendContrast", 0.22),
             ("Material1Specular", 0.06),
             ("Material1SpecularMask", 0.06),
             ("Material2Specular", 0.06),
@@ -3395,7 +3639,7 @@ mod tests {
             ("Material2NormalIntensity", TERRAIN_MAX_NORMAL_INTENSITY),
             ("Material3NormalIntensity", TERRAIN_MAX_NORMAL_INTENSITY),
             ("Material4NormalIntensity", TERRAIN_MAX_NORMAL_INTENSITY),
-            ("BlendingNoiseContrast", 0.85),
+            ("BlendingNoiseContrast", 0.65),
             ("Color_Luminosity", 1.0),
             ("Fade Offset", 13_500.0),
             ("Fade Lenght", 15_000.0),
@@ -4252,7 +4496,7 @@ mod tests {
             ("Hue Intensity", 0.0),
             ("Flow Mask Intensity", 0.0),
             ("Slope Mask Intensity", 0.0),
-            ("BlendingNoiseContrast", 0.85),
+            ("BlendingNoiseContrast", 0.65),
             ("Material1Size", 2.0),
             ("Material2Size", 2.5),
             ("Material3Size", 3.0),
@@ -4489,5 +4733,229 @@ mod tests {
             "/Game/Props/Sweden/T_Donor_P",
             "T_Donor_P",
         );
+    }
+
+    #[test]
+    fn oracle_clone_mon_sis_cliff_world_up_snow_rock_zero_vt() {
+        let donor_path = workspace_root().join(
+            "work/acr/acr07-donors/acr/Content/Props/MonteCarloProps/MonSisCliffs/MI_MonSisCliffParent.uasset",
+        );
+        if !donor_path.is_file() {
+            return;
+        }
+        let donor = MaterialInstanceCloner::open_donor(&donor_path).unwrap();
+        assert!(donor.is_world_up_snow_rock_donor());
+
+        let req = WorldUpSnowRockCloneRequest {
+            target_package_path: "/Game/Test/Props/Materials/MI_SnowBoulderWorldUp".to_string(),
+            target_object_name: "MI_SnowBoulderWorldUp".to_string(),
+            rock_base_color: (
+                "/Game/Test/Textures/T_Rock_B".to_string(),
+                "T_Rock_B".to_string(),
+            ),
+            rock_normal: Some((
+                "/Game/Test/Textures/T_Rock_N".to_string(),
+                "T_Rock_N".to_string(),
+            )),
+            rock_packed_orm: Some((
+                "/Game/Test/Textures/T_Rock_L".to_string(),
+                "T_Rock_L".to_string(),
+            )),
+            snow_base_color: (
+                "/Game/Test/Textures/T_RockSnowCapB".to_string(),
+                "T_RockSnowCapB".to_string(),
+            ),
+            snow_normal: Some((
+                "/Game/Test/Textures/T_RockSnowCapN".to_string(),
+                "T_RockSnowCapN".to_string(),
+            )),
+            snow_packed_orm: Some((
+                "/Game/Test/Textures/T_RockSnowCapL".to_string(),
+                "T_RockSnowCapL".to_string(),
+            )),
+            snow_size_m: None,
+            snow_blend_amount: None,
+            snow_blend_sharpness: None,
+        };
+        let (ua, ue) = donor.clone_world_up_snow_rock(&req).unwrap();
+        // Only imports + scalar/vector values change; cooked switches & shader tail stay intact.
+        assert_eq!(ue.len(), donor.raw_uexp.len());
+        assert_eq!(&ue[2200..], &donor.raw_uexp[2200..]);
+
+        let tmp = std::env::temp_dir().join("ue_asset_mon_sis_world_up_snow_test");
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+        let dst = tmp.join("acr/Content/Test/Props/Materials/MI_SnowBoulderWorldUp.uasset");
+        donor
+            .clone_to_files(&donor.build_world_up_snow_rock_spec(&req), &dst)
+            .unwrap();
+        verify_package_identity(&tmp, &dst).unwrap();
+
+        let rt = MaterialInstanceCloner::from_donor_bytes(&ua, ue).unwrap();
+        assert!(
+            !rt.header
+                .names
+                .iter()
+                .any(|n| n.contains("VT_") || n.contains("VirtualTexture")),
+            "cloned MI_MonSisCliffParent must have zero VT references"
+        );
+        let params = rt.inspect_parameters();
+        assert_world_up_snow_rock_params(&params);
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+    }
+
+    fn assert_world_up_snow_rock_params(params: &BTreeMap<String, MaterialParamValue>) {
+        for (slot, exp_pkg, exp_obj) in [
+            (
+                "Mat1_BaseColor(B)",
+                "/Game/Test/Textures/T_Rock_B",
+                "T_Rock_B",
+            ),
+            ("Mat1_Normal(N)", "/Game/Test/Textures/T_Rock_N", "T_Rock_N"),
+            ("Mat1_Packed(L)", "/Game/Test/Textures/T_Rock_L", "T_Rock_L"),
+            (
+                "Mat2_BaseColor(B)",
+                "/Game/Test/Textures/T_Rock_B",
+                "T_Rock_B",
+            ),
+            ("Mat2_Normal(N)", "/Game/Test/Textures/T_Rock_N", "T_Rock_N"),
+            ("Mat2_Packed(L)", "/Game/Test/Textures/T_Rock_L", "T_Rock_L"),
+            (
+                "Mat3TextureColor",
+                "/Game/Test/Textures/T_RockSnowCapB",
+                "T_RockSnowCapB",
+            ),
+            (
+                "Mat3TextureNormal",
+                "/Game/Test/Textures/T_RockSnowCapN",
+                "T_RockSnowCapN",
+            ),
+            (
+                "Mat3TexturePacked",
+                "/Game/Test/Textures/T_RockSnowCapL",
+                "T_RockSnowCapL",
+            ),
+            (
+                "Global_AO_Texture",
+                "/Game/Props/MasterMaterials/T_placeholder_G",
+                "T_placeholder_G",
+            ),
+            (
+                "Global_ColorVar_Texture",
+                "/Game/Props/MasterMaterials/T_Placeholder_M",
+                "T_Placeholder_M",
+            ),
+            (
+                "Global_Normal(N)",
+                "/Game/Props/MasterMaterials/T_Placeholder_N",
+                "T_Placeholder_N",
+            ),
+        ] {
+            assert_texture_param(params, slot, exp_pkg, exp_obj);
+        }
+        for (name, expected) in [
+            ("BaseColorIntensity", 1.0f32),
+            ("Mat1_UVTiling", 1.0),
+            ("Mat1_NormalStrength", 1.0),
+            ("Mat1_DetailNormal_Strength", 0.0),
+            ("Mat2_UVTiling", 1.0),
+            ("Mat2_NormalStrength", 1.0),
+            ("Mat3Size", 3.0),
+            ("Mat3_AdditionalBlendFromTop_Amount", 1.10),
+            ("Mat3_AdditionalBlendFromTop_Sharpness", 5.5),
+            ("Mat3Specular1", 0.06),
+            ("Mat3NormalIntensity", 1.25),
+        ] {
+            assert!(
+                matches!(params.get(name), Some(MaterialParamValue::Scalar { value, .. }) if (*value - expected).abs() < 1e-4),
+                "expected {name} == {expected}, got {:?}",
+                params.get(name)
+            );
+        }
+        for name in [
+            "Mat1_AlbedoControls",
+            "Mat1_ColorVariationTintMult",
+            "Mat2_AlbedoControls",
+            "Mat2_ColorVariationTintMult",
+            "Mat3AlbedoControls",
+            "Mat3Tint",
+        ] {
+            assert!(
+                matches!(params.get(name), Some(MaterialParamValue::Vector { value, .. }) if vec4_approx_eq(*value, [1.0, 1.0, 1.0, 0.0])),
+                "expected {name} == [1, 1, 1, 0], got {:?}",
+                params.get(name)
+            );
+        }
+    }
+
+    #[test]
+    fn oracle_clone_metal_construction_fence_masked_road_zero_vt() {
+        let donor_path = workspace_root().join(
+            "work/acr/acr07-donors/acr/Content/Props/Misc/MetalConstructionFenceA/MI_MetalConstructionFenceAOpacity.uasset",
+        );
+        if !donor_path.is_file() {
+            return;
+        }
+        let donor = MaterialInstanceCloner::open_donor(&donor_path).unwrap();
+        assert_eq!(donor.parent_material().unwrap().1, "M_MasterMaskedSurfaces");
+        assert!(donor.is_masked_road_donor());
+        assert!(
+            !donor
+                .header
+                .names
+                .iter()
+                .any(|n| n.contains("PM_WallMetalPole"))
+        );
+
+        let (ua, ue) = donor
+            .clone_masked_road_surface(
+                "/Game/Test/Materials/MI_MaskedRoad",
+                "MI_MaskedRoad",
+                ("/Game/Test/Textures/T_RoadB", "T_RoadB"),
+                ("/Game/Test/Textures/T_RoadN", "T_RoadN"),
+                ("/Game/Test/Textures/T_RoadL", "T_RoadL"),
+            )
+            .unwrap();
+        assert_eq!(ue.len(), donor.raw_uexp.len());
+        assert_eq!(&ue[0x130..], &donor.raw_uexp[0x130..]);
+
+        let tmp = std::env::temp_dir().join("ue_asset_masked_road_fence_test");
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+        let dst = tmp.join("acr/Content/Test/Materials/MI_MaskedRoad.uasset");
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&dst, &ua).unwrap();
+        fs::write(dst.with_extension("uexp"), &ue).unwrap();
+        verify_package_identity(&tmp, &dst).unwrap();
+
+        let rt = MaterialInstanceCloner::from_donor_bytes(&ua, ue).unwrap();
+        assert!(rt.is_masked_road_donor());
+        assert!(
+            !rt.header
+                .names
+                .iter()
+                .any(|n| n.contains("VT_") || n.contains("VirtualTexture")),
+            "cloned MI_MetalConstructionFenceAOpacity must have zero VT references"
+        );
+        let params = rt.inspect_parameters();
+        for (slot, exp_pkg, exp_obj) in [
+            (
+                "Texture Color/Opacity",
+                "/Game/Test/Textures/T_RoadB",
+                "T_RoadB",
+            ),
+            ("Texture Normal", "/Game/Test/Textures/T_RoadN", "T_RoadN"),
+            (
+                "Texture AO/Rough/Metal",
+                "/Game/Test/Textures/T_RoadL",
+                "T_RoadL",
+            ),
+        ] {
+            assert_texture_param(&params, slot, exp_pkg, exp_obj);
+        }
+        assert!(
+            matches!(params.get("Tiling"), Some(MaterialParamValue::Scalar { value, .. }) if (*value - 1.0).abs() < 1e-4),
+            "expected Tiling == 1.0, got {:?}",
+            params.get("Tiling")
+        );
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
     }
 }

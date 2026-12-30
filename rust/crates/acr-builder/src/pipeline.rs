@@ -2779,7 +2779,13 @@ fn cook_stage_props_if_ir(
         fallback_mat: (&tm.road_mat_pkg, &tm.road_mat_obj),
         shoulder_conformer: tm.terrain_pass.shoulder_conformer.as_ref(),
         surface_sampler: tm.terrain_pass.surface_sampler.as_ref(),
-        terrain_mean_linear_rgb: tm.terrain_mean_linear_rgb,
+        // Harmonize gravel/dirt decals against the dominant Section 1 road albedo (not grass-heavy
+        // macro .PWS terrain mean), falling back to .PWS mean only when no road diffuse exists.
+        terrain_mean_linear_rgb: tm
+            .terrain_pass
+            .surface_textures
+            .dominant_road_mean_linear_rgb
+            .or(tm.terrain_mean_linear_rgb),
     })?;
     eprintln!(
         "[rust-exporter] visual props, physics, decals & cloth fences for {}: {} prop meshes ({} static actors, {} BC_PhysicsActor breakables, {} Chaos support slabs, {} clearance-filtered), {} DecalActors, {} cloth fences ({} actors), {} MICs",
@@ -2987,6 +2993,7 @@ fn cook_terrain_direct_or_legacy(
             static_curb_tris: &static_curb_tris,
             static_tunnel_portal_tris: &static_tunnel_portal_tris,
             terrain_layers,
+            terrain_tiling: input.stage_ir.map_or(4.0, |ir| ir.terrain_tiling),
             route: input.route,
             shift_m: input.shift_m,
             stage_name: &input.stage_cfg.name,
@@ -3175,17 +3182,20 @@ const CROWN_COMPACT_MAX_EXT_M: f32 = 1.8;
 const CROWN_COMPACT_MARGIN_M: f32 = 0.30;
 const CROWN_COMPACT_SHARE: f32 = 0.35;
 const CROWN_COMPACT_FLOOR_M: f32 = 1.8;
+const CROWN_SHRUB_PRM_ROAD_CLEAR_M: f32 = 0.45;
 const CROWN_SEG_CELL_M: f32 = 16.0;
 
-struct RouteCrownClearanceFilter {
+struct RouteCrownClearanceFilter<'a> {
     /// `(a_m, b_m, left_hw_m, right_hw_m)` in UE5 XY (LH Z-up: `cross < 0` is driver LEFT).
     segments_m: Vec<([f32; 2], [f32; 2], f32, f32)>,
     cells: HashMap<(i32, i32), Vec<usize>>,
     max_hw_m: f32,
     max_query_radius_m: f32,
+    road_clearance: Option<&'a RoadClearanceField>,
+    shift_m: [f32; 3],
 }
 
-impl RouteCrownClearanceFilter {
+impl<'a> RouteCrownClearanceFilter<'a> {
     #[cfg(test)]
     fn from_route_ue_cm(route_ue_cm: &[[f64; 3]], route_side_widths_cm: &[[f64; 2]]) -> Self {
         Self::from_route_ue_cm_with_max_hw(
@@ -3251,10 +3261,34 @@ impl RouteCrownClearanceFilter {
             cells,
             max_hw_m,
             max_query_radius_m: 32.0,
+            road_clearance: None,
+            shift_m: [0.0; 3],
         }
     }
 
+    fn with_road_clearance(
+        mut self,
+        road_clearance: Option<&'a RoadClearanceField>,
+        shift_m: [f32; 3],
+    ) -> Self {
+        self.road_clearance = road_clearance;
+        self.shift_m = shift_m;
+        self
+    }
+
     fn clears(&self, pos_ue_cm: [f64; 3], scale: f64, crown_radius_m: f32, is_shrub: bool) -> bool {
+        // When physical PRM road-edge distance is known for a compact shrub (`height < 3.5 m`),
+        // trust the real ribbon boundary over the wider centerline `DEFAULT_HW` fallback so
+        // cliff-toe bushes (`0.59..2.17 m` clear) survive while road overlaps stay culled.
+        if is_shrub && let Some(field) = self.road_clearance.filter(|f| f.has_road) {
+            let wx = (pos_ue_cm[0] * 0.01 + f64::from(self.shift_m[0])) as f32;
+            let wy = (-pos_ue_cm[1] * 0.01 + f64::from(self.shift_m[1])) as f32;
+            let wz = (pos_ue_cm[2] * 0.01 + f64::from(self.shift_m[2])) as f32;
+            let road_d = field.sample_dist_3d_m(wx, wy, wz);
+            if road_d.is_finite() {
+                return road_d >= CROWN_SHRUB_PRM_ROAD_CLEAR_M;
+            }
+        }
         if self.segments_m.is_empty() {
             return true;
         }
@@ -3337,7 +3371,7 @@ fn species_crown_clearance_params(
 }
 
 fn filter_foliage_by_crown_clearance(
-    filter: &RouteCrownClearanceFilter,
+    filter: &RouteCrownClearanceFilter<'_>,
     foliage_region: FoliageRegion,
     native_flora_meshes: &HashMap<String, CookedNativeFloraMesh>,
     grouped: &mut BTreeMap<(String, i32), Vec<[f64; 16]>>,
@@ -3613,7 +3647,8 @@ fn cull_and_cap_stage_foliage(
         route_ue_cm,
         route_side_widths_cm,
         max_road_hw_m,
-    );
+    )
+    .with_road_clearance(collected.road_clearance.as_ref(), input.shift_m);
     let (crown_grouped_dropped, crown_fi_dropped) = filter_foliage_by_crown_clearance(
         &crown_filter,
         foliage_region,
@@ -5460,6 +5495,8 @@ pub(crate) struct RoadSimpleCookedSlot {
     pub material_ref: StaticMeshMaterialRef,
     pub v_scale: f32,
     pub diffuse_uri_key: String,
+    pub road_blend_layer: Option<ue_asset::material::TerrainPbrLayerSpec>,
+    pub surface_class: crate::road_bake::RoadSurfaceClass,
 }
 
 /// Inputs for building a legacy-parity multi-section terrain tile `StaticMesh`
@@ -7366,6 +7403,7 @@ fn cook_single_prm_mesh(
                     uv_scale: [1.0, 1.0],
                     uv_offset: [0.0, 0.0],
                     z_bias_m: 0.0,
+                    world_planar_uv_tile_m: None,
                     junction_conformer: None,
                 },
                 &sub.positions,
@@ -7454,6 +7492,9 @@ pub(crate) struct PrmSubmeshTransform<'a> {
     pub(crate) uv_scale: [f32; 2],
     pub(crate) uv_offset: [f32; 2],
     pub(crate) z_bias_m: f32,
+    /// When `Some(tile_m)`, project world-space WRCG XY coordinates (`pos.x / tile_m, pos.y / tile_m`)
+    /// instead of mesh `uv0` (used for `vc.R >= 240` world-space cobblestone plazas such as `pt_06`).
+    pub(crate) world_planar_uv_tile_m: Option<f32>,
     pub(crate) junction_conformer: Option<(&'a PrmJunctionConformer, usize)>,
 }
 
@@ -7562,7 +7603,15 @@ pub(crate) fn lod_builder_add_prm_submesh(
         if needs_geom {
             for (k, &vi) in tri_verts.iter().enumerate() {
                 tri_ue_pos[k] = prm_vertex_world_ue_pos(xform, positions[vi]);
-                let raw_uv = uvs.get(vi).copied().unwrap_or([0.0, 0.0]);
+                let raw_uv = if let Some(tile_m) = xform.world_planar_uv_tile_m
+                    && tile_m.is_finite()
+                    && tile_m > 1e-3
+                {
+                    let wp = xform.xf.transform_point3(Vec3::from_array(positions[vi]));
+                    [wp.x / tile_m, wp.y / tile_m]
+                } else {
+                    uvs.get(vi).copied().unwrap_or([0.0, 0.0])
+                };
                 tri_uvs[k] = prm_vertex_uv_channels(xform, raw_uv);
             }
         }
@@ -7692,6 +7741,7 @@ mod tests {
                 uv_scale: [1.0, 1.0],
                 uv_offset: [0.0, 0.0],
                 z_bias_m: 0.0,
+                world_planar_uv_tile_m: None,
                 junction_conformer: None,
             },
             &positions,
@@ -7720,6 +7770,7 @@ mod tests {
             uv_scale: [1.0, 1.0],
             uv_offset: [0.0, 0.0],
             z_bias_m: 0.0,
+            world_planar_uv_tile_m: None,
             junction_conformer: None,
         };
         // Rotated WRCG triangle: UE positions p0=(0,0), p1=(6,-8), p2=(-8,-6).
@@ -7879,6 +7930,7 @@ mod tests {
                 uv_scale: [1.0, 1.0],
                 uv_offset: [0.0, 0.0],
                 z_bias_m: 0.0,
+                world_planar_uv_tile_m: None,
                 junction_conformer: Some((&conf, 0)),
             },
             &positions,
@@ -8618,6 +8670,8 @@ mod tests {
             },
             v_scale: 0.5,
             diffuse_uri_key: "DATA:/ROADS/RS_PRIMARY_DIFF.PTX".into(),
+            road_blend_layer: None,
+            surface_class: crate::road_bake::RoadSurfaceClass::GravelOrDirt,
         }];
         TwoSectionFixture {
             tile,
@@ -8769,6 +8823,8 @@ mod tests {
             },
             v_scale: 0.25,
             diffuse_uri_key: "DATA:/ROADS/RS_CONCRETE_DIFF.PTX".into(),
+            road_blend_layer: None,
+            surface_class: crate::road_bake::RoadSurfaceClass::GravelOrDirt,
         });
         let sec1 = vec![
             crate::road_bake::Section1RoadTri {
@@ -9052,6 +9108,7 @@ mod tests {
             uv_scale: [0.25, 1.0],
             uv_offset: [0.75, 0.0],
             z_bias_m: 0.006,
+            world_planar_uv_tile_m: None,
             junction_conformer: None,
         };
         let pos_ue = prm_vertex_world_ue_pos(&transform, [1.0, 2.0, 10.0]);
@@ -9945,6 +10002,39 @@ mod tests {
         assert!(gravel_filter.clears([1000.0, 297.0, 0.0], 1.0, 0.45, true));
         assert!(!gravel_filter.clears([1000.0, 245.0, 0.0], 1.0, 0.45, true));
         assert!(!gravel_filter.clears([1000.0, 280.0, 0.0], 1.0, 0.45, true));
+    }
+
+    #[test]
+    fn compact_shrub_uses_physical_prm_road_distance_over_wide_route_fallback() {
+        let route_ue_cm = vec![[0.0, 0.0, 0.0], [2_000.0, 0.0, 0.0]];
+        // Default wide centerline hw (3.5 m) would reject a shrub at y = 3.5 m (`req = 4.3 m`).
+        let field = RoadClearanceField {
+            origin_m: [0.0, -10.0],
+            cell_m: 1.0,
+            width: 20,
+            height: 20,
+            dist_m: {
+                let mut d = vec![f32::INFINITY; 400];
+                // Cell (10, 6) corresponds to WRCG (10.5, -3.5) -> UE5 (1000 cm, 350 cm): road_d = 0.65 m.
+                d[6 * 20 + 10] = 0.65;
+                // Cell (10, 7) corresponds to WRCG (10.5, -2.5) -> UE5 (1000 cm, 250 cm): road_d = 0.20 m.
+                d[7 * 20 + 10] = 0.20;
+                d
+            },
+            road_z_m: vec![0.0; 400],
+            has_road: true,
+        };
+        let filter = RouteCrownClearanceFilter::from_route_ue_cm(&route_ue_cm, &[])
+            .with_road_clearance(Some(&field), [0.0; 3]);
+
+        // Cliff-toe compact shrub clear of physical PRM road survives even when route_d = 3.5 m.
+        assert!(filter.clears([1050.0, 350.0, 0.0], 1.0, 1.2, true));
+        // Compact shrub overlapping the PRM road (< 0.45 m) is still culled.
+        assert!(!filter.clears([1050.0, 250.0, 0.0], 1.0, 1.2, true));
+        // Shrub vertically > 4.0 m away (`sample_dist_3d_m == INFINITY`) falls back to route_d.
+        assert!(!filter.clears([1050.0, 350.0, 600.0], 1.0, 1.2, true));
+        // Tall tree (`is_shrub = false`) stays governed by route_d regardless of shrub exemption.
+        assert!(!filter.clears([1050.0, 350.0, 0.0], 1.0, 2.5, false));
     }
 
     #[test]

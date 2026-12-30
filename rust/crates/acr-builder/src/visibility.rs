@@ -56,7 +56,16 @@ const NO_LIMIT_WORDS: [&str; 5] = [
     "POWER_LINE",
 ];
 
-const LANDMARK_SUBSTRINGS: [&str; 1] = ["BALLOON"];
+const LANDMARK_SUBSTRINGS: [&str; 8] = [
+    "BALLOON",
+    "FAR_MOUNTAIN",
+    "LANDSCAPES",
+    "PT_CITY",
+    "CITY01",
+    "CITY02",
+    "MARPLE_BILLBOARD_L",
+    "HORIZON",
+];
 const LANDMARK_TOKENS: [&str; 9] = [
     "ARCH",
     "TOWER",
@@ -1138,5 +1147,43 @@ mod tests {
             "HOUSE must stay >= 1800 m, got {} cm",
             results[5].draw_distance_cm
         );
+    }
+
+    #[test]
+    fn horizon_mountains_and_backdrop_cities_classify_as_unlimited_landmarks() {
+        let route = [[0.0, 0.0, 0.0], [200.0, 0.0, 0.0]];
+        let props = [
+            make_stage_prop("FR_FAR_MOUNTAIN_02", 1_200.0, [2_500.0, 800.0, 0.0], 0.0),
+            make_stage_prop("PT_CITY01_SLOPE", 350.0, [1_800.0, -600.0, 0.0], 0.0),
+            make_stage_prop("PT_CITY02_HARBOR", 240.0, [2_100.0, -900.0, 0.0], 0.0),
+            make_stage_prop("MARPLE_BILLBOARD_L_ROUND", 80.0, [1_400.0, 500.0, 0.0], 0.0),
+            make_stage_prop(
+                "LANDSCAPES/FR_VALLEY_RING.PSI",
+                900.0,
+                [3_000.0, 0.0, 0.0],
+                0.0,
+            ),
+            make_stage_prop("HORIZON_RIDGE_01", 400.0, [4_000.0, 200.0, 0.0], 0.0),
+        ];
+
+        let results = evaluate_stage_prop_visibility(&props, &route);
+        for (idx, res) in results.iter().enumerate() {
+            assert_eq!(
+                res.category,
+                VisibilityCategory::Landmark,
+                "{} must classify as Landmark",
+                props[idx].stem
+            );
+            assert!(
+                res.category.is_unlimited(),
+                "{} must have unlimited draw distance",
+                props[idx].stem
+            );
+            assert_eq!(
+                res.draw_distance_cm, 0.0,
+                "{} must emit 0.0 cm (never distance cull), got {}",
+                props[idx].stem, res.draw_distance_cm
+            );
+        }
     }
 }
