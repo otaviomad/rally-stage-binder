@@ -58,12 +58,14 @@ use crate::dm_gi_bake::{BakedDmGiOutput, DmBiomeLightingPreset};
 use crate::foliage_07::{
     ARID_TUFT_SPECIES, DEFAULT_TREE_TRUNK_RADIUS_M, FoliageInstance, FoliageRegion,
     GROUNDCOVER_STONE_MIN_NORMAL_Z, GROUNDCOVER_STONE_ROAD_CLEAR_M, LOW_SCRUB_SPECIES,
-    MIN_PWS_SHRUB_SCALE, NATIVE_FLORA_SPECIES_PREFIX, RoadClearanceField, SPLAT_GRASS_ROAD_CLEAR_M,
-    WINTER_SCRUB_SPECIES, allocate_tier_caps, compute_tree_root_seated_z,
+    MIN_PWS_SHRUB_SCALE, NATIVE_FLORA_SPECIES_PREFIX, RoadClearanceField,
+    SPLAT_GRASS_NON_MED_GRAVEL_FOOTPRINT_SHARE, SPLAT_GRASS_ROAD_CLEAR_M, WINTER_SCRUB_SPECIES,
+    allocate_tier_caps, compute_tree_root_seated_z, is_at_gravel_shoulder_elevation,
     is_exotic_native_flora_token, is_native_flora_species, is_native_flower_uri,
     is_shrub_or_herbaceous_species, is_stone_or_pebble_groundcover, native_flora_species_key,
-    pws_grass_species_def, regional_tree_mesh, snap_foliage_z_to_terrain_cm,
-    snap_groundcover_z_to_terrain_cm, stock_tree_height_scale_factor,
+    non_med_gravel_road_clear_m, pws_grass_species_def, regional_tree_mesh,
+    snap_foliage_z_to_terrain_cm, snap_groundcover_z_to_terrain_cm, stock_tree_height_scale_factor,
+    uses_non_med_gravel_shoulder_clearance,
 };
 use crate::pipeline::{
     CookedTextureInfo, MAX_REENCODED_DIFFUSE_DIM, PlacedActorEntry, PrmSubmeshTransform,
@@ -87,7 +89,8 @@ use crate::prop_cook::{
     wrcg_transform_to_ue_trs,
 };
 use crate::road_bake::{
-    PrmTriZone, RoadBakeScene, RoadBakeSceneInput, RoadSurfaceClass,
+    PrmTriZone, RoadBakeScene, RoadBakeSceneInput, RoadSurfaceClass, Section1RoadTri,
+    WALL_CURB_TARMAC_EDGE_RADIUS_M, WallCurbProximityGrid, build_planar_road_simple_orm_strip,
     classify_prm_tri_zones_coherent, is_elevated_road_height,
     stitch_road_simple_single_variant_bands,
 };
@@ -577,27 +580,38 @@ pub(crate) fn cook_ir_textures_from_pkg(
         terrain_mean_linear_rgb: warm_terrain_rgb,
         native_pebble_warm_rgb: None,
     };
+    let stem_map = build_raw_ptx_stem_map(&loaded, &loaded_alpha, &raw_ss_items);
     let mut cooked: Vec<CookedTextureInfo> = input.pool.install(|| {
         loaded
             .par_iter()
-            .filter_map(|(role, vpath, raw)| cook_ptx_bytes(*role, vpath, raw, &ptx_opts).ok())
+            .filter_map(|(role, vpath, raw)| {
+                let stem = stem_map
+                    .get(&normalize_vpath_key(vpath))
+                    .map(String::as_str);
+                cook_ptx_bytes(*role, vpath, raw, &ptx_opts, stem).ok()
+            })
             .collect()
     });
     cooked.extend(cook_alpha_diffuse_pairs_parallel(
         input.pool,
         &loaded_alpha,
         &ptx_opts,
+        &stem_map,
     ));
     cooked.extend(input.pool.install(|| {
         raw_ss_items
             .par_iter()
             .filter_map(|(diff_vp, raw)| {
+                let stem = stem_map
+                    .get(&normalize_vpath_key(diff_vp))
+                    .map(String::as_str);
                 cook_warmed_subsurface_ptx_bytes(
                     diff_vp,
                     raw,
                     input.tex_out_dir,
                     input.tex_ue_base,
                     input.is_snow,
+                    stem,
                 )
                 .ok()
             })
@@ -653,10 +667,29 @@ struct PtxCookOptions<'a> {
     native_pebble_warm_rgb: Option<[f32; 3]>,
 }
 
+fn build_raw_ptx_stem_map(
+    items: &[(TextureRole, String, Vec<u8>)],
+    alpha_items: &[(String, Vec<u8>, String, Vec<u8>)],
+    ss_items: &[(String, Vec<u8>)],
+) -> HashMap<String, String> {
+    build_disambiguated_ptx_stems(
+        items
+            .iter()
+            .map(|(_, vp, _)| vp.as_str())
+            .chain(
+                alpha_items
+                    .iter()
+                    .map(|(diff_vp, _, _, _)| diff_vp.as_str()),
+            )
+            .chain(ss_items.iter().map(|(diff_vp, _)| diff_vp.as_str())),
+    )
+}
+
 fn cook_alpha_diffuse_pairs_parallel(
     pool: &rayon::ThreadPool,
     loaded_alpha: &[(String, Vec<u8>, String, Vec<u8>)],
     opts: &PtxCookOptions<'_>,
+    stem_map: &HashMap<String, String>,
 ) -> Vec<CookedTextureInfo> {
     if loaded_alpha.is_empty() {
         return Vec::new();
@@ -665,6 +698,9 @@ fn cook_alpha_diffuse_pairs_parallel(
         loaded_alpha
             .par_iter()
             .filter_map(|(diff_vp, diff_raw, alpha_vp, alpha_raw)| {
+                let diff_stem_override = stem_map
+                    .get(&normalize_vpath_key(diff_vp))
+                    .map(String::as_str);
                 cook_merged_alpha_diffuse_ptx_bytes(&MergedAlphaPtxInput {
                     diff_vpath: diff_vp,
                     diff_raw,
@@ -676,6 +712,7 @@ fn cook_alpha_diffuse_pairs_parallel(
                     road_albedo: opts.road_albedo,
                     terrain_mean_linear_rgb: opts.terrain_mean_linear_rgb,
                     native_pebble_warm_rgb: opts.native_pebble_warm_rgb,
+                    diff_stem_override,
                 })
                 .ok()
             })
@@ -694,6 +731,7 @@ struct MergedAlphaPtxInput<'a> {
     road_albedo: f32,
     terrain_mean_linear_rgb: Option<[f32; 3]>,
     native_pebble_warm_rgb: Option<[f32; 3]>,
+    diff_stem_override: Option<&'a str>,
 }
 
 fn sanitize_ptx_stem(vpath: &str) -> String {
@@ -704,13 +742,135 @@ fn sanitize_ptx_stem(vpath: &str) -> String {
     sanitize_ue_asset_token(stem_raw)
 }
 
-fn merged_alpha_object_name(diff_vpath: &str, alpha_vpath: &str) -> String {
-    let diff_stem = sanitize_ptx_stem(diff_vpath);
+fn ptx_parent_dir_tokens(vpath: &str) -> Vec<String> {
+    let normalized = vpath.replace('\\', "/");
+    let mut parts = normalized.split('/').collect::<Vec<_>>();
+    // Drop filename itself.
+    let _ = parts.pop();
+    parts
+        .into_iter()
+        .rev()
+        .filter(|seg| {
+            !seg.is_empty()
+                && !seg.eq_ignore_ascii_case("TEXTURES")
+                && !seg.eq_ignore_ascii_case("TEXTURE")
+                && !seg.ends_with(':')
+        })
+        .map(sanitize_ue_asset_token)
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+fn fnv1a_32_hex(key: &str) -> String {
+    let mut hash: u32 = 0x811C_9DC5;
+    for b in key.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08X}")
+}
+
+fn candidate_disambiguated_stem(base_stem: &str, rev_dirs: &[String], depth: usize) -> String {
+    let take = depth.min(rev_dirs.len());
+    if take == 0 {
+        return base_stem.to_string();
+    }
+    let mut prefix: Vec<&str> = rev_dirs[..take].iter().map(String::as_str).collect();
+    prefix.reverse();
+    format!("{}_{base_stem}", prefix.join("_"))
+}
+
+/// Produce deterministic, collision-free UE5 texture stems (`T_<stem>`) for a `.PTX` batch.
+///
+/// Unambiguous stems keep `sanitize_ptx_stem(vpath)` unchanged; stems shared by >= 2 distinct
+/// normalized vpaths prepend the shortest distinguishing parent directory tokens (skipping
+/// `TEXTURES`/`TEXTURE`), with an 8-hex-digit FNV-1a suffix fallback if still colliding.
+fn build_disambiguated_ptx_stems<'a>(
+    vpaths: impl IntoIterator<Item = &'a str>,
+) -> HashMap<String, String> {
+    let mut unique: BTreeMap<String, &'a str> = BTreeMap::new();
+    for vp in vpaths {
+        unique.entry(normalize_vpath_key(vp)).or_insert(vp);
+    }
+    let mut groups: BTreeMap<String, Vec<(String, String, Vec<String>)>> = BTreeMap::new();
+    for (norm_key, vp) in unique {
+        let stem = sanitize_ptx_stem(vp);
+        let group_key = stem.to_ascii_uppercase();
+        let rev_dirs = ptx_parent_dir_tokens(vp);
+        groups
+            .entry(group_key)
+            .or_default()
+            .push((norm_key, stem, rev_dirs));
+    }
+    let mut out: HashMap<String, String> = HashMap::with_capacity(groups.len());
+    let mut used_upper: HashSet<String> = HashSet::new();
+    // Reserve unambiguous stems first so disambiguated names never shadow them.
+    for items in groups.values() {
+        if items.len() == 1 {
+            let (norm_key, stem, _) = &items[0];
+            used_upper.insert(stem.to_ascii_uppercase());
+            out.insert(norm_key.clone(), stem.clone());
+        }
+    }
+    for items in groups.values() {
+        if items.len() < 2 {
+            continue;
+        }
+        let max_depth = items
+            .iter()
+            .map(|(_, _, dirs)| dirs.len())
+            .max()
+            .unwrap_or(0);
+        let mut depths = vec![1usize; items.len()];
+        loop {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            let cands: Vec<String> = items
+                .iter()
+                .zip(depths.iter())
+                .map(|((_, stem, dirs), &d)| candidate_disambiguated_stem(stem, dirs, d))
+                .collect();
+            for c in &cands {
+                *counts.entry(c.to_ascii_uppercase()).or_insert(0) += 1;
+            }
+            let mut progressed = false;
+            for (idx, c) in cands.iter().enumerate() {
+                let cu = c.to_ascii_uppercase();
+                let collides =
+                    counts.get(&cu).copied().unwrap_or(0) > 1 || used_upper.contains(&cu);
+                if collides && depths[idx] < items[idx].2.len() && depths[idx] < max_depth {
+                    depths[idx] += 1;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                for (idx, (norm_key, _, _)) in items.iter().enumerate() {
+                    let mut final_stem = cands[idx].clone();
+                    if used_upper.contains(&final_stem.to_ascii_uppercase()) {
+                        let hash = fnv1a_32_hex(norm_key);
+                        final_stem = format!("{final_stem}_{hash}");
+                    }
+                    used_upper.insert(final_stem.to_ascii_uppercase());
+                    out.insert(norm_key.clone(), final_stem);
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn merged_alpha_object_name(
+    diff_vpath: &str,
+    alpha_vpath: &str,
+    diff_stem_override: Option<&str>,
+) -> String {
+    let raw_diff_stem = sanitize_ptx_stem(diff_vpath);
+    let diff_stem = diff_stem_override.unwrap_or(&raw_diff_stem);
     let alpha_stem = sanitize_ptx_stem(alpha_vpath);
-    let diff_base = diff_stem
+    let diff_base = raw_diff_stem
         .strip_suffix("_DIFF")
-        .or_else(|| diff_stem.strip_suffix("_diff"))
-        .unwrap_or(&diff_stem);
+        .or_else(|| raw_diff_stem.strip_suffix("_diff"))
+        .unwrap_or(&raw_diff_stem);
     if alpha_stem
         .to_ascii_uppercase()
         .starts_with(&diff_base.to_ascii_uppercase())
@@ -781,17 +941,62 @@ fn sample_alpha_r_resized(alpha_rgba: &[u8], aw: u32, ah: u32, dst_w: u32, dst_h
     out
 }
 
+const BAYER_4X4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+fn apply_bayer4x4_alpha_dither(rgba: &mut [u8], width: usize, height: usize) {
+    let Some(byte_len) = width.checked_mul(height).and_then(|px| px.checked_mul(4)) else {
+        return;
+    };
+    if width == 0 || height == 0 || rgba.len() < byte_len {
+        return;
+    }
+    for y in 0..height {
+        let bayer_row = BAYER_4X4[y & 3];
+        let row_base = y * width * 4;
+        for (x, &b) in (0..width).zip(bayer_row.iter().cycle()) {
+            let idx = row_base + x * 4 + 3;
+            let a = rgba[idx];
+            rgba[idx] = if a <= 8 {
+                0
+            } else if a >= 245 {
+                255
+            } else {
+                let thresh = (f32::from(b) + 0.5) * (255.0 / 16.0);
+                if f32::from(a) > thresh { 255 } else { 0 }
+            };
+        }
+    }
+}
+
+fn encode_bc3_mip_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    dither_alpha: bool,
+) -> Result<Vec<u8>> {
+    let mut dithered;
+    let src_rgba = if dither_alpha {
+        dithered = rgba.to_vec();
+        apply_bayer4x4_alpha_dither(&mut dithered, width as usize, height as usize);
+        dithered.as_slice()
+    } else {
+        rgba
+    };
+    let src_bc3 = pack_rgba_alpha_as_bc3_source(src_rgba, width, height);
+    encode_rgba_to_bc3_with_source_alpha(src_rgba, width, height, &src_bc3)
+}
+
 fn append_rgba_bc3_tail_mips(
     mut cur_w: u32,
     mut cur_h: u32,
     mut cur_rgba: Vec<u8>,
+    dither_alpha: bool,
     mips: &mut Vec<Texture2DMip>,
 ) -> Result<()> {
     while cur_w > 1 || cur_h > 1 {
         let next_cap = (cur_w.max(cur_h) / 2).max(1);
         let (nw, nh, next_rgba) = downsample_rgba8_to_max_dim(cur_rgba, cur_w, cur_h, next_cap);
-        let src_bc3 = pack_rgba_alpha_as_bc3_source(&next_rgba, nw, nh);
-        let data = encode_rgba_to_bc3_with_source_alpha(&next_rgba, nw, nh, &src_bc3)?;
+        let data = encode_bc3_mip_rgba(&next_rgba, nw, nh, dither_alpha)?;
         mips.push(Texture2DMip {
             size_x: nw as i32,
             size_y: nh as i32,
@@ -963,7 +1168,7 @@ fn build_merged_alpha_bc3_mips(
             }
         }
         if let Some((tw, th, trgba)) = tail {
-            append_rgba_bc3_tail_mips(tw, th, trgba, &mut mips)?;
+            append_rgba_bc3_tail_mips(tw, th, trgba, false, &mut mips)?;
         }
         return Ok((dm0.width, dm0.height, mips));
     }
@@ -988,7 +1193,7 @@ fn build_merged_alpha_bc3_mips(
         data: mip0_data,
         storage: MipStorage::Inline,
     }];
-    append_rgba_bc3_tail_mips(dm0.width, dm0.height, rgba, &mut mips)?;
+    append_rgba_bc3_tail_mips(dm0.width, dm0.height, rgba, false, &mut mips)?;
     Ok((dm0.width, dm0.height, mips))
 }
 
@@ -1604,7 +1809,7 @@ fn encode_adjusted_diffuse_ptx_mips(
             data: mip0_data,
             storage: MipStorage::Inline,
         }];
-        append_rgba_bc3_tail_mips(out_w, out_h, capped_rgba, &mut mips)?;
+        append_rgba_bc3_tail_mips(out_w, out_h, capped_rgba, false, &mut mips)?;
         return Ok((PixelFormat::Dxt5, out_w, out_h, srgb_diffuse, mips));
     }
     let mips = build_bc1_mip_chain(&capped_rgba, out_w, out_h)?;
@@ -1656,7 +1861,11 @@ fn cook_merged_alpha_diffuse_ptx_bytes(
         adjust_plan,
         sharpen_alpha,
     )?;
-    let object_name = merged_alpha_object_name(input.diff_vpath, input.alpha_vpath);
+    let object_name = merged_alpha_object_name(
+        input.diff_vpath,
+        input.alpha_vpath,
+        input.diff_stem_override,
+    );
     let package_path = format!("{}/{object_name}", input.tex_ue_base);
     let tex = Texture2DAsset::new(
         package_path.clone(),
@@ -1741,6 +1950,7 @@ fn cook_ptx_bytes(
     vpath: &str,
     raw: &[u8],
     opts: &PtxCookOptions<'_>,
+    stem_override: Option<&str>,
 ) -> Result<CookedTextureInfo> {
     let tex_out_dir = opts.tex_out_dir;
     let tex_ue_base = opts.tex_ue_base;
@@ -1750,7 +1960,7 @@ fn cook_ptx_bytes(
         bail!("PTX '{vpath}' has 0 mips");
     }
 
-    let clean_stem = sanitize_ptx_stem(vpath);
+    let clean_stem = stem_override.map_or_else(|| sanitize_ptx_stem(vpath), str::to_string);
     let object_name = format!("T_{clean_stem}");
     let package_path = format!("{tex_ue_base}/{object_name}");
 
@@ -1880,6 +2090,9 @@ pub(crate) struct PrmIrCookInput<'a> {
     pub raw_terrain: Option<&'a ExtractedTerrain>,
     /// Cooked multi-surface `RoadSimple` slots matching `RoadBakeScene::road_simple_material_slots()`.
     pub road_simple_slots: &'a [RoadSimpleCookedSlot],
+    /// Baked `GravelOrDirt` `Section 1` triangles (WRCG world meters) used to clip intersecting
+    /// horizontal `SplineSkinned` curb/gutter ribbons cleanly at mixed tarmac/gravel junctions.
+    pub gravel_section1_tris: &'a [WorldTri],
     pub fallback_mat_pkg: &'a str,
     pub fallback_mat_obj: &'a str,
 }
@@ -2156,6 +2369,103 @@ pub(crate) fn build_prm_junction_conformer(
     PrmJunctionConformer::build_with_priorities(&per_asset, &ranks)
 }
 
+const CURB_GRAVEL_CLIP_XY_M: f32 = 2.20;
+const CURB_GRAVEL_CLIP_DZ_M: f32 = 0.45;
+const CURB_GRAVEL_TAPER_OUTER_M: f32 = 3.60;
+const CURB_GRAVEL_TAPER_DROP_M: f32 = 0.16;
+const CURB_GRAVEL_GRID_CELL_M: f32 = 2.0;
+
+struct GravelSec1ClipGrid<'a> {
+    tris: &'a [WorldTri],
+    cells: HashMap<(i32, i32), Vec<u32>>,
+}
+
+impl<'a> GravelSec1ClipGrid<'a> {
+    fn build(tris: &'a [WorldTri]) -> Option<Self> {
+        if tris.is_empty() {
+            return None;
+        }
+        let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        for (ti, &(a, b, c)) in tris.iter().enumerate() {
+            let cx0 = (a[0].min(b[0]).min(c[0]) / CURB_GRAVEL_GRID_CELL_M).floor() as i32;
+            let cx1 = (a[0].max(b[0]).max(c[0]) / CURB_GRAVEL_GRID_CELL_M).floor() as i32;
+            let cy0 = (a[1].min(b[1]).min(c[1]) / CURB_GRAVEL_GRID_CELL_M).floor() as i32;
+            let cy1 = (a[1].max(b[1]).max(c[1]) / CURB_GRAVEL_GRID_CELL_M).floor() as i32;
+            for cy in cy0..=cy1 {
+                for cx in cx0..=cx1 {
+                    cells.entry((cx, cy)).or_default().push(ti as u32);
+                }
+            }
+        }
+        Some(Self { tris, cells })
+    }
+
+    fn min_xy_dist_to_gravel(&self, p: [f32; 3], max_xy_m: f32) -> Option<f32> {
+        let cx0 = ((p[0] - max_xy_m) / CURB_GRAVEL_GRID_CELL_M).floor() as i32;
+        let cx1 = ((p[0] + max_xy_m) / CURB_GRAVEL_GRID_CELL_M).floor() as i32;
+        let cy0 = ((p[1] - max_xy_m) / CURB_GRAVEL_GRID_CELL_M).floor() as i32;
+        let cy1 = ((p[1] + max_xy_m) / CURB_GRAVEL_GRID_CELL_M).floor() as i32;
+        let max_d2 = max_xy_m * max_xy_m;
+        let mut best_d2 = f32::INFINITY;
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                let Some(list) = self.cells.get(&(cx, cy)) else {
+                    continue;
+                };
+                for &ti in list {
+                    let &(a, b, c) = &self.tris[ti as usize];
+                    let tz_min = a[2].min(b[2]).min(c[2]);
+                    let tz_max = a[2].max(b[2]).max(c[2]);
+                    if p[2] + CURB_GRAVEL_CLIP_DZ_M < tz_min
+                        || p[2] - CURB_GRAVEL_CLIP_DZ_M > tz_max
+                    {
+                        continue;
+                    }
+                    let d2 = point_to_tri_xy_dist_sq(
+                        p[0],
+                        p[1],
+                        [a[0], a[1]],
+                        [b[0], b[1]],
+                        [c[0], c[1]],
+                    );
+                    if d2 <= max_d2 && d2 < best_d2 {
+                        best_d2 = d2;
+                    }
+                }
+            }
+        }
+        best_d2.is_finite().then(|| best_d2.sqrt())
+    }
+
+    fn point_hits_gravel(&self, p: [f32; 3]) -> bool {
+        self.min_xy_dist_to_gravel(p, CURB_GRAVEL_CLIP_XY_M)
+            .is_some()
+    }
+
+    fn curb_vertex_taper_drop_m(&self, p: [f32; 3]) -> f32 {
+        let Some(d) = self.min_xy_dist_to_gravel(p, CURB_GRAVEL_TAPER_OUTER_M) else {
+            return 0.0;
+        };
+        if d >= CURB_GRAVEL_TAPER_OUTER_M {
+            return 0.0;
+        }
+        let t = (d - CURB_GRAVEL_CLIP_XY_M) / (CURB_GRAVEL_TAPER_OUTER_M - CURB_GRAVEL_CLIP_XY_M);
+        CURB_GRAVEL_TAPER_DROP_M * (1.0 - smoothstep01(t))
+    }
+
+    fn tri_hits_gravel(&self, a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> bool {
+        let centroid = [
+            (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0,
+            (a[2] + b[2] + c[2]) / 3.0,
+        ];
+        self.point_hits_gravel(centroid)
+            || self.point_hits_gravel(a)
+            || self.point_hits_gravel(b)
+            || self.point_hits_gravel(c)
+    }
+}
+
 /// Cook elevated `.PRM` road bridges, buried tunnel road floors, and `SplineSkinned` `.PRM`
 /// meshes (walls, road lines, kerbs, sidewalks, rivers, tunnels, cables) into visual
 /// `StaticMeshAsset` actors.
@@ -2182,13 +2492,19 @@ pub(crate) fn cook_ir_prm_meshes(
         class_name: MaterialImportClass::MaterialInstanceConstant,
     };
     let conformer = build_prm_junction_conformer(&input.ir.prm_assets, &input.ir.route_centerline);
+    let gravel_clip_grid = GravelSec1ClipGrid::build(input.gravel_section1_tris);
     let mat_ue_base = format!("{}/Materials/Road", input.env_ue_base);
     let plans: Vec<Vec<ElevatedSubmeshPlan<'_>>> = input
         .ir
         .prm_assets
         .iter()
         .map(|asset| {
-            compute_elevated_submesh_plans(asset, input.terrain_sampler, input.raw_terrain)
+            compute_elevated_submesh_plans(
+                asset,
+                input.terrain_sampler,
+                input.raw_terrain,
+                gravel_clip_grid.as_ref(),
+            )
         })
         .collect();
     let mut mat_cache = RoadSimpleMaterialCache {
@@ -2267,14 +2583,67 @@ struct ElevatedSubmeshPlan<'a> {
     mat_idx: usize,
     sub: &'a PrmSubmesh,
     indices: Vec<u32>,
+    positions_override: Option<Vec<[f32; 3]>>,
+}
+
+fn clip_and_taper_curb_submesh(
+    sub: &PrmSubmesh,
+    xf: Mat4,
+    grid: &GravelSec1ClipGrid<'_>,
+) -> (Vec<u32>, Option<Vec<[f32; 3]>>) {
+    let world: Vec<[f32; 3]> = sub
+        .positions
+        .iter()
+        .map(|&p| xf.transform_point3(Vec3::from_array(p)).to_array())
+        .collect();
+    let mut kept = Vec::new();
+    let mut referenced = vec![false; world.len()];
+    for tri in sub.indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 < world.len()
+            && i1 < world.len()
+            && i2 < world.len()
+            && !grid.tri_hits_gravel(world[i0], world[i1], world[i2])
+        {
+            kept.extend_from_slice(tri);
+            referenced[i0] = true;
+            referenced[i1] = true;
+            referenced[i2] = true;
+        }
+    }
+    if kept.is_empty() {
+        return (kept, None);
+    }
+    let mut tapered: Option<Vec<[f32; 3]>> = None;
+    let inv_xf = xf.inverse();
+    let use_inv = xf != Mat4::IDENTITY && inv_xf.is_finite();
+    for (vi, &is_ref) in referenced.iter().enumerate() {
+        if !is_ref {
+            continue;
+        }
+        let drop_m = grid.curb_vertex_taper_drop_m(world[vi]);
+        if drop_m > 0.0 {
+            let pos = tapered.get_or_insert_with(|| sub.positions.clone());
+            if use_inv {
+                let mut wp = world[vi];
+                wp[2] -= drop_m;
+                pos[vi] = inv_xf.transform_point3(Vec3::from_array(wp)).to_array();
+            } else {
+                pos[vi][2] -= drop_m;
+            }
+        }
+    }
+    (kept, tapered)
 }
 
 fn compute_elevated_submesh_plans<'a>(
     asset: &'a ExtractedPrmAsset,
     terrain_sampler: Option<&TerrainSurfaceSampler>,
     raw_terrain: Option<&ExtractedTerrain>,
+    gravel_clip_grid: Option<&GravelSec1ClipGrid<'_>>,
 ) -> Vec<ElevatedSubmeshPlan<'a>> {
     let is_spline = asset.kind == PrmSourceKind::SplineSkinned;
+    let clip_curb = is_spline && is_spline_curb_ribbon(asset) && gravel_clip_grid.is_some();
     let mut out = Vec::new();
     for section in &asset.prm.sections {
         let Some(lod0) = section.lods.first() else {
@@ -2285,8 +2654,12 @@ fn compute_elevated_submesh_plans<'a>(
             if sub.positions.is_empty() || sub.indices.len() < 3 {
                 continue;
             }
-            let indices: Vec<u32> = if is_spline {
-                sub.indices.clone()
+            let (indices, positions_override): (Vec<u32>, Option<Vec<[f32; 3]>>) = if is_spline {
+                if clip_curb && let Some(grid) = gravel_clip_grid {
+                    clip_and_taper_curb_submesh(sub, xf, grid)
+                } else {
+                    (sub.indices.clone(), None)
+                }
             } else if let (Some(sampler), Some(terrain)) = (terrain_sampler, raw_terrain) {
                 let world: Vec<[f32; 3]> = sub
                     .positions
@@ -2309,7 +2682,7 @@ fn compute_elevated_submesh_plans<'a>(
                         kept.extend_from_slice(&tri);
                     }
                 }
-                kept
+                (kept, None)
             } else if let Some(sampler) = terrain_sampler {
                 let world: Vec<[f32; 3]> = sub
                     .positions
@@ -2332,9 +2705,9 @@ fn compute_elevated_submesh_plans<'a>(
                         kept.extend_from_slice(tri);
                     }
                 }
-                kept
+                (kept, None)
             } else {
-                sub.indices.clone()
+                (sub.indices.clone(), None)
             };
             if !indices.is_empty() {
                 out.push(ElevatedSubmeshPlan {
@@ -2342,6 +2715,7 @@ fn compute_elevated_submesh_plans<'a>(
                     mat_idx: sub.material_index as usize,
                     sub,
                     indices,
+                    positions_override,
                 });
             }
         }
@@ -2739,6 +3113,7 @@ fn cook_elevated_prm_actor(
         for pi in plan_indices {
             let p = &plan[pi];
             let uvs = p.sub.uv0();
+            let positions = p.positions_override.as_deref().unwrap_or(&p.sub.positions);
             tris += lod_builder_add_prm_submesh(
                 &mut lod_builder,
                 &PrmSubmeshTransform {
@@ -2751,7 +3126,7 @@ fn cook_elevated_prm_actor(
                     world_planar_uv_tile_m,
                     junction_conformer: is_road.then_some((ctx.junction_conformer, idx)),
                 },
-                &p.sub.positions,
+                positions,
                 &p.sub.normals,
                 &uvs,
                 &p.indices,
@@ -4358,8 +4733,9 @@ impl<'a> VegetationZFilter<'a> {
         let min_clear_sq = min_clear * min_clear;
         let cx = (x_m / ROUTE_CLEAR_CELL_M).floor() as i32;
         let cy = (y_m / ROUTE_CLEAR_CELL_M).floor() as i32;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
+        let cell_r = (MASKED_SEC0_BERM_HALF_GAP_MAX_M / MASKED_SEC0_BERM_CELL_M).ceil() as i32;
+        for dy in -cell_r..=cell_r {
+            for dx in -cell_r..=cell_r {
                 if let Some(seg_indices) = self.route_seg_cells.get(&(cx + dx, cy + dy)) {
                     for &si in seg_indices {
                         let (a, b) = self.route_segments[si];
@@ -4422,6 +4798,59 @@ impl<'a> VegetationZFilter<'a> {
         (best_sq <= max_sq).then(|| best_sq.sqrt())
     }
 
+    /// Closest 2D point on any driving route segment within `max_search_m`.
+    #[must_use]
+    pub(crate) fn nearest_route_point_xy(
+        &self,
+        x_m: f32,
+        y_m: f32,
+        max_search_m: f32,
+    ) -> Option<[f32; 2]> {
+        if self.route_segments.is_empty() || !x_m.is_finite() || !y_m.is_finite() {
+            return None;
+        }
+        let cx = (x_m / ROUTE_CLEAR_CELL_M).floor() as i32;
+        let cy = (y_m / ROUTE_CLEAR_CELL_M).floor() as i32;
+        let max_ring = (max_search_m / ROUTE_CLEAR_CELL_M).ceil() as i32;
+        let mut best_sq = max_search_m * max_search_m;
+        let mut best_pt: Option<[f32; 2]> = None;
+        for ring in 0..=max_ring {
+            let min_possible = ((ring - 1).max(0) as f32) * ROUTE_CLEAR_CELL_M;
+            if min_possible * min_possible > best_sq {
+                break;
+            }
+            for dy in -ring..=ring {
+                for dx in -ring..=ring {
+                    if dx.abs() != ring && dy.abs() != ring {
+                        continue;
+                    }
+                    if let Some(seg_indices) = self.route_seg_cells.get(&(cx + dx, cy + dy)) {
+                        for &si in seg_indices {
+                            let (a, b) = self.route_segments[si];
+                            let abx = b[0] - a[0];
+                            let aby = b[1] - a[1];
+                            let len_sq = abx.mul_add(abx, aby * aby);
+                            let t = if len_sq > 1e-12 {
+                                ((x_m - a[0]).mul_add(abx, (y_m - a[1]) * aby) / len_sq)
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let qx = abx.mul_add(t, a[0]);
+                            let qy = aby.mul_add(t, a[1]);
+                            let d2 = (x_m - qx).mul_add(x_m - qx, (y_m - qy) * (y_m - qy));
+                            if d2 <= best_sq {
+                                best_sq = d2;
+                                best_pt = Some([qx, qy]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best_pt
+    }
+
     /// Returns `true` if a WRCG meter placement `(x_m, y_m, z_m)` has a valid terrain-seated Z.
     #[must_use]
     pub(crate) fn accepts(&self, x_m: f32, y_m: f32, z_m: f32) -> bool {
@@ -4465,6 +4894,7 @@ struct VegSeatQuery<'a> {
     asset_uri: Option<&'a str>,
     is_grass: bool,
     scale_xy: f32,
+    preserve_authored_z: bool,
 }
 
 fn is_vertical_tree_or_columnar_cactus(
@@ -4551,6 +4981,9 @@ fn estimated_tree_trunk_radius_m(species: &str, raw_name: &str, asset_uri: Optio
 }
 
 fn resolve_veg_placement_z_cm(q: &VegSeatQuery<'_>) -> f64 {
+    if q.preserve_authored_z {
+        return (f64::from(q.fallback_z_m) - f64::from(q.shift_z_m)) * 100.0;
+    }
     if q.is_grass {
         return snap_foliage_z_to_terrain_cm(
             q.sampler,
@@ -4642,6 +5075,7 @@ pub(crate) fn extract_foliage_from_ir_props(
             asset_uri: Some(prop.psi_path.as_str()),
             is_grass: species == "grass",
             scale_xy: sc as f32,
+            preserve_authored_z: false,
         });
         let mat = [
             c * sc,
@@ -4680,7 +5114,9 @@ pub(crate) struct PwsGrassPlacement<'a> {
     pub road_clearance: Option<&'a RoadClearanceField>,
     pub vegetation_asset_uris: Option<&'a BTreeMap<u8, String>>,
     pub prop_obstacles: &'a [PropObstacleObb],
+    pub inclined_wall_obbs: &'a [PropObstacleObb],
     pub terrain_layers: &'a [PlmTerrainLayer],
+    pub is_gravel: bool,
 }
 
 const PWS_OBSTACLE_CELL_M: f64 = 16.0;
@@ -4782,32 +5218,82 @@ impl<'a> PwsBlockedSplatGrid<'a> {
     }
 }
 
+fn insert_obb_cells(obstacles: &[PropObstacleObb], cells: &mut HashMap<(i32, i32), Vec<usize>>) {
+    for (idx, obb) in obstacles.iter().enumerate() {
+        let rx = obb.half_extents_m[0] * obb.axis_x_xy[0].abs()
+            + obb.half_extents_m[1] * obb.axis_y_xy[0].abs()
+            + PWS_OBSTACLE_PAD_M;
+        let ry = obb.half_extents_m[0] * obb.axis_x_xy[1].abs()
+            + obb.half_extents_m[1] * obb.axis_y_xy[1].abs()
+            + PWS_OBSTACLE_PAD_M;
+        let cx0 = ((obb.center_xy_m[0] - rx) / PWS_OBSTACLE_CELL_M).floor() as i32;
+        let cx1 = ((obb.center_xy_m[0] + rx) / PWS_OBSTACLE_CELL_M).floor() as i32;
+        let cy0 = ((obb.center_xy_m[1] - ry) / PWS_OBSTACLE_CELL_M).floor() as i32;
+        let cy1 = ((obb.center_xy_m[1] + ry) / PWS_OBSTACLE_CELL_M).floor() as i32;
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                cells.entry((cx, cy)).or_default().push(idx);
+            }
+        }
+    }
+}
+
+fn obb_contains_xy(obb: &PropObstacleObb, wx: f64, wy: f64) -> bool {
+    let dx = wx - obb.center_xy_m[0];
+    let dy = wy - obb.center_xy_m[1];
+    let lx = (dx * obb.axis_x_xy[0] + dy * obb.axis_x_xy[1]).abs();
+    let ly = (dx * obb.axis_y_xy[0] + dy * obb.axis_y_xy[1]).abs();
+    lx <= obb.half_extents_m[0] + PWS_OBSTACLE_PAD_M
+        && ly <= obb.half_extents_m[1] + PWS_OBSTACLE_PAD_M
+}
+
 struct PwsPropObstacleGrid<'a> {
     obstacles: &'a [PropObstacleObb],
     cells: HashMap<(i32, i32), Vec<usize>>,
+    inclined_walls: &'a [PropObstacleObb],
+    inclined_wall_cells: HashMap<(i32, i32), Vec<usize>>,
 }
 
 impl<'a> PwsPropObstacleGrid<'a> {
+    #[cfg(test)]
     fn build(obstacles: &'a [PropObstacleObb]) -> Self {
-        let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-        for (idx, obb) in obstacles.iter().enumerate() {
-            let rx = obb.half_extents_m[0] * obb.axis_x_xy[0].abs()
-                + obb.half_extents_m[1] * obb.axis_y_xy[0].abs()
-                + PWS_OBSTACLE_PAD_M;
-            let ry = obb.half_extents_m[0] * obb.axis_x_xy[1].abs()
-                + obb.half_extents_m[1] * obb.axis_y_xy[1].abs()
-                + PWS_OBSTACLE_PAD_M;
-            let cx0 = ((obb.center_xy_m[0] - rx) / PWS_OBSTACLE_CELL_M).floor() as i32;
-            let cx1 = ((obb.center_xy_m[0] + rx) / PWS_OBSTACLE_CELL_M).floor() as i32;
-            let cy0 = ((obb.center_xy_m[1] - ry) / PWS_OBSTACLE_CELL_M).floor() as i32;
-            let cy1 = ((obb.center_xy_m[1] + ry) / PWS_OBSTACLE_CELL_M).floor() as i32;
-            for cy in cy0..=cy1 {
-                for cx in cx0..=cx1 {
-                    cells.entry((cx, cy)).or_default().push(idx);
-                }
-            }
+        Self::build_with_inclined_walls(obstacles, &[])
+    }
+
+    fn build_with_inclined_walls(
+        obstacles: &'a [PropObstacleObb],
+        inclined_walls: &'a [PropObstacleObb],
+    ) -> Self {
+        let mut cells = HashMap::new();
+        insert_obb_cells(obstacles, &mut cells);
+        let mut inclined_wall_cells = HashMap::new();
+        insert_obb_cells(inclined_walls, &mut inclined_wall_cells);
+        Self {
+            obstacles,
+            cells,
+            inclined_walls,
+            inclined_wall_cells,
         }
-        Self { obstacles, cells }
+    }
+
+    fn matching_inclined_wall(&self, wx: f64, wy: f64, z_m: f64) -> Option<&PropObstacleObb> {
+        if self.inclined_walls.is_empty() {
+            return None;
+        }
+        let cx = (wx / PWS_OBSTACLE_CELL_M).floor() as i32;
+        let cy = (wy / PWS_OBSTACLE_CELL_M).floor() as i32;
+        let indices = self.inclined_wall_cells.get(&(cx, cy))?;
+        indices.iter().find_map(|&i| {
+            let obb = &self.inclined_walls[i];
+            if obb.min_z_m - 0.5 > z_m || obb.max_z_m + 0.5 < z_m {
+                return None;
+            }
+            obb_contains_xy(obb, wx, wy).then_some(obb)
+        })
+    }
+
+    fn is_on_inclined_wall(&self, wx: f64, wy: f64, z_m: f64) -> bool {
+        self.matching_inclined_wall(wx, wy, z_m).is_some()
     }
 
     fn blocks_ground_veg(&self, wx: f64, wy: f64, gz: f64) -> bool {
@@ -4819,21 +5305,17 @@ impl<'a> PwsPropObstacleGrid<'a> {
         let Some(indices) = self.cells.get(&(cx, cy)) else {
             return false;
         };
+        let on_inclined_wall = self.is_on_inclined_wall(wx, wy, gz);
         indices.iter().any(|&i| {
             let obb = &self.obstacles[i];
             let max_span_m = obb.half_extents_m[0].max(obb.half_extents_m[1]) * 2.0;
-            if !obb.is_building && max_span_m >= PWS_CLIFF_MIN_SPAN_M {
+            if !obb.is_building && (max_span_m >= PWS_CLIFF_MIN_SPAN_M || on_inclined_wall) {
                 return false;
             }
             if obb.min_z_m > gz + 1.0 || obb.max_z_m < gz - 0.5 {
                 return false;
             }
-            let dx = wx - obb.center_xy_m[0];
-            let dy = wy - obb.center_xy_m[1];
-            let lx = (dx * obb.axis_x_xy[0] + dy * obb.axis_x_xy[1]).abs();
-            let ly = (dx * obb.axis_y_xy[0] + dy * obb.axis_y_xy[1]).abs();
-            lx <= obb.half_extents_m[0] + PWS_OBSTACLE_PAD_M
-                && ly <= obb.half_extents_m[1] + PWS_OBSTACLE_PAD_M
+            obb_contains_xy(obb, wx, wy)
         })
     }
 
@@ -4856,12 +5338,7 @@ impl<'a> PwsPropObstacleGrid<'a> {
             if obb.min_z_m > gz + 1.5 || obb.max_z_m < gz - 0.5 {
                 return false;
             }
-            let dx = wx - obb.center_xy_m[0];
-            let dy = wy - obb.center_xy_m[1];
-            let lx = (dx * obb.axis_x_xy[0] + dy * obb.axis_x_xy[1]).abs();
-            let ly = (dx * obb.axis_y_xy[0] + dy * obb.axis_y_xy[1]).abs();
-            lx <= obb.half_extents_m[0] + PWS_OBSTACLE_PAD_M
-                && ly <= obb.half_extents_m[1] + PWS_OBSTACLE_PAD_M
+            obb_contains_xy(obb, wx, wy)
         })
     }
 }
@@ -4877,6 +5354,148 @@ struct PwsVegFilterCtx<'a> {
     bounds_xy: [f32; 4],
 }
 
+/// Tight road-edge clearance (m) for `.PWS` grass/dryplant tufts on Mediterranean gravel stages.
+const GRAVEL_PWS_GRASS_ROAD_CLEAR_M: f32 = 0.18;
+
+/// Optional `(base_clear_m, footprint_share)` override for `.PWS` grass/dryplant tufts on gravel
+/// stages: `Mediterranean` keeps `0.18 m`, non-Portugal `uses_non_med_gravel_shoulder_clearance`
+/// regions at low shoulder elevation (`dz < 0.58 m`) widen to `1.05 + 0.75 * radius`, and elevated
+/// banks, `Portugal`, `AridDesert`, `Savanna`, and `EastAsia` return `None` to keep exact legacy
+/// clearance (`GRASS_ROAD_EDGE_MARGIN_M` / `SPLAT_GRASS_ROAD_CLEAR_M + raw_foot.min(0.35)`).
+fn gravel_pws_grass_road_clearance(
+    region: FoliageRegion,
+    road_clearance: Option<&RoadClearanceField>,
+    pos_m: [f32; 3],
+) -> Option<(f32, f32)> {
+    if matches!(region, FoliageRegion::Mediterranean) {
+        Some((GRAVEL_PWS_GRASS_ROAD_CLEAR_M, 0.0))
+    } else if region != FoliageRegion::Portugal
+        && uses_non_med_gravel_shoulder_clearance(region)
+        && is_at_gravel_shoulder_elevation(road_clearance, pos_m[0], pos_m[1], pos_m[2])
+    {
+        Some((
+            non_med_gravel_road_clear_m(region),
+            SPLAT_GRASS_NON_MED_GRAVEL_FOOTPRINT_SHARE,
+        ))
+    } else {
+        None
+    }
+}
+/// Corridor radius (m) from the route centerline for native `DRYPLANT_MIDDLEPATCH*` flora cooking.
+const DRYPLANT_NATIVE_MAX_DIST_M: f32 = 18.0;
+/// Cap on native `DRYPLANT_MIDDLEPATCH*` HISM instances per stage.
+const MAX_NATIVE_DRYPLANT_INSTANCES: usize = 80_000;
+/// Outward push (m) toward the road applied to inclined-wall shrubs so crowns sit proud of masonry.
+const INCLINED_WALL_SHRUB_PUSH_M: f32 = 0.48;
+/// Minimum road-edge clearance (m) enforced when pushing inclined-wall shrubs toward the road.
+const INCLINED_WALL_SHRUB_MIN_ROAD_CLEAR_M: f32 = 0.45;
+const INCLINED_WALL_SHRUB_SCALE_BOOST: f64 = 1.25;
+const INCLINED_WALL_SHRUB_MAX_BOOSTED_SCALE: f64 = 1.25;
+const INCLINED_WALL_ROUTE_SEARCH_M: f32 = 40.0;
+
+/// True when `species` is a natively cooked `DRYPLANT_MIDDLEPATCH*` grass patch (treated as
+/// non-colliding roadside grass groundcover rather than a tree or woody shrub).
+#[must_use]
+pub(crate) fn is_native_dryplant_species(species: &str) -> bool {
+    is_native_flora_species(species)
+        && species
+            .to_ascii_uppercase()
+            .contains("DRYPLANT_MIDDLEPATCH")
+}
+
+fn is_native_dryplant_patch_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if !has_mesh_asset_ext(trimmed) {
+        return false;
+    }
+    let up = trimmed.to_ascii_uppercase().replace('\\', "/");
+    !up.contains("BILLBOARD")
+        && (up.contains("DRYPLANT_MIDDLEPATCH.PSI") || up.contains("DRYPLANT_MIDDLEPATCH_02.PSI"))
+}
+
+fn is_pws_dryplant_or_grass_tuft(raw_name: &str, asset_uri: Option<&str>, species: &str) -> bool {
+    let matches_tok = |s: &str| {
+        let up = s.to_ascii_uppercase();
+        up.contains("DRYPLANT") || up.contains("GRASS_PACK") || up.contains("WEEDGRASS")
+    };
+    species == "grass"
+        || is_native_dryplant_species(species)
+        || matches_tok(raw_name)
+        || asset_uri.is_some_and(matches_tok)
+}
+
+fn resolve_inclined_wall_shrub_push(
+    inst_xy: [f32; 2],
+    z_m: f32,
+    obb: &PropObstacleObb,
+    route_xy: Option<[f32; 2]>,
+    road_clearance: Option<&RoadClearanceField>,
+    base_scale: f64,
+) -> ([f32; 2], f64) {
+    let minor = if obb.half_extents_m[0] <= obb.half_extents_m[1] {
+        obb.axis_x_xy
+    } else {
+        obb.axis_y_xy
+    };
+    let mut dir = [minor[0] as f32, minor[1] as f32];
+    let dir_len = dir[0].hypot(dir[1]);
+    if dir_len > 1e-4 {
+        dir = [dir[0] / dir_len, dir[1] / dir_len];
+    } else {
+        dir = [1.0, 0.0];
+    }
+    if let Some(rxy) = route_xy {
+        let to_road = [rxy[0] - inst_xy[0], rxy[1] - inst_xy[1]];
+        let dot = dir[0] * to_road[0] + dir[1] * to_road[1];
+        if dot.abs() > 1e-4 {
+            if dot < 0.0 {
+                dir = [-dir[0], -dir[1]];
+            }
+        } else {
+            let rlen = to_road[0].hypot(to_road[1]);
+            if rlen > 1e-4 {
+                dir = [to_road[0] / rlen, to_road[1] / rlen];
+            }
+        }
+    }
+    let mut push_m = INCLINED_WALL_SHRUB_PUSH_M;
+    if let Some(rc) = road_clearance.filter(|f| f.has_road) {
+        let d0 = rc.sample_dist_3d_m(inst_xy[0], inst_xy[1], z_m);
+        if d0.is_finite() && d0 < INCLINED_WALL_SHRUB_MIN_ROAD_CLEAR_M {
+            push_m = 0.0;
+        } else {
+            let d_full = rc.sample_dist_3d_m(
+                inst_xy[0] + dir[0] * push_m,
+                inst_xy[1] + dir[1] * push_m,
+                z_m,
+            );
+            if d_full.is_finite() && d_full < INCLINED_WALL_SHRUB_MIN_ROAD_CLEAR_M {
+                let mut lo = 0.0f32;
+                let mut hi = push_m;
+                for _ in 0..12 {
+                    let mid = f32::midpoint(lo, hi);
+                    let dm = rc.sample_dist_3d_m(
+                        inst_xy[0] + dir[0] * mid,
+                        inst_xy[1] + dir[1] * mid,
+                        z_m,
+                    );
+                    if !dm.is_finite() || dm >= INCLINED_WALL_SHRUB_MIN_ROAD_CLEAR_M {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                push_m = lo;
+            }
+        }
+    }
+    let pushed_xy = [inst_xy[0] + dir[0] * push_m, inst_xy[1] + dir[1] * push_m];
+    let boosted_scale = base_scale.max(
+        (base_scale * INCLINED_WALL_SHRUB_SCALE_BOOST).min(INCLINED_WALL_SHRUB_MAX_BOOSTED_SCALE),
+    );
+    (pushed_xy, boosted_scale)
+}
+
 fn is_pws_ground_veg_species(
     species: &str,
     is_section_d_tree: bool,
@@ -4884,6 +5503,7 @@ fn is_pws_ground_veg_species(
     asset_uri: Option<&str>,
 ) -> bool {
     species == "grass"
+        || is_native_dryplant_species(species)
         || is_shrub_or_herbaceous_species(species)
         || is_woody_desert_shrub_token(species)
         || (!is_section_d_tree
@@ -4891,22 +5511,148 @@ fn is_pws_ground_veg_species(
                 || asset_uri.is_some_and(|u| has_any_token(u, &["WEED", "WEEDS", "HERB"]))))
 }
 
+fn matching_pws_inst_inclined_wall<'a>(
+    ctx: &'a PwsVegFilterCtx<'a>,
+    species: &str,
+    is_pws_grass: bool,
+    inst: &wrcg_formats::terrain_extract::PwsVegetationInstance,
+) -> Option<&'a PropObstacleObb> {
+    let is_ground_veg = is_pws_grass
+        || is_native_dryplant_species(species)
+        || is_shrub_or_herbaceous_species(species)
+        || is_woody_desert_shrub_token(species);
+    if !is_ground_veg {
+        return None;
+    }
+    ctx.obstacle_grid.matching_inclined_wall(
+        f64::from(inst.x_m),
+        f64::from(inst.y_m),
+        f64::from(inst.z_m),
+    )
+}
+
+struct PwsVegOutputPools<'a> {
+    native_flora_uris: &'a mut BTreeMap<String, String>,
+    deferred_tufts: &'a mut Vec<DeferredVegTuft>,
+    deferred_woody_shrubs: &'a mut Vec<DeferredVegTuft>,
+    deferred_dryplants: &'a mut Vec<DeferredVegTuft>,
+    grouped: &'a mut BTreeMap<(String, i32), Vec<[f64; 16]>>,
+    foliage_out: &'a mut Vec<FoliageInstance>,
+}
+
+fn pws_grass_or_dryplant_clears_road(
+    inst: &wrcg_formats::terrain_extract::PwsVegetationInstance,
+    ctx: &PwsVegFilterCtx<'_>,
+    base_species: &str,
+    raw_name: &str,
+    asset_uri: Option<&str>,
+    is_native_dryplant: bool,
+) -> bool {
+    let is_dryplant_or_grass_tuft =
+        is_pws_dryplant_or_grass_tuft(raw_name, asset_uri, base_species);
+    if (base_species == "grass" || is_native_dryplant)
+        && let Some(rc) = ctx.placement.road_clearance.filter(|f| f.has_road)
+    {
+        let margin = if ctx.placement.is_gravel && is_dryplant_or_grass_tuft {
+            gravel_pws_grass_road_clearance(
+                ctx.placement.region,
+                Some(rc),
+                [inst.x_m, inst.y_m, inst.z_m],
+            )
+            .map_or(GRASS_ROAD_EDGE_MARGIN_M, |(base, _)| base)
+        } else {
+            GRASS_ROAD_EDGE_MARGIN_M
+        };
+        rc.sample_dist_3d_m(inst.x_m, inst.y_m, inst.z_m) >= margin
+    } else if is_native_dryplant {
+        ctx.z_filter.clears_route(inst.x_m, inst.y_m, "grass")
+    } else {
+        ctx.z_filter.clears_route(inst.x_m, inst.y_m, base_species)
+    }
+}
+
+struct PwsInstResolveInput<'a> {
+    inst: &'a wrcg_formats::terrain_extract::PwsVegetationInstance,
+    raw_name: &'a str,
+    is_pws_grass: bool,
+    is_native: bool,
+}
+
+fn classify_pws_inst_species_with_corridor(
+    inst: &wrcg_formats::terrain_extract::PwsVegetationInstance,
+    ctx: &PwsVegFilterCtx<'_>,
+    raw_name: &str,
+    asset_uri: Option<&str>,
+) -> Option<(String, bool)> {
+    let mut base_species = classify_pws_veg_species(
+        raw_name,
+        asset_uri,
+        inst.is_section_d_tree,
+        ctx.placement.region,
+    );
+    if ctx.placement.is_gravel
+        && ctx.placement.region == FoliageRegion::Mediterranean
+        && let Some(uri) = asset_uri.filter(|u| is_native_dryplant_patch_uri(u))
+    {
+        base_species = native_flora_species_key(uri);
+    }
+    let is_native_dryplant = is_native_dryplant_species(&base_species);
+    if is_native_dryplant
+        && !ctx.z_filter.route_segments.is_empty()
+        && ctx
+            .z_filter
+            .nearest_route_dist_m(
+                inst.x_m,
+                inst.y_m,
+                DRYPLANT_NATIVE_MAX_DIST_M,
+                DRYPLANT_NATIVE_MAX_DIST_M,
+            )
+            .is_none()
+    {
+        return None;
+    }
+    Some((base_species, is_native_dryplant))
+}
+
+fn resolve_pws_inst_placement(
+    q: &PwsInstResolveInput<'_>,
+    ctx: &PwsVegFilterCtx<'_>,
+    species: &str,
+    mapped_def: Option<&crate::foliage_07::GroundcoverSpeciesDef>,
+) -> Option<([f32; 2], f64, bool)> {
+    let mut sc =
+        resolve_pws_final_veg_scale(q.inst, q.raw_name, species, mapped_def, q.is_native, ctx)?;
+    let inclined_wall = matching_pws_inst_inclined_wall(ctx, species, q.is_pws_grass, q.inst);
+    let on_inclined_wall = inclined_wall.is_some();
+    let mut eff_xy = [q.inst.x_m, q.inst.y_m];
+    if let Some(obb) = inclined_wall {
+        let route_xy = ctx.z_filter.nearest_route_point_xy(
+            q.inst.x_m,
+            q.inst.y_m,
+            INCLINED_WALL_ROUTE_SEARCH_M,
+        );
+        (eff_xy, sc) = resolve_inclined_wall_shrub_push(
+            eff_xy,
+            q.inst.z_m,
+            obb,
+            route_xy,
+            ctx.placement.road_clearance,
+            sc,
+        );
+    }
+    Some((eff_xy, sc, on_inclined_wall))
+}
+
 fn process_pws_veg_instance(
     inst: &wrcg_formats::terrain_extract::PwsVegetationInstance,
     ctx: &PwsVegFilterCtx<'_>,
-    native_flora_uris: &mut BTreeMap<String, String>,
-    deferred_tufts: &mut Vec<DeferredVegTuft>,
-    deferred_woody_shrubs: &mut Vec<DeferredVegTuft>,
-    grouped: &mut BTreeMap<(String, i32), Vec<[f64; 16]>>,
-    foliage_out: &mut Vec<FoliageInstance>,
+    pools: &mut PwsVegOutputPools<'_>,
 ) {
     let [min_x, max_x, min_y, max_y] = ctx.bounds_xy;
-    if ctx.clamp_bounds
-        && (inst.x_m < min_x || inst.x_m > max_x || inst.y_m < min_y || inst.y_m > max_y)
+    if (ctx.clamp_bounds
+        && (inst.x_m < min_x || inst.x_m > max_x || inst.y_m < min_y || inst.y_m > max_y))
+        || !ctx.z_filter.accepts(inst.x_m, inst.y_m, inst.z_m)
     {
-        return;
-    }
-    if !ctx.z_filter.accepts(inst.x_m, inst.y_m, inst.z_m) {
         return;
     }
     let raw_name = ctx.type_names.get(&inst.type_index).copied().unwrap_or("");
@@ -4915,57 +5661,59 @@ fn process_pws_veg_instance(
         .vegetation_asset_uris
         .and_then(|m| m.get(&inst.type_index))
         .map(String::as_str);
-    let base_species = classify_pws_veg_species(
+    let Some((base_species, is_native_dryplant)) =
+        classify_pws_inst_species_with_corridor(inst, ctx, raw_name, asset_uri)
+    else {
+        return;
+    };
+    if !pws_grass_or_dryplant_clears_road(
+        inst,
+        ctx,
+        &base_species,
         raw_name,
         asset_uri,
-        inst.is_section_d_tree,
-        ctx.placement.region,
-    );
-    let grass_clears_road = if base_species == "grass"
-        && let Some(rc) = ctx.placement.road_clearance.filter(|f| f.has_road)
-    {
-        rc.sample_dist_3d_m(inst.x_m, inst.y_m, inst.z_m) >= GRASS_ROAD_EDGE_MARGIN_M
-    } else {
-        ctx.z_filter.clears_route(inst.x_m, inst.y_m, &base_species)
-    };
-    if !grass_clears_road {
-        return;
-    }
-    if is_pws_ground_veg_species(&base_species, inst.is_section_d_tree, raw_name, asset_uri)
-        && ctx.blocked_splat_grid.is_blocked(inst.x_m, inst.y_m)
+        is_native_dryplant,
+    ) || (is_pws_ground_veg_species(&base_species, inst.is_section_d_tree, raw_name, asset_uri)
+        && ctx.blocked_splat_grid.is_blocked(inst.x_m, inst.y_m))
     {
         return;
     }
     let is_pws_grass = base_species == "grass";
     let is_native = is_native_flora_species(&base_species);
     if is_native && let Some(uri) = asset_uri.filter(|u| !u.trim().is_empty()) {
-        native_flora_uris
+        pools
+            .native_flora_uris
             .entry(base_species.clone())
             .or_insert_with(|| uri.to_string());
     }
     let seed = u32::from(inst.type_index).wrapping_mul(0x9E37_79B9)
         ^ inst.x_m.to_bits().rotate_left(7)
         ^ inst.y_m.to_bits();
-    let mapped_def = if is_pws_grass {
-        pws_grass_species_def(ctx.placement.region, raw_name, seed)
-    } else {
-        None
-    };
+    let mapped_def = is_pws_grass
+        .then(|| pws_grass_species_def(ctx.placement.region, raw_name, seed))
+        .flatten();
     let species = mapped_def.map_or(base_species.as_str(), |d| d.id);
     let mesh_index = if is_native {
         0
     } else {
         i32::from(inst.type_index)
     };
-    let Some(sc) = resolve_pws_final_veg_scale(inst, raw_name, species, mapped_def, is_native, ctx)
+    let q = PwsInstResolveInput {
+        inst,
+        raw_name,
+        is_pws_grass,
+        is_native,
+    };
+    let Some((eff_xy, sc, on_inclined_wall)) =
+        resolve_pws_inst_placement(&q, ctx, species, mapped_def)
     else {
         return;
     };
-    let x_cm = (f64::from(inst.x_m) - f64::from(ctx.shift_m[0])) * 100.0;
-    let y_cm = -(f64::from(inst.y_m) - f64::from(ctx.shift_m[1])) * 100.0;
+    let x_cm = (f64::from(eff_xy[0]) - f64::from(ctx.shift_m[0])) * 100.0;
+    let y_cm = -(f64::from(eff_xy[1]) - f64::from(ctx.shift_m[1])) * 100.0;
     let z_cm = resolve_veg_placement_z_cm(&VegSeatQuery {
         sampler: ctx.placement.surface_sampler,
-        wrcg_xy_m: [inst.x_m, inst.y_m],
+        wrcg_xy_m: eff_xy,
         fallback_z_m: inst.z_m,
         shift_z_m: ctx.shift_m[2],
         species,
@@ -4973,6 +5721,7 @@ fn process_pws_veg_instance(
         asset_uri,
         is_grass: is_pws_grass,
         scale_xy: sc as f32,
+        preserve_authored_z: on_inclined_wall,
     });
     let gz = z_cm / 100.0 + f64::from(ctx.shift_m[2]);
     if is_blocked_by_prop_obstacle(&ctx.obstacle_grid, species, is_pws_grass, inst, gz) {
@@ -4982,18 +5731,12 @@ fn process_pws_veg_instance(
         species,
         is_pws_grass,
         mesh_index,
-        xy_m: [inst.x_m, inst.y_m],
+        xy_m: eff_xy,
         position_cm: [x_cm, y_cm, z_cm],
         yaw_deg: -f64::from(inst.yaw_deg),
         scale: sc,
     };
-    emit_pws_veg_instance(
-        &rec,
-        deferred_tufts,
-        deferred_woody_shrubs,
-        grouped,
-        foliage_out,
-    );
+    emit_pws_veg_instance(&rec, pools);
 }
 
 fn is_blocked_by_prop_obstacle(
@@ -5004,6 +5747,7 @@ fn is_blocked_by_prop_obstacle(
     gz: f64,
 ) -> bool {
     let is_ground_veg = is_pws_grass
+        || is_native_dryplant_species(species)
         || is_shrub_or_herbaceous_species(species)
         || is_woody_desert_shrub_token(species);
     if is_ground_veg {
@@ -5037,7 +5781,10 @@ pub(crate) fn extract_vegetation_from_pws(
         shift_m,
         z_filter,
         placement,
-        obstacle_grid: PwsPropObstacleGrid::build(placement.prop_obstacles),
+        obstacle_grid: PwsPropObstacleGrid::build_with_inclined_walls(
+            placement.prop_obstacles,
+            placement.inclined_wall_obbs,
+        ),
         blocked_splat_grid: PwsBlockedSplatGrid::build(terrain, placement.terrain_layers),
         clamp_bounds: wsize > 16.0,
         bounds_xy: [wx0 + 4.0, wx0 + wsize - 4.0, wy0 + 4.0, wy0 + wsize - 4.0],
@@ -5045,20 +5792,21 @@ pub(crate) fn extract_vegetation_from_pws(
     let mut native_flora_uris = BTreeMap::new();
     let mut deferred_tufts: Vec<DeferredVegTuft> = Vec::new();
     let mut deferred_woody_shrubs: Vec<DeferredVegTuft> = Vec::new();
+    let mut deferred_dryplants: Vec<DeferredVegTuft> = Vec::new();
+    let mut pools = PwsVegOutputPools {
+        native_flora_uris: &mut native_flora_uris,
+        deferred_tufts: &mut deferred_tufts,
+        deferred_woody_shrubs: &mut deferred_woody_shrubs,
+        deferred_dryplants: &mut deferred_dryplants,
+        grouped,
+        foliage_out,
+    };
     for inst in terrain
         .vegetation_trees
         .iter()
         .chain(terrain.vegetation_ground.iter())
     {
-        process_pws_veg_instance(
-            inst,
-            &ctx,
-            &mut native_flora_uris,
-            &mut deferred_tufts,
-            &mut deferred_woody_shrubs,
-            grouped,
-            foliage_out,
-        );
+        process_pws_veg_instance(inst, &ctx, &mut pools);
     }
     flush_capped_and_chunked_veg_tufts(
         deferred_tufts,
@@ -5071,6 +5819,15 @@ pub(crate) fn extract_vegetation_from_pws(
         deferred_woody_shrubs,
         MAX_WOODY_SHRUB_INSTANCES,
         "woody shrub",
+        z_filter,
+        placement.road_clearance,
+        grouped,
+        foliage_out,
+    );
+    flush_capped_and_chunked_veg_pool(
+        deferred_dryplants,
+        MAX_NATIVE_DRYPLANT_INSTANCES,
+        "native dryplant",
         z_filter,
         placement.road_clearance,
         grouped,
@@ -5100,16 +5857,22 @@ fn is_woody_shrub_species(species: &str) -> bool {
     is_native_flora_species(species) && is_woody_desert_shrub_token(species)
 }
 
-fn emit_pws_veg_instance(
-    rec: &PwsVegEmitRecord<'_>,
-    deferred_tufts: &mut Vec<DeferredVegTuft>,
-    deferred_woody_shrubs: &mut Vec<DeferredVegTuft>,
-    grouped: &mut BTreeMap<(String, i32), Vec<[f64; 16]>>,
-    foliage_out: &mut Vec<FoliageInstance>,
-) {
+fn emit_pws_veg_instance(rec: &PwsVegEmitRecord<'_>, pools: &mut PwsVegOutputPools<'_>) {
     if !rec.is_pws_grass {
+        if is_native_dryplant_species(rec.species) {
+            pools.deferred_dryplants.push(DeferredVegTuft {
+                species: rec.species.to_string(),
+                mesh_index: rec.mesh_index,
+                x_m: rec.xy_m[0],
+                y_m: rec.xy_m[1],
+                position_cm: rec.position_cm,
+                yaw_deg: rec.yaw_deg,
+                scale: rec.scale,
+            });
+            return;
+        }
         if rec.species == ARID_TUFT_SPECIES || rec.species == LOW_SCRUB_SPECIES {
-            deferred_tufts.push(DeferredVegTuft {
+            pools.deferred_tufts.push(DeferredVegTuft {
                 species: rec.species.to_string(),
                 mesh_index: rec.mesh_index,
                 x_m: rec.xy_m[0],
@@ -5121,7 +5884,7 @@ fn emit_pws_veg_instance(
             return;
         }
         if is_woody_shrub_species(rec.species) {
-            deferred_woody_shrubs.push(DeferredVegTuft {
+            pools.deferred_woody_shrubs.push(DeferredVegTuft {
                 species: rec.species.to_string(),
                 mesh_index: rec.mesh_index,
                 x_m: rec.xy_m[0],
@@ -5133,7 +5896,7 @@ fn emit_pws_veg_instance(
             return;
         }
     }
-    foliage_out.push(FoliageInstance {
+    pools.foliage_out.push(FoliageInstance {
         species: rec.species.to_string(),
         mesh_index: rec.mesh_index,
         position_cm: rec.position_cm,
@@ -5143,7 +5906,8 @@ fn emit_pws_veg_instance(
     // Grass is emitted per-256m cell through `foliage_plan.grass_containers`; trees & shrubs
     // go directly into species HISM groups.
     if !rec.is_pws_grass {
-        grouped
+        pools
+            .grouped
             .entry((rec.species.to_string(), rec.mesh_index))
             .or_default()
             .push(yaw_scale_matrix(rec.position_cm, rec.yaw_deg, rec.scale));
@@ -5344,15 +6108,31 @@ fn resolve_pws_final_veg_scale(
     if is_pws_pebble_slope_rejected(inst, raw_name, species, ctx.placement.surface_sampler) {
         return None;
     }
-    let mut sc = resolve_pws_veg_scale(
-        inst.scale,
-        inst.x_m,
-        inst.y_m,
-        inst.z_m,
+    let gravel_tuft_clear = if ctx.placement.is_gravel
+        && is_pws_dryplant_or_grass_tuft(
+            raw_name,
+            ctx.placement
+                .vegetation_asset_uris
+                .and_then(|m| m.get(&inst.type_index))
+                .map(String::as_str),
+            species,
+        ) {
+        gravel_pws_grass_road_clearance(
+            ctx.placement.region,
+            ctx.placement.road_clearance,
+            [inst.x_m, inst.y_m, inst.z_m],
+        )
+    } else {
+        None
+    };
+    let mut sc = resolve_pws_veg_scale_inner(&PwsVegScaleQuery {
+        raw_scale: inst.scale,
+        pos_m: [inst.x_m, inst.y_m, inst.z_m],
         species,
         mapped_def,
-        ctx.placement.road_clearance,
-    )?;
+        road_clearance: ctx.placement.road_clearance,
+        gravel_tuft_clear,
+    })?;
     if (is_stone_or_pebble_groundcover(raw_name) || is_stone_or_pebble_groundcover(species))
         && let Some(field) = ctx.placement.road_clearance.filter(|f| f.has_road)
     {
@@ -5377,6 +6157,16 @@ fn resolve_pws_final_veg_scale(
     Some(sc)
 }
 
+struct PwsVegScaleQuery<'a> {
+    raw_scale: f32,
+    pos_m: [f32; 3],
+    species: &'a str,
+    mapped_def: Option<&'a crate::foliage_07::GroundcoverSpeciesDef>,
+    road_clearance: Option<&'a RoadClearanceField>,
+    gravel_tuft_clear: Option<(f32, f32)>,
+}
+
+#[cfg(test)]
 fn resolve_pws_veg_scale(
     raw_scale: f32,
     x_m: f32,
@@ -5386,13 +6176,28 @@ fn resolve_pws_veg_scale(
     mapped_def: Option<&crate::foliage_07::GroundcoverSpeciesDef>,
     road_clearance: Option<&RoadClearanceField>,
 ) -> Option<f64> {
-    if let Some(def) = mapped_def {
-        let clamped = f64::from(raw_scale).clamp(f64::from(def.scale[0]), f64::from(def.scale[1]));
-        if let Some(field) = road_clearance.filter(|f| f.has_road) {
+    resolve_pws_veg_scale_inner(&PwsVegScaleQuery {
+        raw_scale,
+        pos_m: [x_m, y_m, z_m],
+        species,
+        mapped_def,
+        road_clearance,
+        gravel_tuft_clear: None,
+    })
+}
+
+fn resolve_pws_veg_scale_inner(q: &PwsVegScaleQuery<'_>) -> Option<f64> {
+    let [x_m, y_m, z_m] = q.pos_m;
+    if let Some(def) = q.mapped_def {
+        let clamped =
+            f64::from(q.raw_scale).clamp(f64::from(def.scale[0]), f64::from(def.scale[1]));
+        if let Some(field) = q.road_clearance.filter(|f| f.has_road) {
             let dist = field.sample_dist_3d_m(x_m, y_m, z_m);
             let raw_foot = def.radius_m * clamped as f32;
             let clear = if is_stone_or_pebble_groundcover(def.id) {
                 groundcover_stone_or_pebble_clear_m(def.id).max(SPLAT_GRASS_ROAD_CLEAR_M + raw_foot)
+            } else if let Some((gravel_clear, foot_share)) = q.gravel_tuft_clear {
+                gravel_clear + foot_share * raw_foot
             } else {
                 SPLAT_GRASS_ROAD_CLEAR_M + raw_foot.min(GRASS_MAX_CLEARANCE_RADIUS_M)
             };
@@ -5402,20 +6207,22 @@ fn resolve_pws_veg_scale(
         }
         Some(clamped)
     } else {
-        if let Some(field) = road_clearance.filter(|f| f.has_road) {
+        if let Some(field) = q.road_clearance.filter(|f| f.has_road) {
             let dist = field.sample_dist_3d_m(x_m, y_m, z_m);
-            if is_stone_or_pebble_groundcover(species) {
-                if dist.is_finite() && dist < groundcover_stone_or_pebble_clear_m(species) {
+            if is_stone_or_pebble_groundcover(q.species) {
+                if dist.is_finite() && dist < groundcover_stone_or_pebble_clear_m(q.species) {
                     return None;
                 }
-            } else if is_shrub_or_herbaceous_species(species)
-                && dist.is_finite()
-                && dist < SPLAT_GRASS_ROAD_CLEAR_M
-            {
-                return None;
+            } else if is_shrub_or_herbaceous_species(q.species) && dist.is_finite() {
+                let clear = q
+                    .gravel_tuft_clear
+                    .map_or(SPLAT_GRASS_ROAD_CLEAR_M, |(base, _)| base);
+                if dist < clear {
+                    return None;
+                }
             }
         }
-        Some(cap_veg_scale(f64::from(raw_scale), species))
+        Some(cap_veg_scale(f64::from(q.raw_scale), q.species))
     }
 }
 
@@ -5956,6 +6763,35 @@ fn load_native_flora_raw_textures(
     )
 }
 
+fn cook_native_flora_ss_parallel(
+    pool: &rayon::ThreadPool,
+    ss_items: &[(String, Vec<u8>)],
+    stem_map: &HashMap<String, String>,
+    tex_out_dir: &Path,
+    tex_ue_base: &str,
+    is_snow: bool,
+) -> Vec<CookedTextureInfo> {
+    pool.install(|| {
+        ss_items
+            .par_iter()
+            .filter_map(|(diff_vp, bytes)| {
+                let stem = stem_map
+                    .get(&normalize_vpath_key(diff_vp))
+                    .map(String::as_str);
+                cook_warmed_subsurface_ptx_bytes(
+                    diff_vp,
+                    bytes,
+                    tex_out_dir,
+                    tex_ue_base,
+                    is_snow,
+                    stem,
+                )
+                .ok()
+            })
+            .collect()
+    })
+}
+
 fn cook_native_flora_textures(
     input: &mut NativeFloraCookInput<'_>,
     pkgs: Option<&wrcg_formats::pkg::PkgCollection>,
@@ -5985,12 +6821,8 @@ fn cook_native_flora_textures(
         native_pebble_warm_rgb: None,
     };
     let pebble_ptx_opts = PtxCookOptions {
-        tex_out_dir: &tex_out_dir,
-        tex_ue_base: &tex_ue_base,
-        is_snow: input.is_snow,
-        road_albedo: input.road_albedo,
-        terrain_mean_linear_rgb: None,
         native_pebble_warm_rgb: (!input.is_snow).then_some(NATIVE_PEBBLE_DEFAULT_WARM_RGB),
+        ..flora_ptx_opts
     };
     let is_pebble_diff = |vp: &str| {
         pebble_diffs.contains(&normalize_vpath_key(vp))
@@ -6002,6 +6834,7 @@ fn cook_native_flora_textures(
             pebble_diffs.len()
         );
     }
+    let stem_map = build_raw_ptx_stem_map(&raw.items, &raw.alpha_items, &raw.ss_items);
     let mut cooked: Vec<CookedTextureInfo> = input.pool.install(|| {
         raw.items
             .par_iter()
@@ -6011,7 +6844,10 @@ fn cook_native_flora_textures(
                 } else {
                     &flora_ptx_opts
                 };
-                cook_ptx_bytes(*role, vpath, bytes, opts).ok()
+                let stem = stem_map
+                    .get(&normalize_vpath_key(vpath))
+                    .map(String::as_str);
+                cook_ptx_bytes(*role, vpath, bytes, opts, stem).ok()
             })
             .collect()
     });
@@ -6023,27 +6859,22 @@ fn cook_native_flora_textures(
         input.pool,
         &regular_alpha,
         &flora_ptx_opts,
+        &stem_map,
     ));
     cooked.extend(cook_alpha_diffuse_pairs_parallel(
         input.pool,
         &pebble_alpha,
         &pebble_ptx_opts,
+        &stem_map,
     ));
-    cooked.extend(input.pool.install(|| {
-        raw.ss_items
-            .par_iter()
-            .filter_map(|(diff_vp, bytes)| {
-                cook_warmed_subsurface_ptx_bytes(
-                    diff_vp,
-                    bytes,
-                    &tex_out_dir,
-                    &tex_ue_base,
-                    input.is_snow,
-                )
-                .ok()
-            })
-            .collect::<Vec<_>>()
-    }));
+    cooked.extend(cook_native_flora_ss_parallel(
+        input.pool,
+        &raw.ss_items,
+        &stem_map,
+        &tex_out_dir,
+        &tex_ue_base,
+        input.is_snow,
+    ));
     let mut orm_count = 0usize;
     for tex in &cooked {
         if tex.is_orm {
@@ -6099,6 +6930,7 @@ fn cook_warmed_subsurface_ptx_bytes(
     tex_out_dir: &Path,
     tex_ue_base: &str,
     is_snow: bool,
+    stem_override: Option<&str>,
 ) -> Result<CookedTextureInfo> {
     let ptx = read_ptx(diff_raw)
         .with_context(|| format!("Failed to parse flora diffuse PTX '{diff_vpath}' for SS"))?;
@@ -6130,8 +6962,9 @@ fn cook_warmed_subsurface_ptx_bytes(
         data: mip0,
         storage: MipStorage::Inline,
     }];
-    append_rgba_bc3_tail_mips(out_w, out_h, warmed, &mut mips)?;
-    let object_name = format!("T_{}_SS", sanitize_ptx_stem(diff_vpath));
+    append_rgba_bc3_tail_mips(out_w, out_h, warmed, false, &mut mips)?;
+    let clean_stem = stem_override.map_or_else(|| sanitize_ptx_stem(diff_vpath), str::to_string);
+    let object_name = format!("T_{clean_stem}_SS");
     let package_path = format!("{tex_ue_base}/{object_name}");
     Texture2DAsset::new(
         package_path.clone(),
@@ -6275,6 +7108,7 @@ pub(crate) struct ExtractedTerrainCookInput<'a> {
     pub prm_assets: &'a [ExtractedPrmAsset],
     pub cliff_footprints: &'a [([f32; 2], [f32; 2])],
     pub static_curb_tris: &'a [WorldTri],
+    pub static_wall_tris: &'a [WorldTri],
     pub static_tunnel_portal_tris: &'a [WorldTri],
     pub terrain_layers: &'a [PlmTerrainLayer],
     pub terrain_tiling: f32,
@@ -6299,6 +7133,8 @@ pub(crate) struct ExtractedTerrainCookOutput {
     pub surface_sampler: Option<TerrainSurfaceSampler>,
     pub surface_textures: StageTerrainSurfaceTextures,
     pub baked_tiles: Vec<TerrainTile>,
+    pub section1_road_tris: Vec<WorldTri>,
+    pub gravel_section1_road_tris: Vec<WorldTri>,
     pub terrain_actors: Vec<PlacedActorEntry>,
     pub albedo_tiles_baked: usize,
     pub tile_materials_cloned: usize,
@@ -6309,6 +7145,7 @@ pub(crate) struct ExtractedTerrainCookOutput {
 struct PreparedTerrainMesh {
     road_scene: RoadBakeScene,
     road_tris: Vec<WorldTri>,
+    wall_curb_grid: Option<WallCurbProximityGrid>,
     shoulder_conformer: Option<RoadShoulderConformer>,
     raw_surface_sampler: TerrainSurfaceSampler,
     conformed_positions: Vec<[f32; 3]>,
@@ -6396,9 +7233,17 @@ fn is_static_sidewalk_or_gutter_prop(
     {
         return false;
     }
-    let matches_name = ["SIDEWALK", "GUTTER", "DRAIN", "CANIVEAU", "CURB", "KERB"]
-        .iter()
-        .any(|tok| hay.contains(tok));
+    let matches_name = [
+        "SIDEWALK",
+        "GUTTER",
+        "DRAIN",
+        "CANIVEAU",
+        "CURB",
+        "KERB",
+        "ROUNDABOUT",
+    ]
+    .iter()
+    .any(|tok| hay.contains(tok));
     matches_name && (bmax.z - bmin.z) <= 1.2
 }
 
@@ -6451,6 +7296,245 @@ pub(crate) fn collect_static_tunnel_portal_tris(ir: &StageSourceIr) -> Vec<World
         }
         push_local_bbox_quad(&mut out, inst.world_transform, bmin, bmax, bmin.z);
         push_local_bbox_quad(&mut out, inst.world_transform, bmin, bmax, bmax.z);
+    }
+    out
+}
+
+fn is_static_retaining_wall_prop(node_name: &str, psi_path: &str) -> bool {
+    let hay = format!("{node_name} {psi_path}");
+    let is_excluded = has_any_token(
+        &hay,
+        &[
+            "KERB",
+            "CURB",
+            "BARRIER",
+            "FENCE",
+            "SIGN",
+            "LAMP",
+            "POLE",
+            "GUARDRAIL",
+            "FLAG",
+            "BANNER",
+            "POST",
+            "LIGHT",
+            "WIRE",
+            "ADBOARD",
+            "GRAFFITI",
+            "POSTER",
+            "DECAL",
+        ],
+    );
+    !is_excluded && has_any_token(&hay, &["WALL", "STONEWALL"])
+}
+
+fn is_inclined_retaining_wall_prop(node_name: &str, psi_path: &str) -> bool {
+    let hay = format!("{node_name} {psi_path}").to_ascii_uppercase();
+    hay.contains("WALL") && hay.contains("INCLINED")
+}
+
+fn is_static_bridge_prop(node_name: &str, psi_path: &str) -> bool {
+    let hay = format!("{node_name} {psi_path}");
+    let is_excluded = has_any_token(
+        &hay,
+        &[
+            "SIGN",
+            "BANNER",
+            "FLAG",
+            "LIGHT",
+            "LAMP",
+            "POLE",
+            "POST",
+            "WIRE",
+            "ADBOARD",
+            "GRAFFITI",
+            "POSTER",
+            "DECAL",
+            "SHADOW",
+            "BARRIER",
+            "FENCE",
+            "GUARDRAIL",
+        ],
+    );
+    !is_excluded && has_any_token(&hay, &["BRIDGE"])
+}
+
+fn pt3_bits_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+}
+
+fn is_bridge_quad_pair(c: &[WorldTri]) -> bool {
+    pt3_bits_eq(c[0].0, c[1].0)
+        && pt3_bits_eq(c[0].2, c[1].1)
+        && pt3_bits_eq(c[2].0, c[3].0)
+        && pt3_bits_eq(c[2].2, c[3].1)
+}
+
+fn is_wall_box_12(c: &[WorldTri]) -> bool {
+    is_bridge_quad_pair(&c[..4])
+        && pt3_bits_eq(c[4].0, c[0].0)
+        && pt3_bits_eq(c[4].1, c[0].1)
+        && pt3_bits_eq(c[4].2, c[2].1)
+        && pt3_bits_eq(c[5].0, c[0].0)
+        && pt3_bits_eq(c[5].1, c[2].1)
+        && pt3_bits_eq(c[5].2, c[2].0)
+        && pt3_bits_eq(c[6].0, c[0].1)
+        && pt3_bits_eq(c[8].0, c[0].2)
+        && pt3_bits_eq(c[10].0, c[1].2)
+}
+
+type WorldAabb = ([f32; 3], [f32; 3]);
+
+fn split_static_wall_and_bridge_tris(tris: &[WorldTri]) -> (&[WorldTri], Vec<WorldAabb>) {
+    let mut idx = 0usize;
+    while idx + 12 <= tris.len() && is_wall_box_12(&tris[idx..idx + 12]) {
+        idx += 12;
+    }
+    let (wall_tris, bridge_tris) = tris.split_at(idx);
+    if bridge_tris.is_empty() || !bridge_tris.len().is_multiple_of(4) {
+        return (tris, Vec::new());
+    }
+    let mut aabbs = Vec::with_capacity(bridge_tris.len() / 4);
+    for chunk in bridge_tris.as_chunks::<4>().0 {
+        if !is_bridge_quad_pair(chunk) {
+            return (tris, Vec::new());
+        }
+        let mut bmin = [f32::INFINITY; 3];
+        let mut bmax = [f32::NEG_INFINITY; 3];
+        for &(a, b, c) in chunk {
+            for p in [a, b, c] {
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(p[k]);
+                    bmax[k] = bmax[k].max(p[k]);
+                }
+            }
+        }
+        aabbs.push((bmin, bmax));
+    }
+    (wall_tris, aabbs)
+}
+
+/// Collect world footprint + vertical side quads of static `.PSI` retaining walls (`WALL_*`,
+/// `JP_WALL_*`, `STONEWALL*`) followed by top/bottom bbox quad pairs of static bridge props
+/// (`MC_BRIDGE_01`, etc.) so `prepare_conformed_terrain_mesh` splits them cleanly without
+/// polluting `static_curb_tris` or tarmac `wall_curb_grid`.
+pub(crate) fn collect_static_wall_footprint_tris(ir: &StageSourceIr) -> Vec<WorldTri> {
+    let mut out = Vec::new();
+    for inst in &ir.prop_instances {
+        if !is_static_retaining_wall_prop(&inst.node_name, &inst.psi_path) {
+            continue;
+        }
+        let Some(asset) = ir.prop_catalog.get(&inst.psi_path) else {
+            continue;
+        };
+        let bmin = asset.mesh_bbox_min;
+        let bmax = asset.mesh_bbox_max;
+        if !bmin.is_finite() || !bmax.is_finite() || bmin.x > bmax.x || bmin.y > bmax.y {
+            continue;
+        }
+        let xf = inst.world_transform;
+        let corners = [
+            xf.transform_point3(Vec3::new(bmin.x, bmin.y, bmin.z))
+                .to_array(),
+            xf.transform_point3(Vec3::new(bmax.x, bmin.y, bmin.z))
+                .to_array(),
+            xf.transform_point3(Vec3::new(bmax.x, bmax.y, bmin.z))
+                .to_array(),
+            xf.transform_point3(Vec3::new(bmin.x, bmax.y, bmin.z))
+                .to_array(),
+            xf.transform_point3(Vec3::new(bmin.x, bmin.y, bmax.z))
+                .to_array(),
+            xf.transform_point3(Vec3::new(bmax.x, bmin.y, bmax.z))
+                .to_array(),
+            xf.transform_point3(Vec3::new(bmax.x, bmax.y, bmax.z))
+                .to_array(),
+            xf.transform_point3(Vec3::new(bmin.x, bmax.y, bmax.z))
+                .to_array(),
+        ];
+        out.push((corners[0], corners[1], corners[2]));
+        out.push((corners[0], corners[2], corners[3]));
+        out.push((corners[4], corners[5], corners[6]));
+        out.push((corners[4], corners[6], corners[7]));
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            out.push((corners[i], corners[j], corners[j + 4]));
+            out.push((corners[i], corners[j + 4], corners[i + 4]));
+        }
+    }
+    for inst in &ir.prop_instances {
+        if !is_static_bridge_prop(&inst.node_name, &inst.psi_path) {
+            continue;
+        }
+        let Some(asset) = ir.prop_catalog.get(&inst.psi_path) else {
+            continue;
+        };
+        let bmin = asset.mesh_bbox_min;
+        let bmax = asset.mesh_bbox_max;
+        if !bmin.is_finite()
+            || !bmax.is_finite()
+            || bmin.x > bmax.x
+            || bmin.y > bmax.y
+            || bmin.z > bmax.z
+        {
+            continue;
+        }
+        push_local_bbox_quad(&mut out, inst.world_transform, bmin, bmax, bmin.z);
+        push_local_bbox_quad(&mut out, inst.world_transform, bmin, bmax, bmax.z);
+    }
+    out
+}
+
+/// Collect world OBBs for inclined/battered retaining-wall props (`WALL_*_INCLINED*`, e.g.
+/// `WALL_05_INCLINED_MIDDLE_{1..4}_IT.PSI`) so authored `.PWS` shrubs clinging to the stone wall
+/// face survive `PwsPropObstacleGrid::blocks_ground_veg` and retain their authored `z_m`.
+pub(crate) fn collect_inclined_wall_obbs(ir: &StageSourceIr) -> Vec<PropObstacleObb> {
+    let mut out = Vec::new();
+    for inst in &ir.prop_instances {
+        if !is_inclined_retaining_wall_prop(&inst.node_name, &inst.psi_path) {
+            continue;
+        }
+        let Some(asset) = ir.prop_catalog.get(&inst.psi_path) else {
+            continue;
+        };
+        let bmin = asset.mesh_bbox_min;
+        let bmax = asset.mesh_bbox_max;
+        if !bmin.is_finite() || !bmax.is_finite() || bmin.x > bmax.x || bmin.y > bmax.y {
+            continue;
+        }
+        let lc = (bmin + bmax) * 0.5;
+        let lh = (bmax - bmin) * 0.5;
+        let xf = inst.world_transform;
+        let wc = xf.transform_point3(lc);
+        let ax = xf.transform_vector3(Vec3::X);
+        let ay = xf.transform_vector3(Vec3::Y);
+        let az = xf.transform_vector3(Vec3::Z);
+        let ux_raw = glam::Vec2::new(ax.x, ax.y);
+        let ux = if ux_raw.length_squared() > 1e-8 {
+            ux_raw.normalize()
+        } else {
+            glam::Vec2::X
+        };
+        let uy = glam::Vec2::new(-ux.y, ux.x);
+        let ax_xy = glam::Vec2::new(ax.x, ax.y);
+        let ay_xy = glam::Vec2::new(ay.x, ay.y);
+        let az_xy = glam::Vec2::new(az.x, az.y);
+        let hx = f64::from(
+            ax_xy.dot(ux).abs() * lh.x + ay_xy.dot(ux).abs() * lh.y + az_xy.dot(ux).abs() * lh.z,
+        );
+        let hy = f64::from(
+            ax_xy.dot(uy).abs() * lh.x + ay_xy.dot(uy).abs() * lh.y + az_xy.dot(uy).abs() * lh.z,
+        );
+        let hz = f64::from(ax.z.abs() * lh.x + ay.z.abs() * lh.y + az.z.abs() * lh.z);
+        out.push(PropObstacleObb {
+            center_xy_m: [f64::from(wc.x), f64::from(wc.y)],
+            axis_x_xy: [f64::from(ux.x), f64::from(ux.y)],
+            axis_y_xy: [f64::from(uy.x), f64::from(uy.y)],
+            half_extents_m: [hx, hy],
+            min_z_m: f64::from(wc.z) - hz,
+            max_z_m: f64::from(wc.z) + hz,
+            is_building: false,
+        });
     }
     out
 }
@@ -6612,12 +7696,11 @@ fn build_stage_shoulder_conformer(
     road_scene: &RoadBakeScene,
     road_tris: &[WorldTri],
     wall_tris: &[WorldTri],
+    curb_tris: &[WorldTri],
 ) -> Option<RoadShoulderConformer> {
     if road_tris.is_empty() {
         return None;
     }
-    let mut curb_tris = collect_curb_footprint_tris(input.prm_assets);
-    curb_tris.extend_from_slice(input.static_curb_tris);
     let river_tris = collect_river_footprint_tris(input.prm_assets);
     let buried_tunnel_tris = road_scene.buried_tunnel_world_tris();
     let mut tunnel_zone_tris = collect_tunnel_footprint_tris(input.prm_assets);
@@ -6627,7 +7710,7 @@ fn build_stage_shoulder_conformer(
         sc = sc.with_wall_footprint_tris(wall_tris);
     }
     if !curb_tris.is_empty() {
-        sc = sc.with_curb_footprints(&curb_tris);
+        sc = sc.with_curb_footprints(curb_tris);
     }
     if !river_tris.is_empty() {
         sc = sc.with_river_footprints(&river_tris);
@@ -6644,12 +7727,24 @@ fn build_stage_shoulder_conformer(
     Some(sc)
 }
 
-fn prepare_conformed_terrain_mesh(input: &ExtractedTerrainCookInput<'_>) -> PreparedTerrainMesh {
-    let raw_surface_sampler = TerrainSurfaceSampler::build(
-        &input.terrain.positions,
-        &input.terrain.triangles,
-        &input.terrain.tri_layers,
-    );
+fn filter_curb_tris_against_gravel(
+    curb_tris: &mut Vec<WorldTri>,
+    road_scene: &RoadBakeScene,
+    raw_slots: &[crate::road_bake::RoadSimpleMaterialSlot<'_>],
+) {
+    let gravel_sec1_tris = collect_section1_world_tris_by_surface(road_scene, raw_slots, |class| {
+        class == RoadSurfaceClass::GravelOrDirt
+    });
+    if let Some(clip_grid) = GravelSec1ClipGrid::build(&gravel_sec1_tris) {
+        curb_tris.retain(|&(a, b, c)| !clip_grid.tri_hits_gravel(a, b, c));
+    }
+}
+
+fn build_prepared_road_scene(
+    input: &ExtractedTerrainCookInput<'_>,
+    raw_surface_sampler: &TerrainSurfaceSampler,
+    bridge_aabbs: &[([f32; 3], [f32; 3])],
+) -> RoadBakeScene {
     let mut road_scene = if input.prm_assets.is_empty() {
         RoadBakeScene::default()
     } else {
@@ -6658,26 +7753,77 @@ fn prepare_conformed_terrain_mesh(input: &ExtractedTerrainCookInput<'_>) -> Prep
             prm_assets: input.prm_assets,
             route: input.route,
             terrain: input.terrain,
-            raw_terrain_sampler: &raw_surface_sampler,
+            raw_terrain_sampler: raw_surface_sampler,
             wrcg_fs: input.wrcg_fs,
             conformer: &conformer,
             road_albedo: input.road_albedo,
             tyre_marks: input.tyre_marks,
         })
     };
+    if road_scene.has_masked_section1_outer_edges() {
+        road_scene.clamp_masked_bridge_section1_u(bridge_aabbs, raw_surface_sampler);
+    }
     if road_scene.surface_class() == RoadSurfaceClass::GravelOrDirt
         && crate::road_bake::GRAVEL_ROAD_CHROMA_HARMONIZE_STRENGTH > 0.0
     {
         road_scene = road_scene
             .with_terrain_mean_linear_rgb(compute_stage_pws_terrain_mean_linear_rgb(input.terrain));
     }
+    road_scene
+}
+
+fn prepare_conformed_terrain_mesh(input: &ExtractedTerrainCookInput<'_>) -> PreparedTerrainMesh {
+    let raw_surface_sampler = TerrainSurfaceSampler::build(
+        &input.terrain.positions,
+        &input.terrain.triangles,
+        &input.terrain.tri_layers,
+    );
+    let (static_wall_tris, bridge_aabbs) =
+        split_static_wall_and_bridge_tris(input.static_wall_tris);
+    let mut road_scene = build_prepared_road_scene(input, &raw_surface_sampler, &bridge_aabbs);
+    let wall_tris = collect_wall_footprint_tris(input.prm_assets);
+    let mut curb_tris = collect_curb_footprint_tris(input.prm_assets);
+    curb_tris.extend_from_slice(input.static_curb_tris);
+    let has_section0_shoulder = road_scene.has_section0_shoulder();
+    // Visual Section 0 stays 0.0 cm flush outside road borders. On tarmac stages with dropped
+    // outer shoulders, include `section0_shoulder_tris` (`road_tris`) with a gentle `-1.5 cm`
+    // recess beneath shoulders (`fr_09`/`es_06` zero poke-through). On mixed tarmac+gravel
+    // stages, recess Section 0 only beneath non-masked `Tarmac` Section 1 triangles so gravel
+    // junctions stay flush for Pass A/B. On masked `GravelOrDirt`/`Snow` stages, skip the `2.0 m`
+    // base-grid recess pass completely so `0.5 m` adaptive tiles never inherit overhang craters.
+    let (section1_tris, is_masked_outer_drape) = {
+        let raw_slots = road_scene.road_simple_material_slots();
+        // Clip gravel-overlapping curbs BEFORE both `wall_curb_grid` and `RoadShoulderConformer`
+        // so deleted curbs neither dig a gutter trench into `s0` nor force false tarmac aprons.
+        filter_curb_tris_against_gravel(&mut curb_tris, &road_scene, &raw_slots);
+        let is_masked_outer_drape =
+            road_scene.has_masked_section1_outer_edges() && !has_section0_shoulder;
+        let sec1 = if is_masked_outer_drape {
+            Vec::new()
+        } else if road_scene.has_masked_section1_outer_edges() && has_section0_shoulder {
+            collect_section1_world_tris_by_surface(&road_scene, &raw_slots, |class| {
+                class == RoadSurfaceClass::Tarmac
+            })
+        } else {
+            road_scene.section1_world_tris()
+        };
+        (sec1, is_masked_outer_drape)
+    };
+    // Keep walls + curbs in `wall_curb_grid` strictly for `pipeline_pkg` tarmac shoulder VC
+    // clamping (`fr_09` concrete-sidewalk-bounded shoulder -> dark asphalt) and apron promotion;
+    // `RoadBakeScene::build` no longer receives this grid so painted-green outer road border
+    // columns stay dropped cleanly on concrete sidewalks (`fr_10`).
+    let mut wall_curb_tris = wall_tris.clone();
+    wall_curb_tris.extend_from_slice(static_wall_tris);
+    wall_curb_tris.extend_from_slice(&curb_tris);
+    let wall_curb_grid =
+        (!wall_curb_tris.is_empty()).then(|| WallCurbProximityGrid::build(&wall_curb_tris));
     // Only ground-level road triangles conform the terrain (elevated bridges leave valleys intact).
     // Include retaining walls, concrete curbs, river channels, tunnel bores/portals, and roadside
     // cliffs so terrain never pokes through walls/cliffs, buries curbs/rivers, or hangs across tunnels.
     let road_tris = road_scene.ground_world_tris();
-    let wall_tris = collect_wall_footprint_tris(input.prm_assets);
     let shoulder_conformer =
-        build_stage_shoulder_conformer(input, &road_scene, &road_tris, &wall_tris);
+        build_stage_shoulder_conformer(input, &road_scene, &road_tris, &wall_tris, &curb_tris);
     let mut conformed_positions = input.terrain.positions.clone();
     let terrain_verts_conformed = if let Some(ref sc) = shoulder_conformer {
         input
@@ -6686,13 +7832,6 @@ fn prepare_conformed_terrain_mesh(input: &ExtractedTerrainCookInput<'_>) -> Prep
     } else {
         0
     };
-    // Visual Section 0 stays 0.0 cm flush outside road borders. On tarmac stages with dropped
-    // outer shoulders, include `section0_shoulder_tris` (`road_tris`) with a gentle `-1.5 cm`
-    // recess beneath shoulders (`fr_09`/`es_06` zero poke-through). On gravel/snow stages, leave
-    // the `2.0 m` grid strictly consistent with `0.5 m` adaptive subdivision (no `2.0 m`-only edge
-    // lifting that creates corner craters); masked `Section 1` outer edges drape post-bake
-    // directly against the actual emitted `0.5 m` `baked_tiles`.
-    let section1_tris = road_scene.section1_world_tris();
     let (sec1_conformer, visual_positions) = input.pool.install(|| {
         seat_visual_section0_for_road_edges(
             &conformed_positions,
@@ -6700,7 +7839,8 @@ fn prepare_conformed_terrain_mesh(input: &ExtractedTerrainCookInput<'_>) -> Prep
             &input.terrain.tri_layers,
             &section1_tris,
             &road_tris,
-            road_scene.has_section0_shoulder(),
+            has_section0_shoulder,
+            is_masked_outer_drape,
         )
     });
     // Snap tarmac outer shoulder edges (`c0`/`c8`) flush onto the exact visual recessed Section 0
@@ -6724,6 +7864,7 @@ fn prepare_conformed_terrain_mesh(input: &ExtractedTerrainCookInput<'_>) -> Prep
     PreparedTerrainMesh {
         road_scene,
         road_tris,
+        wall_curb_grid,
         shoulder_conformer,
         raw_surface_sampler,
         conformed_positions,
@@ -6739,6 +7880,7 @@ fn seat_visual_section0_for_road_edges<'a>(
     section1_tris: &[WorldTri],
     road_tris: &[WorldTri],
     has_section0_shoulder: bool,
+    is_masked_outer_drape: bool,
 ) -> (
     Option<RoadShoulderConformer>,
     std::borrow::Cow<'a, [[f32; 3]]>,
@@ -6762,6 +7904,9 @@ fn seat_visual_section0_for_road_edges<'a>(
             &sc_full,
         );
         return (Some(sc_full), std::borrow::Cow::Owned(vis));
+    }
+    if is_masked_outer_drape {
+        return (None, std::borrow::Cow::Borrowed(conformed_positions));
     }
     let Some(sc1) =
         (!section1_tris.is_empty()).then(|| RoadShoulderConformer::build(section1_tris))
@@ -6850,6 +7995,8 @@ fn empty_extracted_terrain_output(
         surface_sampler: None,
         surface_textures: StageTerrainSurfaceTextures::default(),
         baked_tiles: Vec::new(),
+        section1_road_tris: Vec::new(),
+        gravel_section1_road_tris: Vec::new(),
         terrain_actors: Vec::new(),
         albedo_tiles_baked: 0,
         tile_materials_cloned: 0,
@@ -6877,46 +8024,983 @@ fn emit_terrain_tiles_and_horizon_skirt(
     Ok(terrain_actors)
 }
 
+/// Mirrors `road_bake::MASKED_SEC1_FLUSH_PLATEAU_U`: outer translucent alpha fringe
+/// (`0..0.092`) stays flush at `3 mm` clearance (Pass B floor `6 mm`, zero overhang craters),
+/// while opaque interior (`>= 0.092`) ramps smoothly to `30 mm` clearance at `edge_u >= 0.165`.
+const MASKED_SEC0_FLUSH_PLATEAU_U: f32 = 0.092;
+const MASKED_SEC0_EDGE_MARGIN_M: f32 = 0.003;
+const MASKED_SEC0_FRINGE_PASS_B_FLOOR_M: f32 = 0.006;
+const MASKED_SEC0_INNER_MARGIN_M: f32 = 0.030;
+const MASKED_SEC0_INNER_MARGIN_U: f32 = 0.165;
+const MASKED_SEC0_TRI_TRIGGER_CLEAR_M: f32 = 0.004;
+const MASKED_SEC0_TRI_TARGET_CLEAR_M: f32 = 0.006;
+const MASKED_SEC0_TRI_MIN_EDGE_U: f32 = 0.0;
+const MASKED_SEC0_TRI_MIN_IN_WEIGHT: f32 = 0.15;
+const MASKED_SEC0_TRI_ITERS: usize = 6;
+const MASKED_SEC0_OVERLAP_Z_CAP_M: f32 = 0.25;
+const MASKED_SEC0_TRI_INITIAL_MAX_IN_DROP_M: f32 = 0.06;
+const MASKED_SEC0_POST_REDRAPE_MAX_IN_DROP_M: f32 = 0.08;
+const MASKED_SEC0_GRID_CELL_M: f32 = 4.0;
+const MASKED_SEC0_BERM_EDGE_U_MAX: f32 = 0.05;
+const MASKED_SEC0_BERM_HALF_GAP_MAX_M: f32 = 2.5;
+const MASKED_SEC0_BERM_FULL_GAP_MAX_M: f32 = 3.5;
+const MASKED_SEC0_BERM_OPPOSING_DOT_MAX: f32 = -0.70;
+const MASKED_SEC0_HAIRPIN_GAP_MIN_TILE_TRIS: usize = 6;
+const MASKED_SEC0_BERM_Z_WINDOW_M: f32 = 0.6;
+const MASKED_SEC0_BERM_MIN_RISE_M: f32 = 0.01;
+const MASKED_SEC0_BERM_MAX_DEPRESS_M: f32 = 0.18;
+const MASKED_SEC0_BERM_CELL_M: f32 = 2.0;
+
+fn masked_sec0_vertex_margin_m(edge_u: f32) -> f32 {
+    if edge_u < MASKED_SEC0_FLUSH_PLATEAU_U {
+        return MASKED_SEC0_EDGE_MARGIN_M;
+    }
+    let span = MASKED_SEC0_INNER_MARGIN_U - MASKED_SEC0_FLUSH_PLATEAU_U;
+    let t = ((edge_u - MASKED_SEC0_FLUSH_PLATEAU_U) / span).clamp(0.0, 1.0);
+    let s = t * t * (3.0 - 2.0 * t);
+    MASKED_SEC0_EDGE_MARGIN_M + (MASKED_SEC0_INNER_MARGIN_M - MASKED_SEC0_EDGE_MARGIN_M) * s
+}
+
+struct MaskedSec1BaryTri {
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+    edge_u: [f32; 3],
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+    denom: f32,
+}
+
+impl MaskedSec1BaryTri {
+    fn from_tri(tri: &Section1RoadTri) -> Option<Self> {
+        let [a, b, c] = tri.pos;
+        let denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+        (denom.abs() > 1e-6).then_some(Self {
+            a,
+            b,
+            c,
+            edge_u: tri.edge_u,
+            min_x: a[0].min(b[0]).min(c[0]),
+            max_x: a[0].max(b[0]).max(c[0]),
+            min_y: a[1].min(b[1]).min(c[1]),
+            max_y: a[1].max(b[1]).max(c[1]),
+            denom,
+        })
+    }
+
+    fn plane_z(&self, x: f32, y: f32) -> f32 {
+        let u = ((self.b[1] - self.c[1]) * (x - self.c[0])
+            + (self.c[0] - self.b[0]) * (y - self.c[1]))
+            / self.denom;
+        let v = ((self.c[1] - self.a[1]) * (x - self.c[0])
+            + (self.a[0] - self.c[0]) * (y - self.c[1]))
+            / self.denom;
+        let w = 1.0 - u - v;
+        u * self.a[2] + v * self.b[2] + w * self.c[2]
+    }
+
+    fn barycentric_z_and_eu(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let u = ((self.b[1] - self.c[1]) * (x - self.c[0])
+            + (self.c[0] - self.b[0]) * (y - self.c[1]))
+            / self.denom;
+        let v = ((self.c[1] - self.a[1]) * (x - self.c[0])
+            + (self.a[0] - self.c[0]) * (y - self.c[1]))
+            / self.denom;
+        let w = 1.0 - u - v;
+        if u >= -1e-4 && v >= -1e-4 && w >= -1e-4 {
+            let z = u * self.a[2] + v * self.b[2] + w * self.c[2];
+            let eu = u * self.edge_u[0] + v * self.edge_u[1] + w * self.edge_u[2];
+            Some((z, eu))
+        } else {
+            None
+        }
+    }
+}
+
+fn s0_tri_barycentric(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    x: f32,
+    y: f32,
+) -> Option<[f32; 3]> {
+    let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+    if denom.abs() <= 1e-6 {
+        return None;
+    }
+    let w0 = ((p1[1] - p2[1]) * (x - p2[0]) + (p2[0] - p1[0]) * (y - p2[1])) / denom;
+    let w1 = ((p2[1] - p0[1]) * (x - p2[0]) + (p0[0] - p2[0]) * (y - p2[1])) / denom;
+    let w2 = 1.0 - w0 - w1;
+    (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4).then_some([w0, w1, w2])
+}
+
+fn seg_intersect_2d(
+    p0: [f32; 2],
+    p1: [f32; 2],
+    q0: [f32; 2],
+    q1: [f32; 2],
+) -> Option<(f32, f32, f32)> {
+    let rx = p1[0] - p0[0];
+    let ry = p1[1] - p0[1];
+    let sx = q1[0] - q0[0];
+    let sy = q1[1] - q0[1];
+    let denom = rx * sy - ry * sx;
+    if denom.abs() <= 1e-7 {
+        return None;
+    }
+    let qpx = q0[0] - p0[0];
+    let qpy = q0[1] - p0[1];
+    let t = (qpx * sy - qpy * sx) / denom;
+    let u = (qpx * ry - qpy * rx) / denom;
+    ((-1e-4..=1.0001).contains(&t) && (-1e-4..=1.0001).contains(&u)).then_some((
+        p0[0] + t * rx,
+        p0[1] + t * ry,
+        u.clamp(0.0, 1.0),
+    ))
+}
+
+struct MaskedSec0TileState {
+    orig_wz: Vec<f32>,
+    in_mask: Vec<bool>,
+    min_allowed_z: Vec<f32>,
+    in_opposing_hairpin_gap: Vec<bool>,
+    in_tight_crotch: Vec<bool>,
+    modified: Vec<bool>,
+}
+
+struct MaskedSec0HairpinGapMask {
+    sec1_mask: Vec<bool>,
+    in_opposing_hairpin_gap: Vec<bool>,
+    in_tight_crotch: Vec<bool>,
+}
+
+fn opposing_hairpin_gap_tri_is_promotable(tri: [u32; 3], mask: &MaskedSec0HairpinGapMask) -> bool {
+    let [a, b, c] = tri.map(|i| i as usize);
+    let in_or_gap = |vi: usize| {
+        mask.sec1_mask.get(vi).copied().unwrap_or(false)
+            || mask
+                .in_opposing_hairpin_gap
+                .get(vi)
+                .copied()
+                .unwrap_or(false)
+    };
+    let is_gap = |vi: usize| {
+        usize::from(
+            mask.in_opposing_hairpin_gap
+                .get(vi)
+                .copied()
+                .unwrap_or(false),
+        )
+    };
+    in_or_gap(a) && in_or_gap(b) && in_or_gap(c) && (is_gap(a) + is_gap(b) + is_gap(c)) >= 2
+}
+
+fn has_promotable_opposing_hairpin_gap_tri(
+    tile: &TerrainTile,
+    mask: &MaskedSec0HairpinGapMask,
+) -> bool {
+    mask.in_opposing_hairpin_gap.iter().any(|&g| g)
+        && tile
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|&&tri| opposing_hairpin_gap_tri_is_promotable(tri, mask))
+            .take(MASKED_SEC0_HAIRPIN_GAP_MIN_TILE_TRIS)
+            .count()
+            >= MASKED_SEC0_HAIRPIN_GAP_MIN_TILE_TRIS
+}
+
+struct MaskedSec1Grid {
+    tris: Vec<MaskedSec1BaryTri>,
+    cells: HashMap<(i32, i32), Vec<u32>>,
+}
+
+struct MaskedSec1OuterEdgeGrid {
+    edges: Vec<([f32; 3], [f32; 3])>,
+    cells: HashMap<(i32, i32), Vec<u32>>,
+}
+
+fn build_masked_sec1_grid(masked_tris: &[Section1RoadTri]) -> MaskedSec1Grid {
+    let mut tris = Vec::with_capacity(masked_tris.len());
+    let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+    for raw in masked_tris {
+        let Some(entry) = MaskedSec1BaryTri::from_tri(raw) else {
+            continue;
+        };
+        let idx = tris.len() as u32;
+        let cx0 = (entry.min_x / MASKED_SEC0_GRID_CELL_M).floor() as i32;
+        let cx1 = (entry.max_x / MASKED_SEC0_GRID_CELL_M).floor() as i32;
+        let cy0 = (entry.min_y / MASKED_SEC0_GRID_CELL_M).floor() as i32;
+        let cy1 = (entry.max_y / MASKED_SEC0_GRID_CELL_M).floor() as i32;
+        tris.push(entry);
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                cells.entry((cx, cy)).or_default().push(idx);
+            }
+        }
+    }
+    MaskedSec1Grid { tris, cells }
+}
+
+fn run_masked_sec0_vertex_pass(
+    tile: &mut TerrainTile,
+    state: &mut MaskedSec0TileState,
+    tris: &[MaskedSec1BaryTri],
+    grid: &HashMap<(i32, i32), Vec<u32>>,
+    shift_m: [f32; 3],
+    apply_clamp: bool,
+) {
+    for (vi, pos) in tile.positions_cm.iter_mut().enumerate() {
+        let wx = pos[0] * 0.01 + shift_m[0];
+        let wy = -pos[1] * 0.01 + shift_m[1];
+        let wz = pos[2] * 0.01 + shift_m[2];
+        let cx = (wx / MASKED_SEC0_GRID_CELL_M).floor() as i32;
+        let cy = (wy / MASKED_SEC0_GRID_CELL_M).floor() as i32;
+        let Some(cands) = grid.get(&(cx, cy)) else {
+            continue;
+        };
+        let mut best_clamped: Option<f32> = None;
+        let mut fringe_floor = f32::INFINITY;
+        for &ti in cands {
+            let Some((z_tri, eu)) = tris[ti as usize].barycentric_z_and_eu(wx, wy) else {
+                continue;
+            };
+            if wz - z_tri > MASKED_SEC0_OVERLAP_Z_CAP_M {
+                continue;
+            }
+            if eu < MASKED_SEC0_FLUSH_PLATEAU_U {
+                fringe_floor = fringe_floor.min(z_tri - MASKED_SEC0_FRINGE_PASS_B_FLOOR_M);
+            }
+            state.in_mask[vi] = true;
+            if !apply_clamp {
+                continue;
+            }
+            let cand_clamped = (z_tri - masked_sec0_vertex_margin_m(eu))
+                .max(state.orig_wz[vi] - MASKED_SEC0_OVERLAP_Z_CAP_M);
+            best_clamped = Some(best_clamped.map_or(cand_clamped, |cur| cur.min(cand_clamped)));
+        }
+        if fringe_floor.is_finite() {
+            state.min_allowed_z[vi] = fringe_floor;
+        }
+        if let Some(clamped) = best_clamped
+            && clamped < wz - 1e-6
+        {
+            pos[2] = (clamped - shift_m[2]) * 100.0;
+            state.modified[vi] = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MaskedSec0TriClearanceCfg {
+    iters: usize,
+    min_edge_u: f32,
+    trigger_clear_m: f32,
+    target_clear_m: f32,
+    include_s0_verts: bool,
+    blame_only_above_plane: bool,
+    allow_out_drop: bool,
+    max_in_drop_m: f32,
+}
+
+fn evaluate_tri_pair_drop(
+    s0_pos: [[f32; 3]; 3],
+    s0_in: [bool; 3],
+    s1: &MaskedSec1BaryTri,
+    req_drop: &mut [f32],
+    s0_idx: [usize; 3],
+    cfg: MaskedSec0TriClearanceCfg,
+) {
+    let s1_pts = [s1.a, s1.b, s1.c];
+    let mut samples: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(19);
+    for k in 0..3 {
+        samples.push((s1_pts[k][0], s1_pts[k][1], s1_pts[k][2], s1.edge_u[k]));
+        let kn = (k + 1) % 3;
+        samples.push((
+            f32::midpoint(s1_pts[k][0], s1_pts[kn][0]),
+            f32::midpoint(s1_pts[k][1], s1_pts[kn][1]),
+            f32::midpoint(s1_pts[k][2], s1_pts[kn][2]),
+            f32::midpoint(s1.edge_u[k], s1.edge_u[kn]),
+        ));
+    }
+    samples.push((
+        (s1.a[0] + s1.b[0] + s1.c[0]) / 3.0,
+        (s1.a[1] + s1.b[1] + s1.c[1]) / 3.0,
+        (s1.a[2] + s1.b[2] + s1.c[2]) / 3.0,
+        (s1.edge_u[0] + s1.edge_u[1] + s1.edge_u[2]) / 3.0,
+    ));
+    if cfg.include_s0_verts {
+        for &p in &s0_pos {
+            if let Some((zs1, eus1)) = s1.barycentric_z_and_eu(p[0], p[1]) {
+                samples.push((p[0], p[1], zs1, eus1));
+            }
+        }
+    }
+    for i in 0..3 {
+        let in_n = (i + 1) % 3;
+        let p0 = [s0_pos[i][0], s0_pos[i][1]];
+        let p1 = [s0_pos[in_n][0], s0_pos[in_n][1]];
+        for j in 0..3 {
+            let jn = (j + 1) % 3;
+            let q0 = [s1_pts[j][0], s1_pts[j][1]];
+            let q1 = [s1_pts[jn][0], s1_pts[jn][1]];
+            if let Some((ix, iy, uq)) = seg_intersect_2d(p0, p1, q0, q1) {
+                let zs1 = s1_pts[j][2] + uq * (s1_pts[jn][2] - s1_pts[j][2]);
+                let eus1 = s1.edge_u[j] + uq * (s1.edge_u[jn] - s1.edge_u[j]);
+                samples.push((ix, iy, zs1, eus1));
+            }
+        }
+    }
+    for (px, py, z_s1, eu_s1) in samples {
+        if eu_s1 < cfg.min_edge_u {
+            continue;
+        }
+        let Some(w) = s0_tri_barycentric(s0_pos[0], s0_pos[1], s0_pos[2], px, py) else {
+            continue;
+        };
+        let z_s0 = w[0] * s0_pos[0][2] + w[1] * s0_pos[1][2] + w[2] * s0_pos[2][2];
+        if z_s0 - z_s1 > MASKED_SEC0_OVERLAP_Z_CAP_M || z_s0 <= z_s1 - cfg.trigger_clear_m {
+            continue;
+        }
+        let delta = z_s0 - (z_s1 - cfg.target_clear_m);
+        if cfg.blame_only_above_plane {
+            let excess = [0usize, 1, 2].map(|k| {
+                let p = s0_pos[k];
+                p[2] - (s1.plane_z(p[0], p[1]) - cfg.trigger_clear_m)
+            });
+            let allowed = |k: usize| excess[k] > 0.0 && (cfg.allow_out_drop || s0_in[k]);
+            let sum_w: f32 = (0..3).filter(|&k| allowed(k)).map(|k| w[k].max(0.0)).sum();
+            if sum_w > 1e-6 {
+                for k in 0..3 {
+                    if allowed(k) {
+                        let p = s0_pos[k];
+                        let vert_need =
+                            (p[2] - (s1.plane_z(p[0], p[1]) - cfg.target_clear_m)).max(0.0);
+                        let norm_w = (w[k].max(0.0) / sum_w).min(1.0);
+                        let d_k = (delta * norm_w).min(vert_need);
+                        req_drop[s0_idx[k]] = req_drop[s0_idx[k]].max(d_k);
+                    }
+                }
+            }
+            continue;
+        }
+        let sum_w_in: f32 = (0..3).filter(|&k| s0_in[k]).map(|k| w[k].max(0.0)).sum();
+        if sum_w_in >= MASKED_SEC0_TRI_MIN_IN_WEIGHT {
+            for k in 0..3 {
+                if s0_in[k] {
+                    let norm_w = (w[k].max(0.0) / sum_w_in).min(1.0);
+                    let d_k = delta * norm_w;
+                    req_drop[s0_idx[k]] = req_drop[s0_idx[k]].max(d_k);
+                }
+            }
+        } else if cfg.allow_out_drop {
+            let sum_w: f32 = w.iter().map(|wk| wk.max(0.0)).sum();
+            if sum_w > 1e-6 {
+                for k in 0..3 {
+                    let norm_w = (w[k].max(0.0) / sum_w).min(1.0);
+                    let d_k = delta * norm_w;
+                    req_drop[s0_idx[k]] = req_drop[s0_idx[k]].max(d_k);
+                }
+            }
+        }
+    }
+}
+
+fn run_masked_sec0_tri_clearance_pass(
+    tile: &mut TerrainTile,
+    state: &mut MaskedSec0TileState,
+    tris: &[MaskedSec1BaryTri],
+    grid: &HashMap<(i32, i32), Vec<u32>>,
+    shift_m: [f32; 3],
+    cfg: MaskedSec0TriClearanceCfg,
+) {
+    let vn = tile.positions_cm.len();
+    let mut req_drop = vec![0.0f32; vn];
+    let mut cands = Vec::new();
+    for _ in 0..cfg.iters {
+        req_drop.fill(0.0);
+        for tri in tile.indices.as_chunks::<3>().0 {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= vn || i1 >= vn || i2 >= vn {
+                continue;
+            }
+            let s0_pos = [i0, i1, i2].map(|vi| {
+                let p = tile.positions_cm[vi];
+                [
+                    p[0] * 0.01 + shift_m[0],
+                    -p[1] * 0.01 + shift_m[1],
+                    p[2] * 0.01 + shift_m[2],
+                ]
+            });
+            let min_x = s0_pos[0][0].min(s0_pos[1][0]).min(s0_pos[2][0]);
+            let max_x = s0_pos[0][0].max(s0_pos[1][0]).max(s0_pos[2][0]);
+            let min_y = s0_pos[0][1].min(s0_pos[1][1]).min(s0_pos[2][1]);
+            let max_y = s0_pos[0][1].max(s0_pos[1][1]).max(s0_pos[2][1]);
+            let cx0 = (min_x / MASKED_SEC0_GRID_CELL_M).floor() as i32;
+            let cx1 = (max_x / MASKED_SEC0_GRID_CELL_M).floor() as i32;
+            let cy0 = (min_y / MASKED_SEC0_GRID_CELL_M).floor() as i32;
+            let cy1 = (max_y / MASKED_SEC0_GRID_CELL_M).floor() as i32;
+            cands.clear();
+            for cy in cy0..=cy1 {
+                for cx in cx0..=cx1 {
+                    if let Some(list) = grid.get(&(cx, cy)) {
+                        cands.extend_from_slice(list);
+                    }
+                }
+            }
+            if cands.is_empty() {
+                continue;
+            }
+            cands.sort_unstable();
+            cands.dedup();
+            let s0_in = [state.in_mask[i0], state.in_mask[i1], state.in_mask[i2]];
+            for &ti in &cands {
+                let s1 = &tris[ti as usize];
+                if s1.max_x < min_x || s1.min_x > max_x || s1.max_y < min_y || s1.min_y > max_y {
+                    continue;
+                }
+                evaluate_tri_pair_drop(s0_pos, s0_in, s1, &mut req_drop, [i0, i1, i2], cfg);
+            }
+        }
+        let mut any_moved = false;
+        for (vi, &drop) in req_drop.iter().enumerate() {
+            if drop <= 1e-6 || (!cfg.allow_out_drop && !state.in_mask[vi]) {
+                continue;
+            }
+            let wz = tile.positions_cm[vi][2] * 0.01 + shift_m[2];
+            let max_drop = if state.in_mask[vi] {
+                cfg.max_in_drop_m
+            } else {
+                0.0
+            };
+            let target_wz = (wz - drop)
+                .max(state.orig_wz[vi] - max_drop)
+                .max(state.min_allowed_z[vi]);
+            if target_wz < wz - 1e-6 {
+                tile.positions_cm[vi][2] = (target_wz - shift_m[2]) * 100.0;
+                state.modified[vi] = true;
+                any_moved = true;
+            }
+        }
+        if !any_moved {
+            break;
+        }
+    }
+}
+
+fn build_masked_sec1_outer_edge_grid(tris: &[MaskedSec1BaryTri]) -> MaskedSec1OuterEdgeGrid {
+    let mut edges = Vec::new();
+    let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+    for tri in tris {
+        let pts = [tri.a, tri.b, tri.c];
+        for k in 0..3 {
+            let kn = (k + 1) % 3;
+            if tri.edge_u[k] > MASKED_SEC0_BERM_EDGE_U_MAX
+                || tri.edge_u[kn] > MASKED_SEC0_BERM_EDGE_U_MAX
+            {
+                continue;
+            }
+            let a = pts[k];
+            let b = pts[kn];
+            let idx = edges.len() as u32;
+            edges.push((a, b));
+            let cx0 = (a[0].min(b[0]) / MASKED_SEC0_BERM_CELL_M).floor() as i32;
+            let cx1 = (a[0].max(b[0]) / MASKED_SEC0_BERM_CELL_M).floor() as i32;
+            let cy0 = (a[1].min(b[1]) / MASKED_SEC0_BERM_CELL_M).floor() as i32;
+            let cy1 = (a[1].max(b[1]) / MASKED_SEC0_BERM_CELL_M).floor() as i32;
+            for cy in cy0..=cy1 {
+                for cx in cx0..=cx1 {
+                    cells.entry((cx, cy)).or_default().push(idx);
+                }
+            }
+        }
+    }
+    MaskedSec1OuterEdgeGrid { edges, cells }
+}
+
+fn closest_point_on_seg_xy_interp_z(px: f32, py: f32, a: [f32; 3], b: [f32; 3]) -> ([f32; 3], f32) {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len2 = abx * abx + aby * aby;
+    let t = if len2 > 1e-8 {
+        (((px - a[0]) * abx + (py - a[1]) * aby) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cp = [a[0] + abx * t, a[1] + aby * t, a[2] + (b[2] - a[2]) * t];
+    (cp, (cp[0] - px).hypot(cp[1] - py))
+}
+
+const TIGHT_CROTCH_CONCAVE_MAX_D1_M: f32 = 0.45;
+const TIGHT_CROTCH_CONCAVE_MAX_SUM_M: f32 = 2.50;
+const TIGHT_CROTCH_CONCAVE_DOT_MAX: f32 = -0.10;
+const TIGHT_CROTCH_CONCAVE_MIN_SEP_M: f32 = 0.35;
+
+fn is_tight_crotch_vertex(
+    wxy: [f32; 2],
+    p1: [f32; 3],
+    d1: f32,
+    nearby: &[([f32; 3], f32)],
+) -> bool {
+    if d1 > TIGHT_CROTCH_CONCAVE_MAX_D1_M {
+        return false;
+    }
+    let v1 = [p1[0] - wxy[0], p1[1] - wxy[1]];
+    nearby.iter().any(|&(p2, d2)| {
+        if d1 + d2 > TIGHT_CROTCH_CONCAVE_MAX_SUM_M {
+            return false;
+        }
+        if (p1[0] - p2[0]).hypot(p1[1] - p2[1]) < TIGHT_CROTCH_CONCAVE_MIN_SEP_M {
+            return false;
+        }
+        let v2 = [p2[0] - wxy[0], p2[1] - wxy[1]];
+        let dot = (v1[0] * v2[0] + v1[1] * v2[1]) / (d1 * d2);
+        dot < TIGHT_CROTCH_CONCAVE_DOT_MAX
+    })
+}
+
+fn run_masked_sec0_berm_flatten_pass(
+    tile: &mut TerrainTile,
+    state: &mut MaskedSec0TileState,
+    edges: &[([f32; 3], [f32; 3])],
+    edge_grid: &HashMap<(i32, i32), Vec<u32>>,
+    shift_m: [f32; 3],
+) {
+    if edges.is_empty() {
+        return;
+    }
+    let mut nearby: Vec<([f32; 3], f32)> = Vec::new();
+    for (vi, pos) in tile.positions_cm.iter_mut().enumerate() {
+        if state.in_mask[vi] {
+            continue;
+        }
+        let wx = pos[0] * 0.01 + shift_m[0];
+        let wy = -pos[1] * 0.01 + shift_m[1];
+        let wz = pos[2] * 0.01 + shift_m[2];
+        let cx = (wx / MASKED_SEC0_BERM_CELL_M).floor() as i32;
+        let cy = (wy / MASKED_SEC0_BERM_CELL_M).floor() as i32;
+        nearby.clear();
+        let cell_r = (MASKED_SEC0_BERM_HALF_GAP_MAX_M / MASKED_SEC0_BERM_CELL_M).ceil() as i32;
+        for dy in -cell_r..=cell_r {
+            for dx in -cell_r..=cell_r {
+                let Some(list) = edge_grid.get(&(cx + dx, cy + dy)) else {
+                    continue;
+                };
+                for &ei in list {
+                    let (a, b) = edges[ei as usize];
+                    let (cp, d) = closest_point_on_seg_xy_interp_z(wx, wy, a, b);
+                    if d > 1e-4
+                        && d <= MASKED_SEC0_BERM_HALF_GAP_MAX_M
+                        && (cp[2] - wz).abs() <= MASKED_SEC0_BERM_Z_WINDOW_M
+                    {
+                        nearby.push((cp, d));
+                    }
+                }
+            }
+        }
+        let Some(&(p1, d1)) = nearby
+            .iter()
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        else {
+            continue;
+        };
+        if !state.in_tight_crotch.is_empty() && is_tight_crotch_vertex([wx, wy], p1, d1, &nearby) {
+            state.in_tight_crotch[vi] = true;
+        }
+        let v1 = [p1[0] - wx, p1[1] - wy];
+        let mut best_opposing: Option<([f32; 3], f32)> = None;
+        for &(p2, d2) in &nearby {
+            if d1 + d2 > MASKED_SEC0_BERM_FULL_GAP_MAX_M {
+                continue;
+            }
+            let v2 = [p2[0] - wx, p2[1] - wy];
+            let dot = (v1[0] * v2[0] + v1[1] * v2[1]) / (d1 * d2);
+            if dot < MASKED_SEC0_BERM_OPPOSING_DOT_MAX
+                && best_opposing.is_none_or(|(_, bd)| d2 < bd)
+            {
+                best_opposing = Some((p2, d2));
+            }
+        }
+        let Some((p2, d2)) = best_opposing else {
+            continue;
+        };
+        if !state.in_opposing_hairpin_gap.is_empty() {
+            state.in_opposing_hairpin_gap[vi] = true;
+        }
+        let z_bridge = (d2 * p1[2] + d1 * p2[2]) / (d1 + d2);
+        if wz > z_bridge + MASKED_SEC0_BERM_MIN_RISE_M {
+            let target_wz = z_bridge.max(state.orig_wz[vi] - MASKED_SEC0_BERM_MAX_DEPRESS_M);
+            if target_wz < wz - 1e-6 {
+                pos[2] = (target_wz - shift_m[2]) * 100.0;
+                state.modified[vi] = true;
+            }
+        }
+    }
+}
+
+fn is_tile_border_pos_cm(pos_cm: [f32; 3], tile_x: i32, tile_y: i32, shift_m: [f32; 3]) -> bool {
+    const EPS_M: f32 = 0.02;
+    let wx = pos_cm[0] * 0.01 + shift_m[0];
+    let wy = -pos_cm[1] * 0.01 + shift_m[1];
+    let x0 = tile_x as f32 * TILE_SIZE_M;
+    let y0 = tile_y as f32 * TILE_SIZE_M;
+    (wx - x0).abs() <= EPS_M
+        || (wx - (x0 + TILE_SIZE_M)).abs() <= EPS_M
+        || (wy - y0).abs() <= EPS_M
+        || (wy - (y0 + TILE_SIZE_M)).abs() <= EPS_M
+}
+
+fn sync_shared_tile_border_min_z(
+    baked_tiles: &mut [TerrainTile],
+    states: &mut [MaskedSec0TileState],
+    shift_m: [f32; 3],
+) {
+    if baked_tiles.len() < 2 {
+        return;
+    }
+    let mut border_min: HashMap<(i64, i64), (f32, bool)> = HashMap::new();
+    for (tile, state) in baked_tiles.iter().zip(states.iter()) {
+        for (vi, &pos) in tile.positions_cm.iter().enumerate() {
+            if !is_tile_border_pos_cm(pos, tile.tile_x, tile.tile_y, shift_m) {
+                continue;
+            }
+            let wx = pos[0] * 0.01 + shift_m[0];
+            let wy = -pos[1] * 0.01 + shift_m[1];
+            let wz = pos[2] * 0.01 + shift_m[2];
+            let key = ((wx * 100.0).round() as i64, (wy * 100.0).round() as i64);
+            let mod_flag = state.modified[vi];
+            border_min
+                .entry(key)
+                .and_modify(|(mz, any_mod)| {
+                    *mz = mz.min(wz);
+                    *any_mod |= mod_flag;
+                })
+                .or_insert((wz, mod_flag));
+        }
+    }
+    for (tile, state) in baked_tiles.iter_mut().zip(states.iter_mut()) {
+        let (tx, ty) = (tile.tile_x, tile.tile_y);
+        for (vi, pos) in tile.positions_cm.iter_mut().enumerate() {
+            if !is_tile_border_pos_cm(*pos, tx, ty, shift_m) {
+                continue;
+            }
+            let wx = pos[0] * 0.01 + shift_m[0];
+            let wy = -pos[1] * 0.01 + shift_m[1];
+            let wz = pos[2] * 0.01 + shift_m[2];
+            let key = ((wx * 100.0).round() as i64, (wy * 100.0).round() as i64);
+            if let Some(&(min_z, true)) = border_min.get(&key)
+                && wz > min_z + 1e-6
+            {
+                pos[2] = (min_z - shift_m[2]) * 100.0;
+                state.modified[vi] = true;
+            }
+        }
+    }
+}
+
+fn recompute_modified_tile_normals(tile: &mut TerrainTile, modified: &[bool]) {
+    let vn = tile.positions_cm.len();
+    let mut recalc = vec![false; vn];
+    for tri in tile.indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 < vn && i1 < vn && i2 < vn && (modified[i0] || modified[i1] || modified[i2]) {
+            recalc[i0] = true;
+            recalc[i1] = true;
+            recalc[i2] = true;
+        }
+    }
+    let mut accum = vec![Vec3::ZERO; vn];
+    for tri in tile.indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= vn || i1 >= vn || i2 >= vn || !(recalc[i0] || recalc[i1] || recalc[i2]) {
+            continue;
+        }
+        let a = Vec3::from_array(tile.positions_cm[i0]);
+        let b = Vec3::from_array(tile.positions_cm[i1]);
+        let c = Vec3::from_array(tile.positions_cm[i2]);
+        // Match `terrain.rs` UE5 Y-flipped winding: (c - a) x (b - a) points upward (+Z).
+        let fnrm = (c - a).cross(b - a);
+        accum[i0] += fnrm;
+        accum[i1] += fnrm;
+        accum[i2] += fnrm;
+    }
+    for (vi, &dirty) in recalc.iter().enumerate() {
+        if !dirty {
+            continue;
+        }
+        let mut n = accum[vi].normalize_or(Vec3::Z);
+        if n.z < 0.0 {
+            n = -n;
+        }
+        tile.normals[vi] = n.to_array();
+    }
+}
+
+/// Eliminate `Section 0` poke-throughs and narrow opposing-hairpin-leg berms beneath
+/// `Section 1` triangles (including opaque `WorldPave`/planar tris with `edge_u = 0.5`) in three passes:
+/// 1. Pass A: clamp interior vertices to `z_tri - margin(edge_u)` (up to `0.25 m` drop, never
+///    below `z_tri - margin`), keeping the translucent outer alpha fringe (`edge_u < 0.092`)
+///    flush at `margin = 3 mm` and ramping smoothly to `30 mm` clearance at `edge_u >= 0.165`.
+/// 2. Pass B: 6 triangle-vs-triangle clearance passes across all `edge_u >= 0.0` triangles using
+///    normalized weights (`w / sum_w_in <= 1.0`, `IN`-only, `allow_out_drop = false`,
+///    `blame_only_above_plane = true`, capped at `60 mm` drop) while enforcing
+///    `min_allowed_z = s1_plane_z - 6 mm` on `edge_u < 0.092` fringe vertices.
+/// 3. Pass C: flatten narrow (`<= 3.5 m`) `no_s1` berms trapped between opposing `edge_u <= 0.05`
+///    outer road edges down to the linear bridge height (capped `-180 mm`, never lifts).
+///
+/// Syncs shared `128 m` tile border vertices to `min(z)` so adjacent tiles stay crack-free.
+fn depress_section0_bulges_under_masked_section1_with_masks(
+    baked_tiles: &mut [TerrainTile],
+    masked_tris: &[Section1RoadTri],
+    shift_m: [f32; 3],
+) -> (usize, Vec<MaskedSec0HairpinGapMask>) {
+    const INITIAL_CFG: MaskedSec0TriClearanceCfg = MaskedSec0TriClearanceCfg {
+        iters: MASKED_SEC0_TRI_ITERS,
+        min_edge_u: MASKED_SEC0_TRI_MIN_EDGE_U,
+        trigger_clear_m: MASKED_SEC0_TRI_TRIGGER_CLEAR_M,
+        target_clear_m: MASKED_SEC0_TRI_TARGET_CLEAR_M,
+        include_s0_verts: false,
+        blame_only_above_plane: true,
+        allow_out_drop: false,
+        max_in_drop_m: MASKED_SEC0_TRI_INITIAL_MAX_IN_DROP_M,
+    };
+    if baked_tiles.is_empty() || masked_tris.is_empty() {
+        return (0, Vec::new());
+    }
+    let sec1_grid = build_masked_sec1_grid(masked_tris);
+    if sec1_grid.tris.is_empty() {
+        return (0, Vec::new());
+    }
+    let edge_grid = build_masked_sec1_outer_edge_grid(&sec1_grid.tris);
+    let mut states: Vec<MaskedSec0TileState> = baked_tiles
+        .iter()
+        .map(|tile| {
+            let vn = tile.positions_cm.len();
+            let orig_wz = tile
+                .positions_cm
+                .iter()
+                .map(|p| p[2] * 0.01 + shift_m[2])
+                .collect();
+            MaskedSec0TileState {
+                orig_wz,
+                in_mask: vec![false; vn],
+                min_allowed_z: vec![f32::NEG_INFINITY; vn],
+                in_opposing_hairpin_gap: vec![false; vn],
+                in_tight_crotch: vec![false; vn],
+                modified: vec![false; vn],
+            }
+        })
+        .collect();
+    for (tile, state) in baked_tiles.iter_mut().zip(states.iter_mut()) {
+        run_masked_sec0_vertex_pass(
+            tile,
+            state,
+            &sec1_grid.tris,
+            &sec1_grid.cells,
+            shift_m,
+            true,
+        );
+        run_masked_sec0_tri_clearance_pass(
+            tile,
+            state,
+            &sec1_grid.tris,
+            &sec1_grid.cells,
+            shift_m,
+            INITIAL_CFG,
+        );
+    }
+    sync_shared_tile_border_min_z(baked_tiles, &mut states, shift_m);
+    for (tile, state) in baked_tiles.iter_mut().zip(states.iter_mut()) {
+        run_masked_sec0_berm_flatten_pass(tile, state, &edge_grid.edges, &edge_grid.cells, shift_m);
+    }
+    sync_shared_tile_border_min_z(baked_tiles, &mut states, shift_m);
+    let mut depressed_total = 0usize;
+    let mut masks = Vec::with_capacity(states.len());
+    for (tile, state) in baked_tiles.iter_mut().zip(states) {
+        let hits = state.modified.iter().filter(|&&m| m).count();
+        if hits > 0 {
+            recompute_modified_tile_normals(tile, &state.modified);
+            depressed_total += hits;
+        }
+        masks.push(MaskedSec0HairpinGapMask {
+            sec1_mask: state.in_mask,
+            in_opposing_hairpin_gap: state.in_opposing_hairpin_gap,
+            in_tight_crotch: state.in_tight_crotch,
+        });
+    }
+    (depressed_total, masks)
+}
+
+#[cfg(test)]
+fn depress_section0_bulges_under_masked_section1(
+    baked_tiles: &mut [TerrainTile],
+    masked_tris: &[Section1RoadTri],
+    shift_m: [f32; 3],
+) -> usize {
+    depress_section0_bulges_under_masked_section1_with_masks(baked_tiles, masked_tris, shift_m).0
+}
+
+/// Lightweight post-redrape Pass B only (`min_edge_u = 0.0`, `IN`-only, max drop `80 mm`,
+/// 2 iterations): clears convex `Section 0` ridges slicing above re-draped `Section 1` triangles
+/// without depressing `OUT` vertices or pushing `edge_u < 0.092` fringe vertices below `s1 - 6 mm`.
+fn depress_section0_ridges_after_redrape(
+    baked_tiles: &mut [TerrainTile],
+    masked_tris: &[Section1RoadTri],
+    shift_m: [f32; 3],
+) -> usize {
+    const POST_REDRAPE_CFG: MaskedSec0TriClearanceCfg = MaskedSec0TriClearanceCfg {
+        iters: 2,
+        min_edge_u: MASKED_SEC0_TRI_MIN_EDGE_U,
+        trigger_clear_m: 0.0025,
+        target_clear_m: 0.0035,
+        include_s0_verts: true,
+        blame_only_above_plane: true,
+        allow_out_drop: false,
+        max_in_drop_m: MASKED_SEC0_POST_REDRAPE_MAX_IN_DROP_M,
+    };
+    if baked_tiles.is_empty() || masked_tris.is_empty() {
+        return 0;
+    }
+    let sec1_grid = build_masked_sec1_grid(masked_tris);
+    if sec1_grid.tris.is_empty() {
+        return 0;
+    }
+    let mut states: Vec<MaskedSec0TileState> = baked_tiles
+        .iter()
+        .map(|tile| {
+            let vn = tile.positions_cm.len();
+            let orig_wz = tile
+                .positions_cm
+                .iter()
+                .map(|p| p[2] * 0.01 + shift_m[2])
+                .collect();
+            MaskedSec0TileState {
+                orig_wz,
+                in_mask: vec![false; vn],
+                min_allowed_z: vec![f32::NEG_INFINITY; vn],
+                in_opposing_hairpin_gap: Vec::new(),
+                in_tight_crotch: Vec::new(),
+                modified: vec![false; vn],
+            }
+        })
+        .collect();
+    for (tile, state) in baked_tiles.iter_mut().zip(states.iter_mut()) {
+        run_masked_sec0_vertex_pass(
+            tile,
+            state,
+            &sec1_grid.tris,
+            &sec1_grid.cells,
+            shift_m,
+            false,
+        );
+        run_masked_sec0_tri_clearance_pass(
+            tile,
+            state,
+            &sec1_grid.tris,
+            &sec1_grid.cells,
+            shift_m,
+            POST_REDRAPE_CFG,
+        );
+    }
+    sync_shared_tile_border_min_z(baked_tiles, &mut states, shift_m);
+    let mut depressed_total = 0usize;
+    for (tile, state) in baked_tiles.iter_mut().zip(states.iter()) {
+        let hits = state.modified.iter().filter(|&&m| m).count();
+        if hits > 0 {
+            recompute_modified_tile_normals(tile, &state.modified);
+            depressed_total += hits;
+        }
+    }
+    depressed_total
+}
+
+fn finalize_masked_section1_and_section0_seating(
+    road_scene: &mut RoadBakeScene,
+    baked_tiles: &mut [TerrainTile],
+    shift_m: [f32; 3],
+) -> (
+    TerrainSurfaceSampler,
+    HashMap<(i32, i32), MaskedSec0HairpinGapMask>,
+) {
+    let mut surface_sampler =
+        TerrainSurfaceSampler::build_from_rendered_tiles(baked_tiles, shift_m);
+    let mut hairpin_gap_masks: HashMap<(i32, i32), MaskedSec0HairpinGapMask> = HashMap::new();
+    if road_scene.has_masked_section1_outer_edges() {
+        road_scene.conform_masked_section1_outer_edges_to_terrain(&surface_sampler);
+        let all_sec1_tris = road_scene.section1_tris();
+        let (depressed, masks) = depress_section0_bulges_under_masked_section1_with_masks(
+            baked_tiles,
+            all_sec1_tris,
+            shift_m,
+        );
+        if road_scene.surface_class() == RoadSurfaceClass::GravelOrDirt {
+            for (tile, mask) in baked_tiles.iter().zip(masks) {
+                if has_promotable_opposing_hairpin_gap_tri(tile, &mask) {
+                    hairpin_gap_masks.insert((tile.tile_x, tile.tile_y), mask);
+                }
+            }
+        }
+        if depressed > 0 {
+            surface_sampler =
+                TerrainSurfaceSampler::build_from_rendered_tiles(baked_tiles, shift_m);
+            // Re-drape outer Section 1 edges once onto the final post-Pass-A/B/C Section 0
+            // surface so rim vertices sit flush at +3 mm rather than hovering over depressed beds.
+            road_scene.conform_masked_section1_outer_edges_to_terrain(&surface_sampler);
+            road_scene.seat_masked_section1_overlapping_open_boundaries(&|x, y| {
+                surface_sampler.sample_z(x, y)
+            });
+            let redraped_tris = road_scene.section1_tris();
+            if depress_section0_ridges_after_redrape(baked_tiles, redraped_tris, shift_m) > 0 {
+                surface_sampler =
+                    TerrainSurfaceSampler::build_from_rendered_tiles(baked_tiles, shift_m);
+            }
+        } else {
+            road_scene.seat_masked_section1_overlapping_open_boundaries(&|x, y| {
+                surface_sampler.sample_z(x, y)
+            });
+        }
+    }
+    (surface_sampler, hairpin_gap_masks)
+}
+
+fn fallback_terrain_mat_ref(input: &ExtractedTerrainCookInput<'_>) -> StaticMeshMaterialRef {
+    StaticMeshMaterialRef {
+        package_path: input.fallback_mat_pkg.to_string(),
+        asset_name: input.fallback_mat_obj.to_string(),
+        slot_name: "TerrainMat".to_string(),
+        class_name: MaterialImportClass::MaterialInstanceConstant,
+    }
+}
+
 pub(crate) fn cook_extracted_terrain_pass(
     input: &ExtractedTerrainCookInput<'_>,
 ) -> Result<ExtractedTerrainCookOutput> {
-    let PreparedTerrainMesh {
-        mut road_scene,
-        road_tris,
-        shoulder_conformer,
-        raw_surface_sampler,
-        conformed_positions,
-        terrain_verts_conformed,
-        baked_tiles,
-    } = prepare_conformed_terrain_mesh(input);
-    if baked_tiles.is_empty() {
+    let mut prepared = prepare_conformed_terrain_mesh(input);
+    if prepared.baked_tiles.is_empty() {
         return Ok(empty_extracted_terrain_output(
-            conformed_positions,
-            shoulder_conformer,
-            raw_surface_sampler,
-            terrain_verts_conformed,
+            prepared.conformed_positions,
+            prepared.shoulder_conformer,
+            prepared.raw_surface_sampler,
+            prepared.terrain_verts_conformed,
         ));
     }
-    // Build once from the actual emitted `0.5 m` (or fallback) `Section 0` tiles so masked
-    // gravel/snow `Section 1` outer edges drape flush onto the exact rendered triangles before
-    // tile clipping (guaranteeing seamless `128 m` borders), then reuse for foliage/props.
-    let surface_sampler =
-        TerrainSurfaceSampler::build_from_rendered_tiles(&baked_tiles, input.shift_m);
-    if road_scene.has_masked_section1_outer_edges() {
-        road_scene.conform_masked_section1_outer_edges_to_terrain(&surface_sampler);
-    }
+    let (surface_sampler, hairpin_gap_masks) = finalize_masked_section1_and_section0_seating(
+        &mut prepared.road_scene,
+        &mut prepared.baked_tiles,
+        input.shift_m,
+    );
 
     let (meshes_dir, tex_terrain_dir, mat_terrain_dir) = ensure_terrain_output_dirs(input.env_dir)?;
     let (layer_textures, layer_normals) = load_extracted_terrain_layer_maps(input);
-    let tile_coords: Vec<(i32, i32)> = baked_tiles.iter().map(|t| (t.tile_x, t.tile_y)).collect();
-    let tile_resolutions = plan_terrain_tile_albedo_resolutions(
-        &tile_coords,
-        input.route,
-        &road_tris,
-        input.road_tile_resolution,
+    let planned = plan_extracted_terrain_tiles(&prepared, input.route, input.road_tile_resolution);
+    let (tile_coords, tile_resolutions, road_tiles) = (
+        planned.tile_coords,
+        planned.tile_resolutions,
+        planned.road_tiles,
     );
-    let road_tiles =
-        count_road_touching_tiles(&tile_coords, &road_tris, road_scene.verge_policy().fringe_m);
     let (
         mut surface_textures,
         tile_dominant_layers,
@@ -6925,30 +9009,32 @@ pub(crate) fn cook_extracted_terrain_pass(
         service_park_terrain,
     ) = emit_stage_terrain_surface_textures(
         input,
-        &road_scene,
-        &road_tris,
+        &prepared.road_scene,
+        &prepared.road_tris,
         &tex_terrain_dir,
         &tile_coords,
     )?;
-    let albedo_counter = AtomicUsize::new(0);
-    let mat_counter = AtomicUsize::new(0);
-    surface_textures.dominant_road_mean_linear_rgb = road_scene
-        .dominant_road_diffuse_rgba()
-        .and_then(|(_, _, rgba)| compute_rgba_mean_linear_rgb(rgba));
-    let global_color_intensity =
-        populate_stage_road_simple_slots(input, &road_scene, &mut surface_textures, &mat_counter)?;
+    let (albedo_counter, mat_counter) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let roadside_mean = service_park_terrain
+        .as_ref()
+        .and_then(|s| s.roadside_mean_linear_rgb);
+    let global_color_intensity = populate_stage_road_simple_slots(
+        input,
+        &prepared.road_scene,
+        &mut surface_textures,
+        &mat_counter,
+        roadside_mean,
+        !hairpin_gap_masks.is_empty(),
+    )?;
     let world_paving_overlay =
         emit_world_space_paving_overlay(input, &mut surface_textures, &mat_counter)?;
-    let fallback_ref = StaticMeshMaterialRef {
-        package_path: input.fallback_mat_pkg.to_string(),
-        asset_name: input.fallback_mat_obj.to_string(),
-        slot_name: "TerrainMat".to_string(),
-        class_name: MaterialImportClass::MaterialInstanceConstant,
-    };
+    let fallback_ref = fallback_terrain_mat_ref(input);
     let tile_ctx = TerrainTileBakeCtx {
         input,
-        road_scene: &road_scene,
-        road_tris: &road_tris,
+        road_scene: &prepared.road_scene,
+        road_tris: &prepared.road_tris,
+        wall_curb_grid: prepared.wall_curb_grid.as_ref(),
+        hairpin_gap_masks: &hairpin_gap_masks,
         service_park_terrain: service_park_terrain.as_ref(),
         tile_resolutions: &tile_resolutions,
         tile_dominant_layers: &tile_dominant_layers,
@@ -6969,20 +9055,79 @@ pub(crate) fn cook_extracted_terrain_pass(
         albedo_counter: &albedo_counter,
         mat_counter: &mat_counter,
     };
-    let terrain_actors = emit_terrain_tiles_and_horizon_skirt(&baked_tiles, &tile_ctx)?;
+    let terrain_actors = emit_terrain_tiles_and_horizon_skirt(&prepared.baked_tiles, &tile_ctx)?;
+    let gravel_section1_road_tris = {
+        let raw_slots = prepared.road_scene.road_simple_material_slots();
+        collect_section1_world_tris_by_surface(&prepared.road_scene, &raw_slots, |class| {
+            class == RoadSurfaceClass::GravelOrDirt
+        })
+    };
     Ok(ExtractedTerrainCookOutput {
-        conformed_positions,
-        shoulder_conformer,
-        raw_surface_sampler: Some(raw_surface_sampler),
+        conformed_positions: prepared.conformed_positions,
+        shoulder_conformer: prepared.shoulder_conformer,
+        raw_surface_sampler: Some(prepared.raw_surface_sampler),
         surface_sampler: Some(surface_sampler),
         surface_textures,
-        baked_tiles,
+        baked_tiles: prepared.baked_tiles,
+        section1_road_tris: prepared.road_scene.section1_world_tris(),
+        gravel_section1_road_tris,
         terrain_actors,
         albedo_tiles_baked: albedo_counter.load(Ordering::Relaxed),
         tile_materials_cloned: mat_counter.load(Ordering::Relaxed),
-        terrain_verts_conformed,
+        terrain_verts_conformed: prepared.terrain_verts_conformed,
         road_tiles,
     })
+}
+
+fn collect_section1_world_tris_by_surface(
+    road_scene: &RoadBakeScene,
+    raw_slots: &[crate::road_bake::RoadSimpleMaterialSlot<'_>],
+    predicate: impl Fn(RoadSurfaceClass) -> bool,
+) -> Vec<WorldTri> {
+    road_scene
+        .section1_tris()
+        .iter()
+        .filter(|t| {
+            raw_slots
+                .get(usize::from(t.material_slot))
+                .is_some_and(|s| predicate(s.surface_class))
+        })
+        .map(|t| (t.pos[0], t.pos[1], t.pos[2]))
+        .collect()
+}
+
+struct PlannedTerrainTiles {
+    tile_coords: Vec<(i32, i32)>,
+    tile_resolutions: HashMap<(i32, i32), u32>,
+    road_tiles: usize,
+}
+
+fn plan_extracted_terrain_tiles(
+    prepared: &PreparedTerrainMesh,
+    route: &[RoutePoint],
+    road_tile_resolution: u32,
+) -> PlannedTerrainTiles {
+    let tile_coords: Vec<(i32, i32)> = prepared
+        .baked_tiles
+        .iter()
+        .map(|t| (t.tile_x, t.tile_y))
+        .collect();
+    let tile_resolutions = plan_terrain_tile_albedo_resolutions(
+        &tile_coords,
+        route,
+        &prepared.road_tris,
+        road_tile_resolution,
+    );
+    let road_tiles = count_road_touching_tiles(
+        &tile_coords,
+        &prepared.road_tris,
+        prepared.road_scene.verge_policy().fringe_m,
+    );
+    PlannedTerrainTiles {
+        tile_coords,
+        tile_resolutions,
+        road_tiles,
+    }
 }
 
 fn ensure_terrain_output_dirs(env_dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
@@ -7075,7 +9220,26 @@ struct ServiceParkTerrainSharedAssets {
     valid_layer_ids: Vec<u8>,
     macro_var_mask: (String, String),
     roadside_layer_id: u8,
+    roadside_mean_linear_rgb: Option<[f32; 3]>,
+    roadside_is_olive: bool,
     layer_zero_id: Option<u8>,
+    tarmac_layer_ids: [bool; 128],
+    surface_class: RoadSurfaceClass,
+}
+
+const ROADSIDE_OLIVE_GREEN_FRAC_MAX: f32 = 0.015;
+const ROADSIDE_OLIVE_MIN_GREEN_EXCESS: u8 = 4;
+
+fn compute_rgba_green_over_red_frac(rgba: &[u8]) -> f32 {
+    let pixels = rgba.as_chunks::<4>().0;
+    if pixels.is_empty() {
+        return 0.0;
+    }
+    let olive = pixels
+        .iter()
+        .filter(|px| px[1] > px[0].saturating_add(ROADSIDE_OLIVE_MIN_GREEN_EXCESS))
+        .count();
+    olive as f32 / pixels.len() as f32
 }
 
 const SERVICE_PARK_LAYER_MAX_DIM: u32 = 2048;
@@ -7587,12 +9751,49 @@ fn fix_inverted_normal_axes_from_heightmap(
     (flip_x, flip_y)
 }
 
+struct EmittedServiceParkLayer {
+    id: u8,
+    spec: TerrainPbrLayerSpec,
+    mean_linear_rgb: Option<[f32; 3]>,
+    green_over_red_frac: f32,
+}
+
+fn decode_and_align_service_park_normal(
+    stage_name: &str,
+    layer_name: &str,
+    id: u8,
+    nrm_raw: Option<&[u8]>,
+    diff_rgba: &[u8],
+    diff_w: u32,
+    diff_h: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoded_nrm = nrm_raw.and_then(|bytes| {
+        let ptx = read_ptx(bytes).ok()?;
+        let m0 = ptx.mips.first()?;
+        if m0.width < 64 || m0.height < 64 {
+            return None;
+        }
+        let rgba = decode_surface_rgba8(ptx.format, m0.width, m0.height, &m0.data).ok()?;
+        Some((m0.width, m0.height, rgba))
+    });
+    if let Some((nw, nh, ref mut nrgba)) = decoded_nrm {
+        let (fx, fy) =
+            fix_inverted_normal_axes_from_heightmap(nrgba, nw, nh, diff_rgba, diff_w, diff_h);
+        if fx || fy {
+            eprintln!(
+                "[rust-exporter] auto-flipped inverted terrain normal axes ({stage_name}) L{id} '{layer_name}': flip_x={fx}, flip_y={fy}",
+            );
+        }
+    }
+    decoded_nrm
+}
+
 fn emit_single_service_park_layer(
     ctx: &ServiceParkLayerEmitCtx<'_>,
     layer: &PlmTerrainLayer,
     diff_raw: &[u8],
     nrm_raw: Option<&[u8]>,
-) -> Result<Option<(u8, TerrainPbrLayerSpec)>> {
+) -> Result<Option<EmittedServiceParkLayer>> {
     let input = ctx.input;
     let tex_terrain_dir = ctx.tex_terrain_dir;
     let surface_class = ctx.surface_class;
@@ -7608,26 +9809,15 @@ fn emit_single_service_park_layer(
         return Ok(None);
     };
     // Preserve raw diffuse heightmap alpha for normal-axis inversion detection before forcing 255.
-    let mut decoded_nrm = nrm_raw.and_then(|bytes| {
-        let ptx = read_ptx(bytes).ok()?;
-        let m0 = ptx.mips.first()?;
-        if m0.width < 64 || m0.height < 64 {
-            return None;
-        }
-        let rgba = decode_surface_rgba8(ptx.format, m0.width, m0.height, &m0.data).ok()?;
-        Some((m0.width, m0.height, rgba))
-    });
-    if let Some((nw, nh, ref mut nrgba)) = decoded_nrm {
-        let (fx, fy) = fix_inverted_normal_axes_from_heightmap(
-            nrgba, nw, nh, &diff_rgba, dm0.width, dm0.height,
-        );
-        if fx || fy {
-            eprintln!(
-                "[rust-exporter] auto-flipped inverted terrain normal axes ({}) L{id} '{}': flip_x={fx}, flip_y={fy}",
-                input.stage_name, layer.name,
-            );
-        }
-    }
+    let decoded_nrm = decode_and_align_service_park_normal(
+        input.stage_name,
+        &layer.name,
+        id,
+        nrm_raw,
+        &diff_rgba,
+        dm0.width,
+        dm0.height,
+    );
     // Keep raw `.PTX` diffuse albedo (no `.PLM Color/0.502` tint!), harmonize overly bright
     // non-snow shoulders toward RoadSimple (~0.160 linear), gently lift dark snow layers toward
     // ~0.70 linear, and force opaque alpha.
@@ -7660,6 +9850,8 @@ fn emit_single_service_park_layer(
             SERVICE_PARK_GRAVEL_ROADSIDE_CHROMA_BLEND,
         );
     }
+    let mean_linear_rgb = compute_rgba_mean_linear_rgb(&c_rgba);
+    let green_over_red_frac = compute_rgba_green_over_red_frac(&c_rgba);
     let c_obj = format!("T_{}TerrainLyr{id}_C", input.stage_name);
     let c_pkg = format!("{}/Textures/Terrain/{c_obj}", input.env_ue_base);
     let c_mips = build_bc1_mip_chain(&c_rgba, cw, ch)?;
@@ -7687,16 +9879,18 @@ fn emit_single_service_park_layer(
     let l_pair =
         write_inline_bc1_tile_tex(&orm_rgba, orm_dim, false, &l_pkg, &l_obj, tex_terrain_dir)?;
 
-    Ok(Some((
+    Ok(Some(EmittedServiceParkLayer {
         id,
-        TerrainPbrLayerSpec {
+        spec: TerrainPbrLayerSpec {
             color: Some((c_pkg, c_obj)),
             normal: n_pair,
             packed_orm: Some(l_pair),
             size_m: Some(service_park_layer_size_m(layer, input.terrain_tiling)),
             normal_intensity: Some(1.0),
         },
-    )))
+        mean_linear_rgb,
+        green_over_red_frac,
+    }))
 }
 
 struct RawServiceParkLayer<'a> {
@@ -7764,6 +9958,63 @@ fn select_service_park_roadside_layer(
     .unwrap_or(valid_layer_ids[0])
 }
 
+fn collect_tarmac_layer_ids(terrain_layers: &[PlmTerrainLayer]) -> [bool; 128] {
+    let mut tarmac_layer_ids = [false; 128];
+    for layer in terrain_layers {
+        let hay = format!(
+            "{} {} {}",
+            layer.name,
+            layer.diffuse_map.as_deref().unwrap_or(""),
+            layer.physics_material.as_deref().unwrap_or("")
+        )
+        .to_ascii_uppercase();
+        if hay.contains("TARMAC") || hay.contains("ASPHALT") {
+            tarmac_layer_ids[(layer.index & 0x7F) as usize] = true;
+        }
+    }
+    tarmac_layer_ids
+}
+
+struct CollectedServiceParkLayers {
+    layers: BTreeMap<u8, TerrainPbrLayerSpec>,
+    layer_mean_rgb: BTreeMap<u8, Option<[f32; 3]>>,
+    layer_green_frac: BTreeMap<u8, f32>,
+}
+
+fn collect_emitted_service_park_layers(
+    emitted: Vec<Option<EmittedServiceParkLayer>>,
+) -> CollectedServiceParkLayers {
+    let mut layers = BTreeMap::new();
+    let mut layer_mean_rgb = BTreeMap::new();
+    let mut layer_green_frac = BTreeMap::new();
+    for item in emitted.into_iter().flatten() {
+        layers.insert(item.id, item.spec);
+        layer_mean_rgb.insert(item.id, item.mean_linear_rgb);
+        layer_green_frac.insert(item.id, item.green_over_red_frac);
+    }
+    CollectedServiceParkLayers {
+        layers,
+        layer_mean_rgb,
+        layer_green_frac,
+    }
+}
+
+fn resolve_service_park_layer_zero_id(
+    splat_tiles: &[wrcg_formats::terrain_extract::PwsSplatTile],
+    terrain_layers: &[PlmTerrainLayer],
+    valid_layer_ids: &[u8],
+) -> Option<u8> {
+    if !terrain_uses_pws_layer_zero(splat_tiles) {
+        return None;
+    }
+    let available_ids: BTreeSet<u8> = valid_layer_ids.iter().copied().collect();
+    if available_ids.contains(&0) {
+        Some(0)
+    } else {
+        select_layer_zero_source_layer(terrain_layers, &available_ids)
+    }
+}
+
 fn emit_service_park_terrain_shared_assets(
     input: &ExtractedTerrainCookInput<'_>,
     road_scene: &RoadBakeScene,
@@ -7810,7 +10061,7 @@ fn emit_service_park_terrain_shared_assets(
     };
     let emitted = input
         .pool
-        .install(|| -> Result<Vec<Option<(u8, TerrainPbrLayerSpec)>>> {
+        .install(|| -> Result<Vec<Option<EmittedServiceParkLayer>>> {
             raw_layers
                 .par_iter()
                 .map(|raw| {
@@ -7823,34 +10074,22 @@ fn emit_service_park_terrain_shared_assets(
                 })
                 .collect()
         })?;
-    let layers: BTreeMap<u8, TerrainPbrLayerSpec> = emitted.into_iter().flatten().collect();
+    let CollectedServiceParkLayers {
+        layers,
+        layer_mean_rgb,
+        layer_green_frac,
+    } = collect_emitted_service_park_layers(emitted);
     if layers.is_empty() {
         return Ok(None);
     }
-    let mask_obj = format!("T_{}TerrainMacroMask", input.stage_name);
-    let mask_pkg = format!("{}/Textures/Terrain/{mask_obj}", input.env_ue_base);
-    let mask_mips = build_neutral_macro_mask_bc1()?;
-    Texture2DAsset::new(
-        mask_pkg.clone(),
-        mask_obj.clone(),
-        PixelFormat::Dxt1,
-        16,
-        16,
-        false,
-        mask_mips,
-    )
-    .write_to_files(&tex_terrain_dir.join(format!("{mask_obj}.uasset")))?;
+    let macro_var_mask =
+        write_neutral_macro_mask_asset(input.stage_name, input.env_ue_base, tex_terrain_dir)?;
     let valid_layer_ids: Vec<u8> = layers.keys().copied().collect();
-    let available_ids: BTreeSet<u8> = valid_layer_ids.iter().copied().collect();
-    let layer_zero_id = if terrain_uses_pws_layer_zero(&input.terrain.splat_tiles) {
-        if available_ids.contains(&0) {
-            Some(0)
-        } else {
-            select_layer_zero_source_layer(input.terrain_layers, &available_ids)
-        }
-    } else {
-        None
-    };
+    let layer_zero_id = resolve_service_park_layer_zero_id(
+        &input.terrain.splat_tiles,
+        input.terrain_layers,
+        &valid_layer_ids,
+    );
     let roadside_layer_id = if layers.contains_key(&planned_roadside_id) {
         planned_roadside_id
     } else {
@@ -7862,13 +10101,45 @@ fn emit_service_park_terrain_shared_assets(
             surface_class,
         )
     };
+    let roadside_mean_linear_rgb = layer_mean_rgb.get(&roadside_layer_id).copied().flatten();
+    let roadside_is_olive = layer_green_frac
+        .get(&roadside_layer_id)
+        .copied()
+        .unwrap_or(0.0)
+        > ROADSIDE_OLIVE_GREEN_FRAC_MAX;
+    let tarmac_layer_ids = collect_tarmac_layer_ids(input.terrain_layers);
     Ok(Some(ServiceParkTerrainSharedAssets {
         layers,
         valid_layer_ids,
-        macro_var_mask: (mask_pkg, mask_obj),
+        macro_var_mask,
         roadside_layer_id,
+        roadside_mean_linear_rgb,
+        roadside_is_olive,
         layer_zero_id,
+        tarmac_layer_ids,
+        surface_class,
     }))
+}
+
+fn write_neutral_macro_mask_asset(
+    stage_name: &str,
+    env_ue_base: &str,
+    tex_terrain_dir: &Path,
+) -> Result<(String, String)> {
+    let mask_obj = format!("T_{stage_name}TerrainMacroMask");
+    let mask_pkg = format!("{env_ue_base}/Textures/Terrain/{mask_obj}");
+    let mask_mips = build_neutral_macro_mask_bc1()?;
+    Texture2DAsset::new(
+        mask_pkg.clone(),
+        mask_obj.clone(),
+        PixelFormat::Dxt1,
+        16,
+        16,
+        false,
+        mask_mips,
+    )
+    .write_to_files(&tex_terrain_dir.join(format!("{mask_obj}.uasset")))?;
+    Ok((mask_pkg, mask_obj))
 }
 
 fn emit_stage_terrain_surface_textures(
@@ -8176,6 +10447,7 @@ struct RoadSimpleSlotEmitInput<'a> {
     variant: crate::road_bake::RoadSimpleVariantRgba<'a>,
     surface_textures: &'a StageTerrainSurfaceTextures,
     terrain_mean_linear_rgb: Option<[f32; 3]>,
+    roadside_mean_linear_rgb: Option<[f32; 3]>,
 }
 
 fn populate_stage_road_simple_slots(
@@ -8183,8 +10455,19 @@ fn populate_stage_road_simple_slots(
     road_scene: &RoadBakeScene,
     surface_textures: &mut StageTerrainSurfaceTextures,
     mat_counter: &AtomicUsize,
+    roadside_mean_linear_rgb: Option<[f32; 3]>,
+    emit_gravel_planar_slot: bool,
 ) -> Result<f32> {
-    let road_slots = emit_stage_road_simple_materials(input, road_scene, surface_textures)?;
+    surface_textures.dominant_road_mean_linear_rgb = road_scene
+        .dominant_road_diffuse_rgba()
+        .and_then(|(_, _, rgba)| compute_rgba_mean_linear_rgb(rgba));
+    let road_slots = emit_stage_road_simple_materials(
+        input,
+        road_scene,
+        surface_textures,
+        roadside_mean_linear_rgb,
+        emit_gravel_planar_slot,
+    )?;
     if let Some(first_slot) = road_slots.first() {
         surface_textures.road_simple_mat = Some(first_slot.material_ref.clone());
         surface_textures.road_simple_v_scale = first_slot.v_scale;
@@ -8236,8 +10519,10 @@ fn write_planar_road_simple_orm_asset(
     Ok((l_pkg, l_obj))
 }
 
-const MASKED_ROAD_EDGE_BAND_GRAVEL: f32 = 0.115;
+const MASKED_ROAD_EDGE_BAND_GRAVEL: f32 = 0.095;
 const MASKED_ROAD_EDGE_BAND_SNOW: f32 = 0.135;
+const MASKED_ROAD_EDGE_RGB_FEATHER_U: f32 = 0.095;
+const MASKED_ROAD_EDGE_RGB_FEATHER_STRENGTH: f32 = 0.45;
 
 fn tileable_edge_hash(ix: u32, iy: u32, seed: u32) -> f32 {
     let mut h = ix.wrapping_mul(0x9E37_79B9)
@@ -8328,6 +10613,8 @@ fn apply_organic_road_edge_alpha_mask(
     w: u32,
     h: u32,
     surface_class: RoadSurfaceClass,
+    slot_idx: usize,
+    shoulder_linear_rgb: Option<[f32; 3]>,
 ) {
     let edge_band = match surface_class {
         RoadSurfaceClass::GravelOrDirt => MASKED_ROAD_EDGE_BAND_GRAVEL,
@@ -8341,6 +10628,15 @@ fn apply_organic_road_edge_alpha_mask(
     }
     let left_mean = compute_edge_side_local_mean_luma(rgba, wu, hu, edge_band, false);
     let right_mean = compute_edge_side_local_mean_luma(rgba, wu, hu, edge_band, true);
+    let slot_hash = (slot_idx as u32).wrapping_mul(0x85EB_CA6B)
+        ^ (slot_idx as u32).rotate_left(13).wrapping_mul(0xC2B2_AE35);
+    let valid_shoulder = (surface_class == RoadSurfaceClass::GravelOrDirt)
+        .then_some(shoulder_linear_rgb)
+        .flatten()
+        .and_then(|rgb| {
+            let l = linear_luma(rgb[0], rgb[1], rgb[2]);
+            (rgb.iter().all(|c| c.is_finite() && *c >= 0.0) && l > 1e-5).then_some((rgb, l))
+        });
     for y in 0..hu {
         let v_norm = (y as f32 + 0.5) / hu as f32;
         for x in 0..wu {
@@ -8357,29 +10653,61 @@ fn apply_organic_road_edge_alpha_mask(
             }
             let t = edge_dist / edge_band;
             let (side_seed, local_mean) = if u < 0.5 {
-                (0x1357_9BDFu32, left_mean[y])
+                (0x1357_9BDFu32 ^ slot_hash, left_mean[y])
             } else {
-                (0x2468_ACE1u32, right_mean[y])
+                (0x2468_ACE1u32 ^ slot_hash, right_mean[y])
             };
             let n_macro = periodic_edge_noise_2d(t, v_norm, 1, 5, side_seed);
-            let n_mid = periodic_edge_noise_2d(t, v_norm, 3, 19, side_seed ^ 0x517C_C1B7);
-            let n_fine = periodic_edge_noise_2d(t, v_norm, 8, 53, side_seed ^ 0x9E37_79B9);
-            let luma_px = linear_luma(
+            let n_mid = periodic_edge_noise_2d(t, v_norm, 2, 11, side_seed ^ 0x517C_C1B7);
+            let n_fine = periodic_edge_noise_2d(t, v_norm, 4, 37, side_seed ^ 0x9E37_79B9);
+            // Phase-modulated integer-V gravel lobes guarantee every 4 m foreground spans
+            // multiple organic scallops with zero flat noise plateaus and exact V-wrap parity.
+            let phase1 = tileable_edge_hash(0, 1, side_seed ^ 0x6A09_E667);
+            let phase2 = tileable_edge_hash(1, 0, side_seed ^ 0xBB67_AE85);
+            let lobe = (std::f32::consts::TAU * (11.0 * v_norm + phase1 + 0.18 * n_macro)).sin()
+                * 0.14
+                + (std::f32::consts::TAU * (19.0 * v_norm + phase2 + 0.30 * n_macro)).sin() * 0.09;
+            let lin = [
                 srgb_to_linear(f32::from(px[0]) / 255.0),
                 srgb_to_linear(f32::from(px[1]) / 255.0),
                 srgb_to_linear(f32::from(px[2]) / 255.0),
-            );
-            let pebble_bias = ((luma_px - local_mean) * 0.45).clamp(-0.18, 0.22);
-            let field =
-                t * 1.15 - 0.12 + (n_macro * 0.24 + n_mid * 0.18 + n_fine * 0.10) + pebble_bias;
+            ];
+            let luma_px = linear_luma(lin[0], lin[1], lin[2]);
+            let pebble_bias = ((luma_px - local_mean) * 0.45).clamp(-0.12, 0.14);
+            let wobble = (n_macro * 0.08 + n_mid * 0.10 + lobe + n_fine * 0.08).clamp(-0.28, 0.28);
+            let field = t * 0.90 - 0.02 + wobble + pebble_bias;
+            if let Some(([sr, sg, sb], sl)) = valid_shoulder
+                && edge_dist < MASKED_ROAD_EDGE_RGB_FEATHER_U
+                && local_mean > 1e-5
+            {
+                let clamped_luma = sl.clamp(0.55 * local_mean, 1.30 * local_mean);
+                let scale = clamped_luma / sl;
+                let target = [
+                    (sr * scale).clamp(0.0, 1.0),
+                    (sg * scale).clamp(0.0, 1.0),
+                    (sb * scale).clamp(0.0, 1.0),
+                ];
+                let blend = MASKED_ROAD_EDGE_RGB_FEATHER_STRENGTH
+                    * (1.0 - smoothstep01(edge_dist / MASKED_ROAD_EDGE_RGB_FEATHER_U));
+                for c in 0..3 {
+                    let out_lin = (lin[c] * (1.0 - blend) + target[c] * blend).clamp(0.0, 1.0);
+                    px[c] = (linear_to_srgb(out_lin) * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
             px[3] = (field.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
 }
 
-fn build_rgba_bc3_mip_chain(rgba: &[u8], width: u32, height: u32) -> Result<Vec<Texture2DMip>> {
-    let src_bc3 = pack_rgba_alpha_as_bc3_source(rgba, width, height);
-    let mip0_data = encode_rgba_to_bc3_with_source_alpha(rgba, width, height, &src_bc3)?;
+const DARK_SNOW_ROAD_DITHER_MAX_LUMA: f32 = 110.0;
+
+fn build_rgba_bc3_mip_chain(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    dither_alpha: bool,
+) -> Result<Vec<Texture2DMip>> {
+    let mip0_data = encode_bc3_mip_rgba(rgba, width, height, dither_alpha)?;
     let mut mips = vec![Texture2DMip {
         size_x: width as i32,
         size_y: height as i32,
@@ -8387,7 +10715,7 @@ fn build_rgba_bc3_mip_chain(rgba: &[u8], width: u32, height: u32) -> Result<Vec<
         data: mip0_data,
         storage: MipStorage::Inline,
     }];
-    append_rgba_bc3_tail_mips(width, height, rgba.to_vec(), &mut mips)?;
+    append_rgba_bc3_tail_mips(width, height, rgba.to_vec(), dither_alpha, &mut mips)?;
     Ok(mips)
 }
 
@@ -8399,18 +10727,24 @@ fn is_masked_road_simple_slot(ctx: &RoadSimpleSlotEmitInput<'_>) -> bool {
         )
 }
 
-fn write_road_simple_diffuse_strip(
+fn uses_masked_road_surface_donor(ctx: &RoadSimpleSlotEmitInput<'_>) -> bool {
+    is_masked_road_simple_slot(ctx)
+        || (ctx.is_planar_intersection && ctx.surface_class == RoadSurfaceClass::GravelOrDirt)
+}
+
+type RoadSimpleDiffusePixels = (u32, u32, Vec<u8>, Option<(u32, u32, Vec<u8>)>, f32);
+
+fn resolve_road_simple_diffuse_pixels(
     ctx: &RoadSimpleSlotEmitInput<'_>,
-    obj_suffix: &str,
-) -> Result<PreparedRoadDiffuseStrip> {
-    let input = ctx.input;
+) -> RoadSimpleDiffusePixels {
     let variant = ctx.variant;
     let detiled = if ctx.is_planar_intersection {
-        crate::road_bake::build_detiled_planar_road_simple_strip_for_surface(
+        crate::road_bake::build_detiled_planar_road_simple_strip_for_surface_with_tire_map(
             &[variant],
             ROAD_SIMPLE_TEXTURE_MAX_DIM,
             ctx.surface_class,
             ctx.diffuse_uri,
+            ctx.tire_map_rgba,
         )
     } else {
         crate::road_bake::build_detiled_road_simple_strip_for_surface_with_tire_map(
@@ -8421,7 +10755,7 @@ fn write_road_simple_diffuse_strip(
             ctx.tire_map_rgba,
         )
     };
-    let (bw, bh, mut brgba, nrm_override, v_scale) = if let Some(strip) = detiled {
+    if let Some(strip) = detiled {
         (
             strip.width,
             strip.height,
@@ -8437,7 +10771,15 @@ fn write_road_simple_diffuse_strip(
             ROAD_SIMPLE_TEXTURE_MAX_DIM,
         );
         (bw, bh, brgba, None, 1.0)
-    };
+    }
+}
+
+fn write_road_simple_diffuse_strip(
+    ctx: &RoadSimpleSlotEmitInput<'_>,
+    obj_suffix: &str,
+) -> Result<PreparedRoadDiffuseStrip> {
+    let input = ctx.input;
+    let (bw, bh, mut brgba, nrm_override, v_scale) = resolve_road_simple_diffuse_pixels(ctx);
     if ctx.surface_class == RoadSurfaceClass::GravelOrDirt
         && crate::road_bake::GRAVEL_ROAD_CHROMA_HARMONIZE_STRENGTH > 0.0
         && let Some(mean_rgb) = ctx.terrain_mean_linear_rgb
@@ -8450,13 +10792,39 @@ fn write_road_simple_diffuse_strip(
     }
     preserve_asphalt_grass_moss_olive(&mut brgba, ctx.diffuse_uri);
     let is_masked = is_masked_road_simple_slot(ctx);
+    let uses_masked_donor = uses_masked_road_surface_donor(ctx);
     if is_masked {
-        apply_organic_road_edge_alpha_mask(&mut brgba, bw, bh, ctx.surface_class);
+        let shoulder_rgb = if ctx.surface_class == RoadSurfaceClass::GravelOrDirt {
+            ctx.roadside_mean_linear_rgb.or(ctx.terrain_mean_linear_rgb)
+        } else {
+            ctx.terrain_mean_linear_rgb
+        };
+        apply_organic_road_edge_alpha_mask(
+            &mut brgba,
+            bw,
+            bh,
+            ctx.surface_class,
+            ctx.slot_idx,
+            shoulder_rgb,
+        );
+    } else if uses_masked_donor {
+        // Keep `GravelOrDirt` `RoadSimplePlanar` solid opaque under `M_MasterMaskedSurfaces`.
+        for px in brgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
     }
     let b_obj = format!("T_{}RoadSimpleB{obj_suffix}", input.stage_name);
     let b_pkg = format!("{}/Textures/Road/{b_obj}", input.env_ue_base);
-    let (b_fmt, b_mips) = if is_masked {
-        (PixelFormat::Dxt5, build_rgba_bc3_mip_chain(&brgba, bw, bh)?)
+    let dither_alpha = is_masked
+        && (ctx.surface_class == RoadSurfaceClass::GravelOrDirt
+            || (ctx.surface_class == RoadSurfaceClass::Snow
+                && compute_road_interior_mean_srgb_luma(&brgba, bw, bh)
+                    < DARK_SNOW_ROAD_DITHER_MAX_LUMA));
+    let (b_fmt, b_mips) = if uses_masked_donor {
+        (
+            PixelFormat::Dxt5,
+            build_rgba_bc3_mip_chain(&brgba, bw, bh, dither_alpha)?,
+        )
     } else {
         (PixelFormat::Dxt1, build_bc1_mip_chain(&brgba, bw, bh)?)
     };
@@ -8504,12 +10872,44 @@ fn resolve_road_simple_normal_asset(
     Ok((ctx.surface_textures.flat_normal.clone(), None))
 }
 
+fn write_planar_cropped_road_simple_orm_asset(
+    ctx: &RoadSimpleSlotEmitInput<'_>,
+    obj_suffix: &str,
+) -> Result<Option<(String, String)>> {
+    let Some((orig_w, orig_h, orm_rgba)) =
+        decode_clamped_road_orm_rgba(ctx.input, ctx.pkgs, ctx.surface_class, ctx.ior_uri)
+    else {
+        return Ok(None);
+    };
+    let Some((out_w, out_h, mut stitched)) =
+        build_planar_road_simple_orm_strip(orig_w, orig_h, &orm_rgba, ROAD_SIMPLE_ORM_MAX_DIM)
+    else {
+        return Ok(None);
+    };
+    let (rough_min, rough_max) = road_orm_roughness_bounds(ctx.surface_class);
+    let ao_min = road_orm_ao_floor(ctx.surface_class);
+    for px in stitched.as_chunks_mut::<4>().0 {
+        px[0] = px[0].max(ao_min);
+        px[1] = px[1].clamp(rough_min, rough_max);
+        px[2] = 0;
+        px[3] = 255;
+    }
+    let mips = build_bc1_mip_chain(&stitched, out_w, out_h)?;
+    let l_obj = format!("T_{}RoadSimpleL{obj_suffix}", ctx.input.stage_name);
+    let l_pkg = format!("{}/Textures/Road/{l_obj}", ctx.input.env_ue_base);
+    write_orm_texture_asset(l_pkg.clone(), &l_obj, out_w, out_h, mips, ctx.tex_road_dir)?;
+    Ok(Some((l_pkg, l_obj)))
+}
+
 fn resolve_road_simple_orm_asset(
     ctx: &RoadSimpleSlotEmitInput<'_>,
     obj_suffix: &str,
     v_scale: f32,
 ) -> Result<CookedTextureAssetWithRgba> {
     if ctx.is_planar_intersection {
+        if let Some(pair) = write_planar_cropped_road_simple_orm_asset(ctx, obj_suffix)? {
+            return Ok((Some(pair), None));
+        }
         return Ok((
             Some(write_planar_road_simple_orm_asset(
                 ctx.input,
@@ -8577,9 +10977,38 @@ fn road_blend_surface_params(surface_class: RoadSurfaceClass) -> RoadBlendSurfac
     }
 }
 
-fn is_concrete_or_panzerplatte_tarmac(diffuse_uri: &str) -> bool {
+const BRIGHT_CONCRETE_SLAB_MIN_SRGB_LUMA: f32 = 80.0;
+
+fn compute_road_interior_mean_srgb_luma(rgba: &[u8], width: u32, height: u32) -> f32 {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return 0.0;
+    }
+    let x0 = w / 4;
+    let x1 = x0 + (w / 2).max(1);
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for y in 0..h {
+        let row = &rgba[y * w * 4..(y + 1) * w * 4];
+        for x in x0..x1.min(w) {
+            let px = &row[x * 4..][..4];
+            sum +=
+                0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum / count as f64) as f32
+    }
+}
+
+fn should_skip_road_blend_for_tarmac(diffuse_uri: &str, mean_srgb_luma: f32) -> bool {
     let upper = diffuse_uri.to_ascii_uppercase();
-    upper.contains("PANZERPLATTE") || upper.contains("CONCRETE") || upper.contains("SLAB")
+    (upper.contains("PANZERPLATTE") || upper.contains("CONCRETE") || upper.contains("SLAB"))
+        && mean_srgb_luma >= BRIGHT_CONCRETE_SLAB_MIN_SRGB_LUMA
 }
 
 const ROAD_BLEND_DIFF_DIM: u32 = 512;
@@ -8817,8 +11246,10 @@ fn emit_single_road_simple_slot(
     let (orm_pair, ior_orm_opt) = resolve_road_simple_orm_asset(ctx, &obj_suffix, v_scale)?;
     let road_blend_layer = if !ctx.is_planar_intersection
         && ctx.surface_class == RoadSurfaceClass::Tarmac
-        && !is_concrete_or_panzerplatte_tarmac(ctx.diffuse_uri)
-    {
+        && !should_skip_road_blend_for_tarmac(
+            ctx.diffuse_uri,
+            compute_road_interior_mean_srgb_luma(&diff_rgba, diff_dims.0, diff_dims.1),
+        ) {
         Some(emit_road_blend_layer_assets(
             ctx,
             &obj_suffix,
@@ -8834,7 +11265,7 @@ fn emit_single_road_simple_slot(
     let mi_obj = format!("MI_{}RoadSimple{obj_suffix}", input.stage_name);
     let mi_pkg = format!("{}/Materials/Road/{mi_obj}", input.env_ue_base);
     let out_uasset = ctx.mat_road_dir.join(format!("{mi_obj}.uasset"));
-    let wrote_masked = if is_masked_road_simple_slot(ctx)
+    let wrote_masked = if uses_masked_road_surface_donor(ctx)
         && let Some((ref n_pkg, ref n_obj)) = nrm_pair
         && let Some((ref l_pkg, ref l_obj)) = orm_pair
     {
@@ -8885,10 +11316,81 @@ fn emit_single_road_simple_slot(
     }))
 }
 
+struct RawRoadSimpleEmitCtx<'a> {
+    input: &'a ExtractedTerrainCookInput<'a>,
+    pkgs: Option<&'a wrcg_formats::pkg::PkgCollection>,
+    tex_road_dir: &'a Path,
+    mat_road_dir: &'a Path,
+    surface_textures: &'a StageTerrainSurfaceTextures,
+    terrain_mean_linear_rgb: Option<[f32; 3]>,
+    roadside_mean_linear_rgb: Option<[f32; 3]>,
+    emit_gravel_planar_slot: bool,
+}
+
+fn emit_road_simple_slots_from_raw(
+    ctx: &RawRoadSimpleEmitCtx<'_>,
+    raw_slots: Vec<crate::road_bake::RoadSimpleMaterialSlot<'_>>,
+) -> Result<Vec<RoadSimpleCookedSlot>> {
+    let gravel_planar_source = (ctx.emit_gravel_planar_slot
+        && !raw_slots.iter().any(|s| s.is_planar_intersection))
+    .then(|| {
+        raw_slots
+            .iter()
+            .find(|s| s.surface_class == RoadSurfaceClass::GravelOrDirt)
+            .or_else(|| raw_slots.first())
+            .copied()
+    })
+    .flatten();
+    let mut out = Vec::with_capacity(raw_slots.len() + usize::from(gravel_planar_source.is_some()));
+    for (slot_idx, slot) in raw_slots.into_iter().enumerate() {
+        if let Some(cooked) = emit_single_road_simple_slot(&RoadSimpleSlotEmitInput {
+            input: ctx.input,
+            pkgs: ctx.pkgs,
+            tex_road_dir: ctx.tex_road_dir,
+            mat_road_dir: ctx.mat_road_dir,
+            slot_idx,
+            is_planar_intersection: slot.is_planar_intersection,
+            diffuse_uri: slot.diffuse_uri,
+            ior_uri: slot.ior_uri,
+            tire_map_rgba: slot.tire_map_rgba,
+            surface_class: slot.surface_class,
+            variant: slot.variant,
+            surface_textures: ctx.surface_textures,
+            terrain_mean_linear_rgb: ctx.terrain_mean_linear_rgb,
+            roadside_mean_linear_rgb: ctx.roadside_mean_linear_rgb,
+        })? {
+            out.push(cooked);
+        }
+    }
+    if let Some(slot) = gravel_planar_source
+        && let Some(planar) = emit_single_road_simple_slot(&RoadSimpleSlotEmitInput {
+            input: ctx.input,
+            pkgs: ctx.pkgs,
+            tex_road_dir: ctx.tex_road_dir,
+            mat_road_dir: ctx.mat_road_dir,
+            slot_idx: out.len(),
+            is_planar_intersection: true,
+            diffuse_uri: slot.diffuse_uri,
+            ior_uri: slot.ior_uri,
+            tire_map_rgba: slot.tire_map_rgba,
+            surface_class: RoadSurfaceClass::GravelOrDirt,
+            variant: slot.variant,
+            surface_textures: ctx.surface_textures,
+            terrain_mean_linear_rgb: ctx.terrain_mean_linear_rgb,
+            roadside_mean_linear_rgb: ctx.roadside_mean_linear_rgb,
+        })?
+    {
+        out.push(planar);
+    }
+    Ok(out)
+}
+
 fn emit_stage_road_simple_materials(
     input: &ExtractedTerrainCookInput<'_>,
     road_scene: &RoadBakeScene,
     surface_textures: &StageTerrainSurfaceTextures,
+    roadside_mean_linear_rgb: Option<[f32; 3]>,
+    emit_gravel_planar_slot: bool,
 ) -> Result<Vec<RoadSimpleCookedSlot>> {
     if !input.donors.has_any() {
         return Ok(Vec::new());
@@ -8896,63 +11398,84 @@ fn emit_stage_road_simple_materials(
     let tex_road_dir = input.env_dir.join("Textures").join("Road");
     let mat_road_dir = input.env_dir.join("Materials").join("Road");
     let pkgs = input.wrcg_fs.open_pkg_collection().ok();
-    let terrain_mean_linear_rgb = (crate::road_bake::GRAVEL_ROAD_CHROMA_HARMONIZE_STRENGTH > 0.0)
+    let raw_slots = road_scene.road_simple_material_slots();
+    let needs_terrain_mean = crate::road_bake::GRAVEL_ROAD_CHROMA_HARMONIZE_STRENGTH > 0.0
+        || (roadside_mean_linear_rgb.is_none()
+            && (road_scene.surface_class() == RoadSurfaceClass::GravelOrDirt
+                || raw_slots
+                    .iter()
+                    .any(|s| s.surface_class == RoadSurfaceClass::GravelOrDirt)));
+    let terrain_mean_linear_rgb = needs_terrain_mean
         .then(|| compute_stage_pws_terrain_mean_linear_rgb(input.terrain))
         .flatten();
-    let raw_slots = road_scene.road_simple_material_slots();
-    if raw_slots.is_empty() {
-        let Some((dw, dh, drgba)) = road_scene.dominant_road_diffuse_rgba() else {
-            return Ok(Vec::new());
-        };
+    if !raw_slots.is_empty() {
         fs::create_dir_all(&tex_road_dir)?;
         fs::create_dir_all(&mat_road_dir)?;
-        let variant = crate::road_bake::RoadSimpleVariantRgba {
-            width: dw,
-            height: dh,
-            diffuse_rgba: drgba,
-            normal_rgba: road_scene.dominant_road_normal_rgba(),
-        };
-        let cooked = emit_single_road_simple_slot(&RoadSimpleSlotEmitInput {
-            input,
-            pkgs: pkgs.as_ref(),
-            tex_road_dir: &tex_road_dir,
-            mat_road_dir: &mat_road_dir,
-            slot_idx: 0,
-            is_planar_intersection: false,
-            diffuse_uri: "",
-            ior_uri: None,
-            tire_map_rgba: None,
-            surface_class: road_scene.surface_class(),
-            variant,
-            surface_textures,
-            terrain_mean_linear_rgb,
-        })?;
-        return Ok(cooked.into_iter().collect());
+        return emit_road_simple_slots_from_raw(
+            &RawRoadSimpleEmitCtx {
+                input,
+                pkgs: pkgs.as_ref(),
+                tex_road_dir: &tex_road_dir,
+                mat_road_dir: &mat_road_dir,
+                surface_textures,
+                terrain_mean_linear_rgb,
+                roadside_mean_linear_rgb,
+                emit_gravel_planar_slot,
+            },
+            raw_slots,
+        );
     }
+    let Some((dw, dh, drgba)) = road_scene.dominant_road_diffuse_rgba() else {
+        return Ok(Vec::new());
+    };
     fs::create_dir_all(&tex_road_dir)?;
     fs::create_dir_all(&mat_road_dir)?;
-    let mut out = Vec::with_capacity(raw_slots.len());
-    for (slot_idx, slot) in raw_slots.into_iter().enumerate() {
-        if let Some(cooked) = emit_single_road_simple_slot(&RoadSimpleSlotEmitInput {
-            input,
-            pkgs: pkgs.as_ref(),
-            tex_road_dir: &tex_road_dir,
-            mat_road_dir: &mat_road_dir,
-            slot_idx,
-            is_planar_intersection: slot.is_planar_intersection,
-            diffuse_uri: slot.diffuse_uri,
-            ior_uri: (!slot.is_planar_intersection)
-                .then_some(slot.ior_uri)
-                .flatten(),
-            tire_map_rgba: (!slot.is_planar_intersection)
-                .then_some(slot.tire_map_rgba)
-                .flatten(),
-            surface_class: slot.surface_class,
-            variant: slot.variant,
-            surface_textures,
-            terrain_mean_linear_rgb,
-        })? {
-            out.push(cooked);
+    let variant = crate::road_bake::RoadSimpleVariantRgba {
+        width: dw,
+        height: dh,
+        diffuse_rgba: drgba,
+        normal_rgba: road_scene.dominant_road_normal_rgba(),
+    };
+    let mut out = Vec::new();
+    if let Some(cooked) = emit_single_road_simple_slot(&RoadSimpleSlotEmitInput {
+        input,
+        pkgs: pkgs.as_ref(),
+        tex_road_dir: &tex_road_dir,
+        mat_road_dir: &mat_road_dir,
+        slot_idx: 0,
+        is_planar_intersection: false,
+        diffuse_uri: "",
+        ior_uri: None,
+        tire_map_rgba: None,
+        surface_class: road_scene.surface_class(),
+        variant,
+        surface_textures,
+        terrain_mean_linear_rgb,
+        roadside_mean_linear_rgb,
+    })? {
+        let needs_planar = cooked.road_blend_layer.is_some()
+            || (emit_gravel_planar_slot
+                && road_scene.surface_class() == RoadSurfaceClass::GravelOrDirt);
+        out.push(cooked);
+        if needs_planar
+            && let Some(planar) = emit_single_road_simple_slot(&RoadSimpleSlotEmitInput {
+                input,
+                pkgs: pkgs.as_ref(),
+                tex_road_dir: &tex_road_dir,
+                mat_road_dir: &mat_road_dir,
+                slot_idx: 1,
+                is_planar_intersection: true,
+                diffuse_uri: "",
+                ior_uri: None,
+                tire_map_rgba: None,
+                surface_class: road_scene.surface_class(),
+                variant,
+                surface_textures,
+                terrain_mean_linear_rgb,
+                roadside_mean_linear_rgb,
+            })?
+        {
+            out.push(planar);
         }
     }
     Ok(out)
@@ -9424,6 +11947,8 @@ struct TerrainTileBakeCtx<'a> {
     input: &'a ExtractedTerrainCookInput<'a>,
     road_scene: &'a RoadBakeScene,
     road_tris: &'a [WorldTri],
+    wall_curb_grid: Option<&'a WallCurbProximityGrid>,
+    hairpin_gap_masks: &'a HashMap<(i32, i32), MaskedSec0HairpinGapMask>,
     service_park_terrain: Option<&'a ServiceParkTerrainSharedAssets>,
     tile_resolutions: &'a HashMap<(i32, i32), u32>,
     tile_dominant_layers: &'a HashMap<(i32, i32), Option<u8>>,
@@ -9602,9 +12127,12 @@ struct ServiceParkTileBakeArgs<'a> {
     ty_tok: &'a str,
     bounds_m: [f32; 3],
     touches_road: bool,
-    shoulder_tris: &'a [crate::road_bake::Section1RoadTri],
-    padded_shoulder_tris: &'a [crate::road_bake::Section1RoadTri],
+    shoulder_tris: &'a [Section1RoadTri],
+    padded_shoulder_tris: &'a [Section1RoadTri],
+    clipped_sec1: &'a [Section1RoadTri],
+    road_simple_slots: &'a [RoadSimpleCookedSlot],
     road_tris: &'a [WorldTri],
+    wall_curb_grid: Option<&'a WallCurbProximityGrid>,
     road_blend_slot: Option<(TerrainPbrLayerSpec, RoadBlendSurfaceParams)>,
     is_snow: bool,
     spt: &'a ServiceParkTerrainSharedAssets,
@@ -9614,6 +12142,8 @@ struct ServiceParkTileBakeOut {
     mat_ref: StaticMeshMaterialRef,
     sec0_vc: Vec<[u8; 4]>,
     shoulder_vc: Vec<[[u8; 4]; 3]>,
+    sec0_wall_apron: Vec<bool>,
+    has_road_blend: bool,
 }
 
 fn road_blend_hash01(ix: i32, iy: i32) -> f32 {
@@ -9765,7 +12295,7 @@ struct LocalRoadEdgeDistField {
 
 impl LocalRoadEdgeDistField {
     fn build(
-        padded_shoulder: &[crate::road_bake::Section1RoadTri],
+        padded_shoulder: &[Section1RoadTri],
         road_tris: &[WorldTri],
         bounds_m: [f32; 3],
         pad_m: f32,
@@ -9858,7 +12388,7 @@ struct WorldSpacePavingOverlay {
 }
 
 impl WorldSpacePavingOverlay {
-    fn rewrite_section1_tris(&self, tris: &mut [crate::road_bake::Section1RoadTri]) {
+    fn rewrite_section1_tris(&self, tris: &mut [Section1RoadTri]) {
         for tri in tris {
             let cx = (tri.pos[0][0] + tri.pos[1][0] + tri.pos[2][0]) / 3.0;
             let cy = (tri.pos[0][1] + tri.pos[1][1] + tri.pos[2][1]) / 3.0;
@@ -9876,6 +12406,7 @@ impl WorldSpacePavingOverlay {
                 let inv = 1.0 / hit.tile_m.max(1e-3);
                 for k in 0..3 {
                     tri.uv0[k] = [tri.pos[k][0] * inv, tri.pos[k][1] * inv];
+                    tri.edge_u[k] = 0.5;
                 }
             }
         }
@@ -10118,7 +12649,7 @@ fn cook_world_paving_slot(ctx: &WorldPavingSlotInput<'_>) -> Result<Option<RoadS
 }
 
 fn select_tile_road_blend_slot(
-    clipped_sec1: &[crate::road_bake::Section1RoadTri],
+    clipped_sec1: &[Section1RoadTri],
     road_slots: &[RoadSimpleCookedSlot],
     is_snow: bool,
 ) -> Option<(TerrainPbrLayerSpec, RoadBlendSurfaceParams)> {
@@ -10128,9 +12659,7 @@ fn select_tile_road_blend_slot(
         return None;
     }
     let is_tarmac_blend = |s: &RoadSimpleCookedSlot| {
-        s.surface_class == RoadSurfaceClass::Tarmac
-            && s.road_blend_layer.is_some()
-            && !is_concrete_or_panzerplatte_tarmac(&s.diffuse_uri_key)
+        s.surface_class == RoadSurfaceClass::Tarmac && s.road_blend_layer.is_some()
     };
     let mut counts: HashMap<usize, usize> = HashMap::new();
     for tri in clipped_sec1 {
@@ -10158,66 +12687,112 @@ fn select_tile_road_blend_slot(
     Some((layer, params))
 }
 
-fn compute_service_park_tile_vertex_colors(
+const WALL_TARMAC_APRON_MAX_ROAD_DIST_M: f32 = 3.0;
+
+fn sample_raw_pws_primary_layer(
+    splat_tiles: &[wrcg_formats::terrain_extract::PwsSplatTile],
+    wx_m: f32,
+    wy_m: f32,
+    layer_zero_id: Option<u8>,
+) -> Option<u8> {
+    let remap = |raw: u8| -> u8 {
+        let id = raw & 0x7F;
+        if id == 0 {
+            layer_zero_id.unwrap_or(0)
+        } else {
+            id
+        }
+    };
+    for tile in splat_tiles.iter().rev() {
+        let n = tile.node;
+        if wx_m < n.x0_m
+            || wx_m > n.x0_m + n.size_m
+            || wy_m < n.y0_m
+            || wy_m > n.y0_m + n.size_m
+            || tile.splat.len() < PWS_SPLAT_DIM * PWS_SPLAT_DIM
+            || n.size_m <= 1e-4
+        {
+            continue;
+        }
+        let inv = 1.0 / n.size_m;
+        let tx = ((wx_m - n.x0_m) * inv).clamp(0.0, 1.0);
+        let ty = ((wy_m - n.y0_m) * inv).clamp(0.0, 1.0);
+        let sx = (2 + (tx * 63.0).round() as usize).min(PWS_SPLAT_DIM - 1);
+        let sy = (2 + ((1.0 - ty) * 63.0).round() as usize).min(PWS_SPLAT_DIM - 1);
+        let [raw_l0, raw_l1, raw_w0] = tile.splat[sy * PWS_SPLAT_DIM + sx];
+        if raw_l0 == 0xFF {
+            continue;
+        }
+        let eff_l1 = if raw_l1 == 0xFF { raw_l0 } else { raw_l1 };
+        let primary = if raw_w0 >= 128 { raw_l0 } else { eff_l1 };
+        return Some(remap(primary));
+    }
+    None
+}
+
+fn is_wall_bounded_tarmac_apron_vertex(
+    wx_m: f32,
+    wy_m: f32,
+    wz_m: f32,
+    d_shoulder_m: f32,
+    args: &ServiceParkTileBakeArgs<'_>,
+    dist_fields: &ServiceParkRoadDistFields,
+    splat_tiles: &[wrcg_formats::terrain_extract::PwsSplatTile],
+) -> bool {
+    if let Some((non_tarmac_field, tarmac_field)) = dist_fields.mixed_non_tarmac_fields.as_ref()
+        && non_tarmac_field.distance_m(wx_m, wy_m, 0.5) <= 0.45
+        && tarmac_field.distance_m(wx_m, wy_m, 0.5) > 0.25
+    {
+        return false;
+    }
+    let Some(grid) = args.wall_curb_grid else {
+        return false;
+    };
+    if !grid.is_near_xy_z(wx_m, wy_m, wz_m, WALL_CURB_TARMAC_EDGE_RADIUS_M) {
+        return false;
+    }
+    if d_shoulder_m <= 1e-3 {
+        return true;
+    }
+    if let Some(rf) = dist_fields.road_tris_dist.as_ref() {
+        let d_road_m = rf.distance_m(wx_m, wy_m, WALL_TARMAC_APRON_MAX_ROAD_DIST_M);
+        if d_road_m <= 1e-3 {
+            return true;
+        }
+        return d_road_m <= WALL_TARMAC_APRON_MAX_ROAD_DIST_M
+            && sample_raw_pws_primary_layer(splat_tiles, wx_m, wy_m, args.spt.layer_zero_id)
+                .is_some_and(|id| args.spt.tarmac_layer_ids[usize::from(id)]);
+    }
+    false
+}
+
+fn stabilize_full_road_blend_tarmac_vc(
+    vc: &mut [u8; 4],
+    top4: [u8; 4],
+    tarmac_layer_ids: &[bool; 128],
+    w_road: f32,
+) {
+    if w_road < 0.99 {
+        return;
+    }
+    // UE5 FColor BGRA8 = [B, G, R, A]: keep the underlying tarmac channel at 255 when A = 255 so
+    // linear triangle interpolation toward a pure tarmac vertex never leaks weight onto Lyr0 grass.
+    if tarmac_layer_ids[usize::from(top4[2] & 0x7F)] {
+        vc[0] = 255;
+    } else if tarmac_layer_ids[usize::from(top4[1] & 0x7F)] {
+        vc[1] = 255;
+    }
+}
+
+fn compute_service_park_shoulder_vc(
     args: &ServiceParkTileBakeArgs<'_>,
     input: &ExtractedTerrainCookInput<'_>,
     top4: [u8; 4],
-) -> (Vec<[u8; 4]>, Vec<[[u8; 4]; 3]>) {
-    let spt = args.spt;
-    let blur_sigma_m = if let Some((_, bp)) = args.road_blend_slot.as_ref() {
-        bp.splat_blur_sigma_m
-    } else if args.is_snow {
-        1.6
-    } else {
-        1.2
-    };
-    let query_ids = if args.road_blend_slot.is_some() {
-        // Reserve slot 3 (`A`) exclusively for `Material4 = RoadSurface` so terrain splats
-        // never leak into the road-blend channel and `[w1, w2, w3]` always sum to 1.0 underneath.
-        [top4[0], top4[1], top4[2], u8::MAX]
-    } else {
-        top4
-    };
-    let edge_dist = args.road_blend_slot.as_ref().map(|(_, bp)| {
-        LocalRoadEdgeDistField::build(
-            args.padded_shoulder_tris,
-            args.road_tris,
-            args.bounds_m,
-            bp.extend_m + 1.0,
-        )
-    });
-    let sec0_vc: Vec<[u8; 4]> = args
-        .tile
-        .positions_cm
-        .iter()
-        .map(|pos| {
-            let wx_m = pos[0] * 0.01 + input.shift_m[0];
-            let wy_m = -pos[1] * 0.01 + input.shift_m[1];
-            let base_w = sample_blurred_pws_terrain_weights(
-                &input.terrain.splat_tiles,
-                wx_m,
-                wy_m,
-                query_ids,
-                spt.layer_zero_id,
-                blur_sigma_m,
-            );
-            if let (Some((_, bp)), Some(field)) =
-                (args.road_blend_slot.as_ref(), edge_dist.as_ref())
-            {
-                let d_m = field.distance_m(wx_m, wy_m, bp.extend_m);
-                let w_road = compute_sec0_road_blend_weight(wx_m, wy_m, d_m, *bp);
-                let keep = 1.0 - w_road;
-                encode_service_park_terrain_vc_bgra_with_macro(
-                    0.0,
-                    [base_w[0] * keep, base_w[1] * keep, base_w[2] * keep, w_road],
-                )
-            } else {
-                encode_service_park_terrain_vc_bgra_with_macro(0.0, base_w)
-            }
-        })
-        .collect();
-    let shoulder_vc: Vec<[[u8; 4]; 3]> = args
-        .shoulder_tris
+    query_ids: [u8; 4],
+    blur_sigma_m: f32,
+    mixed_non_tarmac_fields: Option<&(LocalRoadEdgeDistField, LocalRoadEdgeDistField)>,
+) -> Vec<[[u8; 4]; 3]> {
+    args.shoulder_tris
         .iter()
         .map(|tri| {
             let mut cols = [[0u8; 4]; 3];
@@ -10230,16 +12805,39 @@ fn compute_service_park_tile_vertex_colors(
                     wx_m,
                     wy_m,
                     query_ids,
-                    spt.layer_zero_id,
+                    args.spt.layer_zero_id,
                     blur_sigma_m,
                 );
                 if let Some((_, bp)) = args.road_blend_slot.as_ref() {
-                    let w_road = compute_shoulder_road_blend_weight(wx_m, wy_m, t_out, *bp);
+                    let wz_m = tri.pos[k][2];
+                    let wall_or_curb_bounded = args.wall_curb_grid.is_some_and(|grid| {
+                        grid.is_near_xy_z(wx_m, wy_m, wz_m, WALL_CURB_TARMAC_EDGE_RADIUS_M)
+                    });
+                    let mut w_road = if wall_or_curb_bounded {
+                        1.0
+                    } else {
+                        compute_shoulder_road_blend_weight(wx_m, wy_m, t_out, *bp)
+                    };
+                    if w_road > 0.0 {
+                        w_road = attenuate_mixed_tarmac_road_blend(
+                            w_road,
+                            wx_m,
+                            wy_m,
+                            mixed_non_tarmac_fields,
+                        );
+                    }
                     let keep = 1.0 - w_road;
-                    *col_out = encode_service_park_terrain_vc_bgra_with_macro(
+                    let mut vc = encode_service_park_terrain_vc_bgra_with_macro(
                         0.0,
                         [base_w[0] * keep, base_w[1] * keep, base_w[2] * keep, w_road],
                     );
+                    stabilize_full_road_blend_tarmac_vc(
+                        &mut vc,
+                        top4,
+                        &args.spt.tarmac_layer_ids,
+                        w_road,
+                    );
+                    *col_out = vc;
                 } else {
                     let weights = [
                         (1.0 - t_out) + base_w[0] * t_out,
@@ -10252,8 +12850,663 @@ fn compute_service_park_tile_vertex_colors(
             }
             cols
         })
+        .collect()
+}
+
+const ROAD_CORRIDOR_TOP4_RADIUS_M: f32 = 12.0;
+const ROAD_CORRIDOR_TOP4_GRID: usize = 32;
+const TARMAC_PROTECT_TOP4_GRID: usize = 64;
+
+fn sample_pws_splat_pair(
+    splat_tiles: &[wrcg_formats::terrain_extract::PwsSplatTile],
+    wx: f32,
+    wy: f32,
+    layer_zero_id: Option<u8>,
+) -> Option<(u8, u8, f64)> {
+    let remap = |raw: u8| {
+        let id = raw & 0x7F;
+        if id == 0 {
+            layer_zero_id.unwrap_or(0)
+        } else {
+            id
+        }
+    };
+    for tile in splat_tiles.iter().rev() {
+        let n = tile.node;
+        if wx < n.x0_m
+            || wx > n.x0_m + n.size_m
+            || wy < n.y0_m
+            || wy > n.y0_m + n.size_m
+            || tile.splat.len() < PWS_SPLAT_DIM * PWS_SPLAT_DIM
+            || n.size_m <= 1e-4
+        {
+            continue;
+        }
+        let inv = 1.0 / n.size_m;
+        let tx = ((wx - n.x0_m) * inv).clamp(0.0, 1.0);
+        let ty = ((wy - n.y0_m) * inv).clamp(0.0, 1.0);
+        let sx = (2 + (tx * 63.0).round() as usize).min(PWS_SPLAT_DIM - 1);
+        let sy = (2 + ((1.0 - ty) * 63.0).round() as usize).min(PWS_SPLAT_DIM - 1);
+        let [raw_l0, raw_l1, raw_w0] = tile.splat[sy * PWS_SPLAT_DIM + sx];
+        if (raw_l0 & 0x80) != 0 {
+            return None;
+        }
+        let l0 = remap(raw_l0);
+        let l1 = if raw_l1 == 0xFF { l0 } else { remap(raw_l1) };
+        let w0 = f64::from(raw_w0) / 255.0;
+        return Some((l0, l1, w0));
+    }
+    None
+}
+
+fn promote_pws_tarmac_layer_into_top3(
+    top4: [u8; 4],
+    bounds_m: [f32; 3],
+    splat_tiles: &[wrcg_formats::terrain_extract::PwsSplatTile],
+    spt: &ServiceParkTerrainSharedAssets,
+) -> [u8; 4] {
+    if splat_tiles.is_empty() {
+        return top4;
+    }
+    let mut weights = [0.0f64; 128];
+    let step = bounds_m[2] / TARMAC_PROTECT_TOP4_GRID as f32;
+    for gy in 0..TARMAC_PROTECT_TOP4_GRID {
+        let wy = bounds_m[1] + (gy as f32 + 0.5) * step;
+        for gx in 0..TARMAC_PROTECT_TOP4_GRID {
+            let wx = bounds_m[0] + (gx as f32 + 0.5) * step;
+            if let Some((l0, l1, w0)) =
+                sample_pws_splat_pair(splat_tiles, wx, wy, spt.layer_zero_id)
+            {
+                weights[usize::from(l0)] += w0;
+                weights[usize::from(l1)] += 1.0 - w0;
+            }
+        }
+    }
+    let is_tarmac = |id: u8| spt.tarmac_layer_ids[usize::from(id & 0x7F)];
+    let Some(tarmac_id) = spt
+        .valid_layer_ids
+        .iter()
+        .copied()
+        .filter(|&id| {
+            is_tarmac(id) && weights[usize::from(id & 0x7F)] > 0.0 && !top4[..3].contains(&id)
+        })
+        .max_by(|&a, &b| {
+            weights[usize::from(a & 0x7F)]
+                .total_cmp(&weights[usize::from(b & 0x7F)])
+                .then_with(|| b.cmp(&a))
+        })
+    else {
+        return top4;
+    };
+    let Some(evict_slot) = [1usize, 2usize]
+        .into_iter()
+        .filter(|&s| !is_tarmac(top4[s]))
+        .min_by(|&a, &b| {
+            weights[usize::from(top4[a] & 0x7F)]
+                .total_cmp(&weights[usize::from(top4[b] & 0x7F)])
+                .then_with(|| b.cmp(&a))
+        })
+    else {
+        return top4;
+    };
+    if evict_slot == 2 {
+        [top4[0], top4[1], tarmac_id, top4[2]]
+    } else {
+        [top4[0], top4[2], tarmac_id, top4[1]]
+    }
+}
+
+/// Keep `top4[0]` (`Material1`) and `top4[1]` (`Material2`, tile-dominant off-road layer) pinned
+/// on gravel/snow road-touching tiles, and only swap `top4[2]` vs `top4[3]` so the layer with
+/// higher road-corridor `.PWS` weight (within `12 m` of `road_tris`) avoids `Material4` (which
+/// lacks exposed `Specular` / `AlbedoControls` / `Tint` / `BaseColorAOBlend` on
+/// `MI_AlsaceServiceParkTerrain`) without causing off-road field checkerboard seams (`ee_08`).
+fn prioritize_road_corridor_top4_layers(
+    top4: [u8; 4],
+    bounds_m: [f32; 3],
+    splat_tiles: &[wrcg_formats::terrain_extract::PwsSplatTile],
+    road_tris: &[WorldTri],
+    layer_zero_id: Option<u8>,
+) -> [u8; 4] {
+    if road_tris.is_empty() || splat_tiles.is_empty() {
+        return top4;
+    }
+    let field =
+        LocalRoadEdgeDistField::build(&[], road_tris, bounds_m, ROAD_CORRIDOR_TOP4_RADIUS_M);
+    let mut weights = [0.0f64; 128];
+    let step = bounds_m[2] / ROAD_CORRIDOR_TOP4_GRID as f32;
+    let mut any_hit = false;
+    for gy in 0..ROAD_CORRIDOR_TOP4_GRID {
+        let wy = bounds_m[1] + (gy as f32 + 0.5) * step;
+        for gx in 0..ROAD_CORRIDOR_TOP4_GRID {
+            let wx = bounds_m[0] + (gx as f32 + 0.5) * step;
+            if field.distance_m(wx, wy, ROAD_CORRIDOR_TOP4_RADIUS_M) > ROAD_CORRIDOR_TOP4_RADIUS_M {
+                continue;
+            }
+            if let Some((l0, l1, w0)) = sample_pws_splat_pair(splat_tiles, wx, wy, layer_zero_id) {
+                weights[usize::from(l0)] += w0;
+                weights[usize::from(l1)] += 1.0 - w0;
+                any_hit = true;
+            }
+        }
+    }
+    if !any_hit {
+        return top4;
+    }
+    if weights[usize::from(top4[3])] > weights[usize::from(top4[2])] {
+        [top4[0], top4[1], top4[3], top4[2]]
+    } else {
+        top4
+    }
+}
+
+fn find_planar_road_simple_slot(
+    road_slots: &[RoadSimpleCookedSlot],
+    surface_class: RoadSurfaceClass,
+) -> Option<u16> {
+    road_slots
+        .iter()
+        .position(|s| {
+            s.surface_class == surface_class
+                && s.material_ref.asset_name.ends_with("RoadSimplePlanar")
+        })
+        .map(|i| i as u16)
+}
+
+fn promote_section0_tris_to_planar_slot<F>(
+    tile: &TerrainTile,
+    mut should_promote: F,
+    planar_slot: u16,
+    planar_uv_tile_m: [f32; 2],
+    shift_m: [f32; 3],
+) -> (Option<TerrainTile>, Vec<Section1RoadTri>)
+where
+    F: FnMut(usize, [u32; 3]) -> bool,
+{
+    let tris = tile.indices.as_chunks::<3>().0;
+    if !tris
+        .iter()
+        .enumerate()
+        .any(|(ti, &tri)| should_promote(ti, tri))
+    {
+        return (None, Vec::new());
+    }
+    let inv_u = 1.0 / planar_uv_tile_m[0].max(1e-3);
+    let inv_v = 1.0 / planar_uv_tile_m[1].max(1e-3);
+    let mut kept_indices = Vec::with_capacity(tile.indices.len());
+    let mut promoted = Vec::new();
+    for (ti, &tri) in tris.iter().enumerate() {
+        if should_promote(ti, tri) {
+            let [a, b, c] = tri.map(|i| i as usize);
+            let mut pos = [[0.0f32; 3]; 3];
+            let mut nrm = [[0.0f32; 3]; 3];
+            let mut uv0 = [[0.0f32; 2]; 3];
+            for (k, vi) in [a, b, c].into_iter().enumerate() {
+                let p = tile.positions_cm[vi];
+                let wx = p[0] * 0.01 + shift_m[0];
+                let wy = -p[1] * 0.01 + shift_m[1];
+                let wz = p[2] * 0.01 + shift_m[2];
+                pos[k] = [wx, wy, wz];
+                let n = tile.normals[vi];
+                let mut nw = Vec3::new(n[0], -n[1], n[2]).normalize_or(Vec3::Z);
+                if nw.z < 0.0 {
+                    nw = -nw;
+                }
+                nrm[k] = nw.to_array();
+                uv0[k] = [wx * inv_u, wy * inv_v];
+            }
+            promoted.push(Section1RoadTri {
+                pos,
+                nrm,
+                uv0,
+                outer_weight: [0.0; 3],
+                edge_u: [0.5; 3],
+                material_slot: planar_slot,
+            });
+        } else {
+            kept_indices.extend_from_slice(&tri);
+        }
+    }
+    let filtered = TerrainTile {
+        tile_x: tile.tile_x,
+        tile_y: tile.tile_y,
+        positions_cm: tile.positions_cm.clone(),
+        normals: tile.normals.clone(),
+        indices: kept_indices,
+    };
+    (Some(filtered), promoted)
+}
+
+/// Promote `Section 0` triangles where all 3 vertices are wall-bounded tarmac apron vertices
+/// into `RoadSimplePlanar` (`Section 1`, `M_Simple` `Specular = 0.22`) using world-space planar
+/// UVs matching `rescale_planar_section1_uvs`. Leaves `positions_cm` untouched so `sec0_vc`
+/// indices stay 100% aligned, and returns `(None, Vec::new())` when no triangles qualify.
+fn promote_wall_bounded_tarmac_apron_tris(
+    tile: &TerrainTile,
+    sec0_wall_apron: &[bool],
+    planar_slot: u16,
+    planar_uv_tile_m: [f32; 2],
+    shift_m: [f32; 3],
+) -> (Option<TerrainTile>, Vec<Section1RoadTri>) {
+    if sec0_wall_apron.len() < tile.positions_cm.len() || !sec0_wall_apron.iter().any(|&flag| flag)
+    {
+        return (None, Vec::new());
+    }
+    promote_section0_tris_to_planar_slot(
+        tile,
+        |_ti, tri| {
+            tri.into_iter()
+                .all(|i| sec0_wall_apron.get(i as usize).copied().unwrap_or(false))
+        },
+        planar_slot,
+        planar_uv_tile_m,
+        shift_m,
+    )
+}
+
+const HAIRPIN_GAP_PROMOTE_BFS_HOPS: usize = 3;
+
+fn expand_opposing_hairpin_gap_vertices(
+    tile: &TerrainTile,
+    mask: &MaskedSec0HairpinGapMask,
+    hops: usize,
+) -> Vec<bool> {
+    let vert_count = tile.positions_cm.len();
+    let in_or_gap = |vi: usize| {
+        mask.sec1_mask.get(vi).copied().unwrap_or(false)
+            || mask
+                .in_opposing_hairpin_gap
+                .get(vi)
+                .copied()
+                .unwrap_or(false)
+    };
+    let mut expanded = vec![false; vert_count];
+    for (vi, dst) in expanded.iter_mut().enumerate() {
+        *dst = mask
+            .in_opposing_hairpin_gap
+            .get(vi)
+            .copied()
+            .unwrap_or(false);
+    }
+    let tris = tile.indices.as_chunks::<3>().0;
+    for _ in 0..hops {
+        let mut next = expanded.clone();
+        let mut changed = false;
+        for &tri in tris {
+            let [a, b, c] = tri.map(|i| i as usize);
+            if a >= vert_count || b >= vert_count || c >= vert_count {
+                continue;
+            }
+            if !(in_or_gap(a) && in_or_gap(b) && in_or_gap(c)) {
+                continue;
+            }
+            if expanded[a] || expanded[b] || expanded[c] {
+                for vi in [a, b, c] {
+                    if !next[vi] {
+                        next[vi] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        expanded = next;
+        if !changed {
+            break;
+        }
+    }
+    expanded
+}
+
+fn notch_third_vertex(tri: [u32; 3], promoted_verts: &[bool]) -> Option<usize> {
+    let [a, b, c] = tri.map(|i| i as usize);
+    let pa = promoted_verts.get(a).copied().unwrap_or(false);
+    let pb = promoted_verts.get(b).copied().unwrap_or(false);
+    let pc = promoted_verts.get(c).copied().unwrap_or(false);
+    match (pa, pb, pc) {
+        (false, true, true) => Some(a),
+        (true, false, true) => Some(b),
+        (true, true, false) => Some(c),
+        _ => None,
+    }
+}
+
+const HAIRPIN_NOTCH_SEAL_MIN_PINCH_TRIS: u32 = 3;
+
+fn seal_hairpin_notch_tris(
+    tile: &TerrainTile,
+    mask: &MaskedSec0HairpinGapMask,
+    promoted_tri: &mut [bool],
+) {
+    let vert_count = tile.positions_cm.len();
+    let tris = tile.indices.as_chunks::<3>().0;
+    let mut promoted_verts = vec![false; vert_count];
+    for (ti, &tri) in tris.iter().enumerate() {
+        if !promoted_tri[ti] {
+            continue;
+        }
+        for vi in tri {
+            let idx = vi as usize;
+            if idx < vert_count {
+                promoted_verts[idx] = true;
+            }
+        }
+    }
+    let mut pinch_tri_count = vec![0u32; vert_count];
+    for (ti, &tri) in tris.iter().enumerate() {
+        if promoted_tri[ti] {
+            continue;
+        }
+        if let Some(u) = notch_third_vertex(tri, &promoted_verts)
+            && u < vert_count
+        {
+            pinch_tri_count[u] += 1;
+        }
+    }
+    for (ti, &tri) in tris.iter().enumerate() {
+        if promoted_tri[ti] {
+            continue;
+        }
+        if let Some(u) = notch_third_vertex(tri, &promoted_verts)
+            && u < vert_count
+            && mask.in_tight_crotch.get(u).copied().unwrap_or(false)
+            && pinch_tri_count[u] >= HAIRPIN_NOTCH_SEAL_MIN_PINCH_TRIS
+        {
+            promoted_tri[ti] = true;
+        }
+    }
+}
+
+/// Promote narrow gravel `Section 0` wedge triangles trapped between opposing hairpin legs
+/// (tile minimum `>= 6` core `gap_count >= 2` tris), expand 3 vertex-hops strictly within
+/// `in_mask || gap`, then run one surgical notch-seal pass for 1-hop teeth sharing 2 promoted
+/// vertices and a concave tight-crotch 3rd vertex with `>= 3` incident notch tris.
+fn promote_opposing_hairpin_gap_tris(
+    tile: &TerrainTile,
+    mask: &MaskedSec0HairpinGapMask,
+    planar_slot: u16,
+    planar_uv_tile_m: [f32; 2],
+    shift_m: [f32; 3],
+) -> (Option<TerrainTile>, Vec<Section1RoadTri>) {
+    if !has_promotable_opposing_hairpin_gap_tri(tile, mask) {
+        return (None, Vec::new());
+    }
+    let expanded = expand_opposing_hairpin_gap_vertices(tile, mask, HAIRPIN_GAP_PROMOTE_BFS_HOPS);
+    let in_or_gap = |vi: usize| {
+        mask.sec1_mask.get(vi).copied().unwrap_or(false)
+            || mask
+                .in_opposing_hairpin_gap
+                .get(vi)
+                .copied()
+                .unwrap_or(false)
+    };
+    let tris = tile.indices.as_chunks::<3>().0;
+    let mut promoted_tri: Vec<bool> = tris
+        .iter()
+        .map(|&tri| {
+            let [a, b, c] = tri.map(|i| i as usize);
+            in_or_gap(a)
+                && in_or_gap(b)
+                && in_or_gap(c)
+                && (expanded.get(a).copied().unwrap_or(false)
+                    || expanded.get(b).copied().unwrap_or(false)
+                    || expanded.get(c).copied().unwrap_or(false))
+        })
         .collect();
-    (sec0_vc, shoulder_vc)
+    seal_hairpin_notch_tris(tile, mask, &mut promoted_tri);
+    promote_section0_tris_to_planar_slot(
+        tile,
+        |ti, _| promoted_tri.get(ti).copied().unwrap_or(false),
+        planar_slot,
+        planar_uv_tile_m,
+        shift_m,
+    )
+}
+
+struct ServiceParkTileVertexColors {
+    sec0_vc: Vec<[u8; 4]>,
+    shoulder_vc: Vec<[[u8; 4]; 3]>,
+    sec0_wall_apron: Vec<bool>,
+}
+
+const GRAVEL_FRINGE_INNER_M: f32 = 0.15;
+const GRAVEL_FRINGE_OUTER_M: f32 = 0.85;
+
+fn gravel_fringe_material1_weight(d_road_m: f32) -> f32 {
+    if d_road_m <= GRAVEL_FRINGE_INNER_M {
+        1.0
+    } else if d_road_m >= GRAVEL_FRINGE_OUTER_M {
+        0.0
+    } else {
+        1.0 - smoothstep01(
+            (d_road_m - GRAVEL_FRINGE_INNER_M) / (GRAVEL_FRINGE_OUTER_M - GRAVEL_FRINGE_INNER_M),
+        )
+    }
+}
+
+fn build_mixed_non_tarmac_sec1_fields(
+    args: &ServiceParkTileBakeArgs<'_>,
+) -> Option<(LocalRoadEdgeDistField, LocalRoadEdgeDistField)> {
+    if args.road_blend_slot.is_none() || args.clipped_sec1.is_empty() {
+        return None;
+    }
+    let mut non_tarmac_tris: Vec<WorldTri> = Vec::new();
+    let mut tarmac_tris: Vec<WorldTri> = Vec::new();
+    for tri in args.clipped_sec1 {
+        let Some(slot) = args.road_simple_slots.get(usize::from(tri.material_slot)) else {
+            continue;
+        };
+        let world_tri = (tri.pos[0], tri.pos[1], tri.pos[2]);
+        if slot.surface_class == RoadSurfaceClass::Tarmac {
+            tarmac_tris.push(world_tri);
+        } else {
+            non_tarmac_tris.push(world_tri);
+        }
+    }
+    if non_tarmac_tris.is_empty() {
+        return None;
+    }
+    let non_tarmac_field = LocalRoadEdgeDistField::build(&[], &non_tarmac_tris, args.bounds_m, 1.0);
+    let tarmac_field = LocalRoadEdgeDistField::build(&[], &tarmac_tris, args.bounds_m, 1.0);
+    Some((non_tarmac_field, tarmac_field))
+}
+
+struct ServiceParkRoadDistFields {
+    edge_dist: Option<LocalRoadEdgeDistField>,
+    mixed_non_tarmac_fields: Option<(LocalRoadEdgeDistField, LocalRoadEdgeDistField)>,
+    road_tris_dist: Option<LocalRoadEdgeDistField>,
+}
+
+fn build_service_park_road_dist_fields(
+    args: &ServiceParkTileBakeArgs<'_>,
+    is_gravel_non_blend: bool,
+) -> ServiceParkRoadDistFields {
+    let edge_dist = args.road_blend_slot.as_ref().map(|(_, bp)| {
+        LocalRoadEdgeDistField::build(
+            args.padded_shoulder_tris,
+            args.road_tris,
+            args.bounds_m,
+            bp.extend_m + 1.0,
+        )
+    });
+    let mixed_non_tarmac_fields = build_mixed_non_tarmac_sec1_fields(args);
+    let road_dist_pad_m = if args.road_blend_slot.is_some() && args.wall_curb_grid.is_some() {
+        Some(WALL_TARMAC_APRON_MAX_ROAD_DIST_M)
+    } else if is_gravel_non_blend {
+        Some(GRAVEL_FRINGE_OUTER_M)
+    } else {
+        None
+    };
+    let road_tris_dist = road_dist_pad_m
+        .map(|pad_m| LocalRoadEdgeDistField::build(&[], args.road_tris, args.bounds_m, pad_m));
+    ServiceParkRoadDistFields {
+        edge_dist,
+        mixed_non_tarmac_fields,
+        road_tris_dist,
+    }
+}
+
+fn compute_service_park_tile_vertex_colors(
+    args: &ServiceParkTileBakeArgs<'_>,
+    input: &ExtractedTerrainCookInput<'_>,
+    top4: [u8; 4],
+) -> ServiceParkTileVertexColors {
+    let spt = args.spt;
+    let is_gravel_non_blend = !args.is_snow
+        && args.road_blend_slot.is_none()
+        && spt.surface_class == RoadSurfaceClass::GravelOrDirt
+        && !spt.roadside_is_olive;
+    let blur_sigma_m = args
+        .road_blend_slot
+        .as_ref()
+        .map_or(if args.is_snow { 1.6 } else { 1.2 }, |(_, bp)| {
+            bp.splat_blur_sigma_m
+        });
+    let query_ids = if args.road_blend_slot.is_some() {
+        // Reserve slot 3 (`A`) exclusively for `Material4 = RoadSurface` so terrain splats
+        // never leak into the road-blend channel and `[w1, w2, w3]` always sum to 1.0 underneath.
+        [top4[0], top4[1], top4[2], u8::MAX]
+    } else {
+        top4
+    };
+    let dist_fields = build_service_park_road_dist_fields(args, is_gravel_non_blend);
+    let mut sec0_wall_apron = vec![false; args.tile.positions_cm.len()];
+    let sec0_vc: Vec<[u8; 4]> = args
+        .tile
+        .positions_cm
+        .iter()
+        .enumerate()
+        .map(|(vi, pos)| {
+            let wx_m = pos[0] * 0.01 + input.shift_m[0];
+            let wy_m = -pos[1] * 0.01 + input.shift_m[1];
+            let wz_m = pos[2] * 0.01 + input.shift_m[2];
+            let base_w = sample_blurred_pws_terrain_weights(
+                &input.terrain.splat_tiles,
+                wx_m,
+                wy_m,
+                query_ids,
+                spt.layer_zero_id,
+                blur_sigma_m,
+            );
+            if let (Some((_, bp)), Some(field)) = (
+                args.road_blend_slot.as_ref(),
+                dist_fields.edge_dist.as_ref(),
+            ) {
+                let d_m = field.distance_m(wx_m, wy_m, bp.extend_m);
+                let is_apron = is_wall_bounded_tarmac_apron_vertex(
+                    wx_m,
+                    wy_m,
+                    wz_m,
+                    d_m,
+                    args,
+                    &dist_fields,
+                    &input.terrain.splat_tiles,
+                );
+                let mut w_road = if is_apron {
+                    1.0
+                } else {
+                    compute_sec0_road_blend_weight(wx_m, wy_m, d_m, *bp)
+                };
+                if w_road > 0.0 {
+                    w_road = attenuate_mixed_tarmac_road_blend(
+                        w_road,
+                        wx_m,
+                        wy_m,
+                        dist_fields.mixed_non_tarmac_fields.as_ref(),
+                    );
+                }
+                if is_apron && w_road >= 0.99 {
+                    sec0_wall_apron[vi] = true;
+                }
+                let keep = 1.0 - w_road;
+                let mut vc = encode_service_park_terrain_vc_bgra_with_macro(
+                    0.0,
+                    [base_w[0] * keep, base_w[1] * keep, base_w[2] * keep, w_road],
+                );
+                stabilize_full_road_blend_tarmac_vc(&mut vc, top4, &spt.tarmac_layer_ids, w_road);
+                vc
+            } else {
+                let mut vc = encode_service_park_terrain_vc_bgra_with_macro(0.0, base_w);
+                if is_gravel_non_blend && let Some(field) = dist_fields.road_tris_dist.as_ref() {
+                    apply_gravel_fringe_vc(
+                        &mut vc,
+                        field.distance_m(wx_m, wy_m, GRAVEL_FRINGE_OUTER_M),
+                    );
+                }
+                vc
+            }
+        })
+        .collect();
+    let shoulder_vc = compute_service_park_shoulder_vc(
+        args,
+        input,
+        top4,
+        query_ids,
+        blur_sigma_m,
+        dist_fields.mixed_non_tarmac_fields.as_ref(),
+    );
+    ServiceParkTileVertexColors {
+        sec0_vc,
+        shoulder_vc,
+        sec0_wall_apron,
+    }
+}
+
+fn attenuate_mixed_tarmac_road_blend(
+    w_road: f32,
+    wx_m: f32,
+    wy_m: f32,
+    fields: Option<&(LocalRoadEdgeDistField, LocalRoadEdgeDistField)>,
+) -> f32 {
+    let Some((non_tarmac_field, tarmac_field)) = fields else {
+        return w_road;
+    };
+    let d_non_tarmac = non_tarmac_field.distance_m(wx_m, wy_m, 1.0);
+    let d_tarmac = tarmac_field.distance_m(wx_m, wy_m, 1.0);
+    let tarmac_keep = 1.0 - smoothstep01((d_tarmac - 0.20) / 0.35);
+    let non_tarmac_mask = 1.0 - smoothstep01((d_non_tarmac - 0.15) / 0.35);
+    w_road * (1.0 - non_tarmac_mask * (1.0 - tarmac_keep))
+}
+
+fn apply_gravel_fringe_vc(vc: &mut [u8; 4], d_road_m: f32) {
+    let w_gravel = gravel_fringe_material1_weight(d_road_m);
+    if w_gravel <= 0.0 {
+        return;
+    }
+    let keep = 1.0 - w_gravel;
+    let scale = |c: u8| (f32::from(c) * keep).round().clamp(0.0, 255.0) as u8;
+    // UE5 FColor layout is [B, G, R, A]: keep R=255 (pinned Material1
+    // gravel/dirt) and taper non-Material1 channels toward 0 across 0.15..0.85 m.
+    vc[0] = scale(vc[0]);
+    vc[1] = scale(vc[1]);
+    vc[3] = scale(vc[3]);
+}
+
+fn select_service_park_tile_top4(
+    args: &ServiceParkTileBakeArgs<'_>,
+    splat_tiles: &[wrcg_formats::terrain_extract::PwsSplatTile],
+) -> [u8; 4] {
+    let spt = args.spt;
+    let raw_top4 = select_tile_top4_layers(
+        args.bounds_m,
+        splat_tiles,
+        &spt.valid_layer_ids,
+        spt.roadside_layer_id,
+        spt.layer_zero_id,
+        args.touches_road,
+    );
+    if args.road_blend_slot.is_some() {
+        promote_pws_tarmac_layer_into_top3(raw_top4, args.bounds_m, splat_tiles, spt)
+    } else if args.touches_road {
+        prioritize_road_corridor_top4_layers(
+            raw_top4,
+            args.bounds_m,
+            splat_tiles,
+            args.road_tris,
+            spt.layer_zero_id,
+        )
+    } else {
+        raw_top4
+    }
 }
 
 fn bake_service_park_terrain_tile_material(
@@ -10262,15 +13515,12 @@ fn bake_service_park_terrain_tile_material(
 ) -> Result<ServiceParkTileBakeOut> {
     let input = ctx.input;
     let spt = args.spt;
-    let top4 = select_tile_top4_layers(
-        args.bounds_m,
-        &input.terrain.splat_tiles,
-        &spt.valid_layer_ids,
-        spt.roadside_layer_id,
-        spt.layer_zero_id,
-        args.touches_road,
-    );
-    let (sec0_vc, shoulder_vc) = compute_service_park_tile_vertex_colors(args, input, top4);
+    let top4 = select_service_park_tile_top4(args, &input.terrain.splat_tiles);
+    let ServiceParkTileVertexColors {
+        sec0_vc,
+        shoulder_vc,
+        sec0_wall_apron,
+    } = compute_service_park_tile_vertex_colors(args, input, top4);
 
     let dim = if args.touches_road {
         SERVICE_PARK_ROAD_DETAIL_DIM
@@ -10357,14 +13607,16 @@ fn bake_service_park_terrain_tile_material(
         },
         sec0_vc,
         shoulder_vc,
+        sec0_wall_apron,
+        has_road_blend: args.road_blend_slot.is_some(),
     })
 }
 
 fn bake_service_park_tile_for_ctx(
     tile: &TerrainTile,
     bounds_m: [f32; 3],
-    clipped_sec0_shoulder: &[crate::road_bake::Section1RoadTri],
-    clipped_sec1: &[crate::road_bake::Section1RoadTri],
+    clipped_sec0_shoulder: &[Section1RoadTri],
+    clipped_sec1: &[Section1RoadTri],
     spt: &ServiceParkTerrainSharedAssets,
     ctx: &TerrainTileBakeCtx<'_>,
 ) -> Result<ServiceParkTileBakeOut> {
@@ -10410,13 +13662,53 @@ fn bake_service_park_tile_for_ctx(
             touches_road,
             shoulder_tris: clipped_sec0_shoulder,
             padded_shoulder_tris: &padded_shoulder,
+            clipped_sec1,
+            road_simple_slots: ctx.road_simple_slots,
             road_tris: ctx.road_tris,
+            wall_curb_grid: ctx.wall_curb_grid,
             road_blend_slot,
             is_snow: ctx.is_snow,
             spt,
         },
         ctx,
     )
+}
+
+fn promote_tile_planar_sec1_tris(
+    tile: &TerrainTile,
+    baked: &ServiceParkTileBakeOut,
+    ctx: &TerrainTileBakeCtx<'_>,
+    clipped_sec1: &mut Vec<Section1RoadTri>,
+) -> Option<TerrainTile> {
+    if baked.has_road_blend
+        && let Some(planar_slot) =
+            find_planar_road_simple_slot(ctx.road_simple_slots, RoadSurfaceClass::Tarmac)
+    {
+        let (ft, promoted) = promote_wall_bounded_tarmac_apron_tris(
+            tile,
+            &baked.sec0_wall_apron,
+            planar_slot,
+            ctx.road_scene.planar_uv_tile_m(),
+            ctx.input.shift_m,
+        );
+        clipped_sec1.extend(promoted);
+        ft
+    } else if let Some(gap_mask) = ctx.hairpin_gap_masks.get(&(tile.tile_x, tile.tile_y))
+        && let Some(planar_slot) =
+            find_planar_road_simple_slot(ctx.road_simple_slots, RoadSurfaceClass::GravelOrDirt)
+    {
+        let (ft, promoted) = promote_opposing_hairpin_gap_tris(
+            tile,
+            gap_mask,
+            planar_slot,
+            ctx.road_scene.planar_uv_tile_m(),
+            ctx.input.shift_m,
+        );
+        clipped_sec1.extend(promoted);
+        ft
+    } else {
+        None
+    }
 }
 
 fn cook_single_extracted_terrain_tile(
@@ -10450,7 +13742,7 @@ fn cook_single_extracted_terrain_tile(
     if let Some(overlay) = ctx.world_paving_overlay {
         overlay.rewrite_section1_tris(&mut clipped_sec1);
     }
-    let (mat_ref, tile_uv_bounds, section0_vc, shoulder_vc) = if has_macro {
+    let (mat_ref, tile_uv_bounds, section0_vc, shoulder_vc, filtered_tile) = if has_macro {
         if let Some(spt) = ctx.service_park_terrain {
             let baked = bake_service_park_tile_for_ctx(
                 tile,
@@ -10460,25 +13752,28 @@ fn cook_single_extracted_terrain_tile(
                 spt,
                 ctx,
             )?;
+            let filtered_tile = promote_tile_planar_sec1_tris(tile, &baked, ctx, &mut clipped_sec1);
             (
                 baked.mat_ref,
                 Some((bounds_m, input.shift_m)),
                 Some(baked.sec0_vc),
                 Some(baked.shoulder_vc),
+                filtered_tile,
             )
         } else {
             let mat = bake_terrain_tile_material(tile, &tx_tok, &ty_tok, bounds_m, ctx)?;
-            (mat, Some((bounds_m, input.shift_m)), None, None)
+            (mat, Some((bounds_m, input.shift_m)), None, None, None)
         }
     } else {
-        (ctx.fallback_ref.clone(), None, None, None)
+        (ctx.fallback_ref.clone(), None, None, None, None)
     };
+    let effective_tile = filtered_tile.as_ref().unwrap_or(tile);
     let sm = if !ctx.road_simple_slots.is_empty()
         && let Some(uv_bounds) = tile_uv_bounds
         && (!clipped_sec1.is_empty() || !clipped_sec0_shoulder.is_empty())
     {
         build_two_section_terrain_tile_static_mesh(&TwoSectionTerrainMeshInput {
-            tile,
+            tile: effective_tile,
             origin_cm: origin,
             package_path: &pkg_path,
             object_name: &tile_name,
@@ -10492,7 +13787,7 @@ fn cook_single_extracted_terrain_tile(
         })
     } else {
         build_terrain_tile_static_mesh(
-            tile,
+            effective_tile,
             origin,
             &pkg_path,
             &tile_name,
@@ -10754,8 +14049,9 @@ pub(crate) fn filter_ir_to_active_stage_corridor(
     let near_route = |x: f64, y: f64| -> bool {
         let cx = (x / cell_m).floor() as i32;
         let cy = (y / cell_m).floor() as i32;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
+        let cell_r = (MASKED_SEC0_BERM_HALF_GAP_MAX_M / MASKED_SEC0_BERM_CELL_M).ceil() as i32;
+        for dy in -cell_r..=cell_r {
+            for dx in -cell_r..=cell_r {
                 if let Some(pts) = grid.get(&(cx + dx, cy + dy))
                     && pts
                         .iter()
@@ -11787,7 +15083,9 @@ mod tests {
             road_clearance: None,
             vegetation_asset_uris: None,
             prop_obstacles: &[],
+            inclined_wall_obbs: &[],
             terrain_layers: &[],
+            is_gravel: false,
         };
         extract_vegetation_from_pws(
             &terrain,
@@ -11866,6 +15164,7 @@ mod tests {
             width,
             height,
             dist_m,
+            curb_dist_m: Vec::new(),
             road_z_m: Vec::new(),
             has_road: true,
         };
@@ -11889,7 +15188,9 @@ mod tests {
                 road_clearance: Some(&road_field),
                 vegetation_asset_uris: None,
                 prop_obstacles: &[],
+                inclined_wall_obbs: &[],
                 terrain_layers: &[],
+                is_gravel: false,
             },
             &mut grouped,
             &mut foliage,
@@ -12676,19 +15977,8 @@ mod tests {
         let terrain = ExtractedTerrain {
             level: "EXOTIC_TEST".into(),
             pws_path: "EXOTIC.PWS".into(),
-            origin_xy_m: [0.0, 0.0],
-            height_2m_cell_m: 2.0,
-            height_2m_width: 0,
-            height_2m_height: 0,
-            heights_2m: Vec::new(),
-            positions: Vec::new(),
-            triangles: Vec::new(),
-            tri_layers: Vec::new(),
             mesh_window_m: [0.0, 0.0, 512.0],
-            mesh_cell_m: 2.0,
             decoded_tile_count: 16,
-            macro_color_tiles: Vec::new(),
-            splat_tiles: Vec::new(),
             vegetation_trees: vec![
                 mk_inst(1, 50.0, true),
                 mk_inst(2, 60.0, true),
@@ -12698,7 +15988,7 @@ mod tests {
                 mk_inst(6, 100.0, true),
             ],
             vegetation_ground: vec![mk_inst(7, 110.0, false)],
-            fine_tiles_05m: wrcg_formats::terrain_extract::PwsFineHeightMap::default(),
+            ..empty_test_extracted_terrain("EXOTIC_TEST", Vec::new())
         };
         let veg_types = vec![
             mk_type(1, "MESQUITE_01"),
@@ -12733,7 +16023,9 @@ mod tests {
                 road_clearance: None,
                 vegetation_asset_uris: Some(&asset_uris),
                 prop_obstacles: &[],
+                inclined_wall_obbs: &[],
                 terrain_layers: &[],
+                is_gravel: false,
             },
             &mut grouped,
             &mut foliage,
@@ -12844,6 +16136,7 @@ mod tests {
             road_albedo: 1.0,
             terrain_mean_linear_rgb: None,
             native_pebble_warm_rgb: None,
+            diff_stem_override: None,
         })
         .unwrap();
 
@@ -12898,6 +16191,7 @@ mod tests {
                 terrain_mean_linear_rgb: None,
                 native_pebble_warm_rgb: None,
             },
+            None,
         )
         .unwrap();
         let nrm_tex =
@@ -12970,6 +16264,7 @@ mod tests {
             width: 8,
             height: 8,
             dist_m: vec![2.0; 64],
+            curb_dist_m: Vec::new(),
             road_z_m: vec![0.0; 64],
             has_road: false,
         };
@@ -12988,6 +16283,7 @@ mod tests {
             width: 8,
             height: 8,
             dist_m: vec![1.0; 64],
+            curb_dist_m: Vec::new(),
             road_z_m: vec![0.0; 64],
             has_road: true,
         };
@@ -13042,6 +16338,7 @@ mod tests {
             road_albedo: 1.0,
             terrain_mean_linear_rgb: None,
             native_pebble_warm_rgb: None,
+            diff_stem_override: None,
         })
         .unwrap();
         let parsed =
@@ -13090,6 +16387,7 @@ mod tests {
                 terrain_mean_linear_rgb: None,
                 native_pebble_warm_rgb: None,
             },
+            None,
         )
         .unwrap();
         let nrm_parsed =
@@ -13416,6 +16714,7 @@ mod tests {
             terrain_sampler: None,
             raw_terrain: None,
             road_simple_slots: &[],
+            gravel_section1_tris: &[],
             fallback_mat_pkg: "/Game/Fallback",
             fallback_mat_obj: "MI_Fallback",
         };
@@ -13588,7 +16887,9 @@ mod tests {
                 road_clearance: None,
                 vegetation_asset_uris: None,
                 prop_obstacles: &[boulder],
+                inclined_wall_obbs: &[],
                 terrain_layers: &[],
+                is_gravel: false,
             },
             &mut grouped,
             &mut foliage,
@@ -13766,6 +17067,7 @@ mod tests {
             terrain_sampler: None,
             raw_terrain: None,
             road_simple_slots: &[],
+            gravel_section1_tris: &[],
             fallback_mat_pkg: "/Game/Environments/WrcgSeSS3/Materials/MI_WrcgSeSS3Road",
             fallback_mat_obj: "MI_WrcgSeSS3Road",
         };
@@ -14629,20 +17931,18 @@ mod tests {
         pos: [[f32; 3]; 3],
         uv0: [[f32; 2]; 3],
         outer_weight: [f32; 3],
-    ) -> crate::road_bake::Section1RoadTri {
-        crate::road_bake::Section1RoadTri {
+    ) -> Section1RoadTri {
+        Section1RoadTri {
             pos,
             nrm: [[0.0, 0.0, 1.0]; 3],
             uv0,
             outer_weight,
+            edge_u: uv0.map(|uv| uv[0].clamp(0.0, 1.0).min(1.0 - uv[0].clamp(0.0, 1.0))),
             material_slot: 0,
         }
     }
 
-    fn build_welded_sec1_and_shoulder() -> (
-        [crate::road_bake::Section1RoadTri; 2],
-        [crate::road_bake::Section1RoadTri; 2],
-    ) {
+    fn build_welded_sec1_and_shoulder() -> ([Section1RoadTri; 2], [Section1RoadTri; 2]) {
         let uv_a = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]];
         let uv_b = [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let sec1 = [
@@ -14894,6 +18194,7 @@ mod tests {
             asset_uri: Some("WIN32/VEG/MESQUITE_01.PSI"),
             is_grass: false,
             scale_xy: 1.0,
+            preserve_authored_z: false,
         });
         let seated_m = (seated_cm / 100.0) as f32;
         assert!(
@@ -14911,6 +18212,7 @@ mod tests {
             asset_uri: Some("WIN32/VEG/GREENSHRUB_BIG.PSI"),
             is_grass: false,
             scale_xy: 1.0,
+            preserve_authored_z: false,
         });
         assert!(((shrub_cm / 100.0) - 9.96).abs() < 0.01, "got {shrub_cm}");
     }
@@ -15015,7 +18317,9 @@ mod tests {
                 road_clearance: None,
                 vegetation_asset_uris: Some(&uris),
                 prop_obstacles: &[],
+                inclined_wall_obbs: &[],
                 terrain_layers: &[],
+                is_gravel: false,
             },
             &mut grouped,
             &mut foliage,
@@ -15089,6 +18393,7 @@ mod tests {
             prm_assets: &[],
             cliff_footprints: &[],
             static_curb_tris: &[],
+            static_wall_tris: &[],
             static_tunnel_portal_tris: &[],
             terrain_layers: &[],
             terrain_tiling: 4.0,
@@ -15154,6 +18459,7 @@ mod tests {
                 variant,
                 surface_textures: &surface_textures,
                 terrain_mean_linear_rgb: None,
+                roadside_mean_linear_rgb: None,
             })
             .unwrap()
         };
@@ -15314,6 +18620,7 @@ mod tests {
             variant,
             surface_textures: &surf_tex,
             terrain_mean_linear_rgb: None,
+            roadside_mean_linear_rgb: None,
         })
         .unwrap()
         .expect("gravel RoadSimple slot");
@@ -15613,6 +18920,8 @@ mod tests {
             input: &input,
             road_scene: &road_scene,
             road_tris: &[],
+            wall_curb_grid: None,
+            hairpin_gap_masks: &HashMap::new(),
             service_park_terrain: None,
             tile_resolutions: &tile_resolutions,
             tile_dominant_layers: &tile_dominant_layers,
@@ -16649,18 +19958,8 @@ mod tests {
         let terrain = ExtractedTerrain {
             level: "EE_TEST".into(),
             pws_path: "EE_TEST.PWS".into(),
-            origin_xy_m: [0.0, 0.0],
-            height_2m_cell_m: 2.0,
-            height_2m_width: 0,
-            height_2m_height: 0,
-            heights_2m: Vec::new(),
-            positions: Vec::new(),
-            triangles: Vec::new(),
-            tri_layers: Vec::new(),
             mesh_window_m: [0.0, 0.0, 256.0],
-            mesh_cell_m: 2.0,
             decoded_tile_count: 1,
-            macro_color_tiles: Vec::new(),
             splat_tiles: vec![wrcg_formats::terrain_extract::PwsSplatTile {
                 node: wrcg_formats::terrain_extract::PwsNode {
                     index: 0,
@@ -16675,7 +19974,7 @@ mod tests {
             }],
             vegetation_trees: vec![mk_veg(3, true, 72.0)],
             vegetation_ground: vec![mk_veg(1, false, 64.0), mk_veg(2, false, 68.0)],
-            fine_tiles_05m: wrcg_formats::terrain_extract::PwsFineHeightMap::default(),
+            ..empty_test_extracted_terrain("EE_TEST", Vec::new())
         };
         let layers = [mk_layer(0, "GRASS"), mk_layer(3, "WHEAT_FIELD")];
         let veg_types = [
@@ -16711,7 +20010,9 @@ mod tests {
                 road_clearance: None,
                 vegetation_asset_uris: None,
                 prop_obstacles: &[],
+                inclined_wall_obbs: &[],
                 terrain_layers: &layers,
+                is_gravel: false,
             },
             &mut grouped,
             &mut foliage,
@@ -16742,6 +20043,7 @@ mod tests {
             width,
             height,
             dist_m,
+            curb_dist_m: Vec::new(),
             road_z_m: Vec::new(),
             has_road: true,
         };
@@ -16766,6 +20068,63 @@ mod tests {
     }
 
     #[test]
+    fn dark_concrete_asphalt_keeps_road_blend_while_panzerplatte_and_bright_concrete_skip() {
+        // Dark asphalt tagged PANZERPLATTE (e.g. es_ss1 slot 0 luma 45.5, de B luma 43.5) keeps RoadBlendB.
+        assert!(!should_skip_road_blend_for_tarmac(
+            "DATA:/ROADS/DE_PANZERPLATTE_01.PTX",
+            45.5,
+        ));
+        // Bright/pale PANZERPLATTE concrete slabs (de B01 98.3, B02 83.5) skip RoadBlendB.
+        assert!(should_skip_road_blend_for_tarmac(
+            "DATA:/ROADS/DE_PANZERPLATTE_01.PTX",
+            83.5,
+        ));
+        assert!(should_skip_road_blend_for_tarmac(
+            "DATA:/ROADS/DE_PANZERPLATTE_01.PTX",
+            98.3,
+        ));
+        assert!(should_skip_road_blend_for_tarmac(
+            "data:/roads/rs_concrete_road.ptx",
+            140.0,
+        ));
+        assert!(should_skip_road_blend_for_tarmac(
+            "DATA:/ROADS/TANK_SLAB_02.PTX",
+            140.0,
+        ));
+        // Dark asphalt road textures tagged CONCRETE/SLAB (e.g. es_ss1 luma ~45.5) keep RoadBlendB.
+        assert!(!should_skip_road_blend_for_tarmac(
+            "data:/roads/es_concrete_asphalt.ptx",
+            45.5,
+        ));
+        assert!(!should_skip_road_blend_for_tarmac(
+            "DATA:/ROADS/TANK_SLAB_DARK_02.PTX",
+            45.5,
+        ));
+        assert!(!should_skip_road_blend_for_tarmac(
+            "DATA:/ROADS/RS_ASPHALT_01.PTX",
+            140.0,
+        ));
+        // Interior luma crop ignores bright white outer edge lines on a dark asphalt strip.
+        let mut dark_striped = vec![0u8; 8 * 2 * 4];
+        for y in 0..2usize {
+            for x in 0..8usize {
+                let px = if (2..6).contains(&x) {
+                    [46, 45, 44, 255]
+                } else {
+                    [240, 240, 240, 255]
+                };
+                dark_striped[(y * 8 + x) * 4..][..4].copy_from_slice(&px);
+            }
+        }
+        let interior_luma = compute_road_interior_mean_srgb_luma(&dark_striped, 8, 2);
+        assert!(
+            interior_luma < BRIGHT_CONCRETE_SLAB_MIN_SRGB_LUMA
+                && (interior_luma - 45.12).abs() < 0.2,
+            "interior luma must ignore white edge stripes, got {interior_luma}"
+        );
+    }
+
+    #[test]
     fn road_blend_material4_vc_is_continuous_zero_leak_and_blurs_snow_staircase() {
         let gravel = road_blend_surface_params(RoadSurfaceClass::GravelOrDirt);
         let snow = road_blend_surface_params(RoadSurfaceClass::Snow);
@@ -16777,18 +20136,6 @@ mod tests {
                 && (tarmac.extend_m - 0.45).abs() < 1e-5
                 && tarmac.extend_m < gravel.extend_m
         );
-        assert!(is_concrete_or_panzerplatte_tarmac(
-            "DATA:/ROADS/DE_PANZERPLATTE_01.PTX"
-        ));
-        assert!(is_concrete_or_panzerplatte_tarmac(
-            "data:/roads/rs_concrete_road.ptx"
-        ));
-        assert!(is_concrete_or_panzerplatte_tarmac(
-            "DATA:/ROADS/TANK_SLAB_02.PTX"
-        ));
-        assert!(!is_concrete_or_panzerplatte_tarmac(
-            "DATA:/ROADS/RS_ASPHALT_01.PTX"
-        ));
 
         // Inner edge c1/c7 (t_out = 0.0) must encode strictly A = 255 (100% Material4 road).
         for &(x, y) in &[(12.3f32, 45.6f32), (-88.1, 134.9), (200.0, -17.5)] {
@@ -16929,11 +20276,12 @@ mod tests {
             "expected ~12% bumped cobble tile size, got {tile_m}"
         );
         let span = tile_m * 2.0;
-        let mut sec1 = [crate::road_bake::Section1RoadTri {
+        let mut sec1 = [Section1RoadTri {
             pos: [[0.0, 0.0, 1.0], [span, 0.0, 1.0], [0.0, span, 1.0]],
             nrm: [[0.0, 0.0, 1.0]; 3],
             uv0: [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]],
             outer_weight: [0.0; 3],
+            edge_u: [0.5; 3],
             material_slot: 0,
         }];
         let mut grid = HashMap::new();
@@ -17081,6 +20429,12 @@ mod tests {
             Vec3::new(-1.0, -1.0, 0.0),
             Vec3::new(1.0, 1.0, 0.3),
         ));
+        assert!(is_static_sidewalk_or_gutter_prop(
+            "WrcgProp_01183_ROUNDABOUT_2",
+            "DATA:/PROPS/ROUNDABOUT_2.PSI",
+            Vec3::new(-2.0, -2.0, 0.0),
+            Vec3::new(2.0, 2.0, 0.25),
+        ));
         assert_eq!(SERVICE_PARK_LAYER_MAX_DIM, 2048);
         let gravel_layer = PlmTerrainLayer {
             index: 0,
@@ -17148,11 +20502,12 @@ mod tests {
 
     #[test]
     fn road_blend_slot_activates_only_on_tarmac_and_never_leaks_world_pave_to_gravel() {
-        let mk_tri = |slot: u16| crate::road_bake::Section1RoadTri {
+        let mk_tri = |slot: u16| Section1RoadTri {
             pos: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             nrm: [[0.0, 0.0, 1.0]; 3],
             uv0: [[0.0; 2]; 3],
             outer_weight: [0.0; 3],
+            edge_u: [0.5; 3],
             material_slot: slot,
         };
         let tarmac_slots = [mk_test_road_slot(RoadSurfaceClass::Tarmac, true)];
@@ -17172,16 +20527,21 @@ mod tests {
         // tiles must never inherit slot 1's `Material4`, while cobble plaza tiles still do.
         assert!(select_tile_road_blend_slot(&[], &pt06_slots, false).is_none());
         assert!(select_tile_road_blend_slot(&[mk_tri(0)], &pt06_slots, false).is_none());
-        // Concrete / Panzerplatte tarmac slabs must never emit or select Material4 road blend.
-        let mut panzer_slot = mk_test_road_slot(RoadSurfaceClass::Tarmac, true);
-        panzer_slot.diffuse_uri_key = "data:/roads/de_panzerplatte_01.ptx".to_string();
-        let mut concrete_slot = mk_test_road_slot(RoadSurfaceClass::Tarmac, true);
-        concrete_slot.diffuse_uri_key = "data:/roads/rs_concrete_01.ptx".to_string();
-        let mut slab_slot = mk_test_road_slot(RoadSurfaceClass::Tarmac, true);
-        slab_slot.diffuse_uri_key = "data:/roads/tank_slab.ptx".to_string();
-        assert!(select_tile_road_blend_slot(&[mk_tri(0)], &[panzer_slot], false).is_none());
-        assert!(select_tile_road_blend_slot(&[mk_tri(0)], &[concrete_slot], false).is_none());
-        assert!(select_tile_road_blend_slot(&[mk_tri(0)], &[slab_slot], false).is_none());
+        // `emit_single_road_simple_slot` is the single source of truth for URI+luma gating of
+        // `road_blend_layer`; `select_tile_road_blend_slot` honors `road_blend_layer.is_some()`.
+        let mut skipped_panzer = mk_test_road_slot(RoadSurfaceClass::Tarmac, false);
+        skipped_panzer.diffuse_uri_key = "data:/roads/de_panzerplatte_01.ptx".to_string();
+        let mut skipped_bright_concrete = mk_test_road_slot(RoadSurfaceClass::Tarmac, false);
+        skipped_bright_concrete.diffuse_uri_key = "data:/roads/rs_concrete_01.ptx".to_string();
+        let mut dark_concrete_asphalt = mk_test_road_slot(RoadSurfaceClass::Tarmac, true);
+        dark_concrete_asphalt.diffuse_uri_key = "data:/roads/es_concrete_01.ptx".to_string();
+        assert!(select_tile_road_blend_slot(&[mk_tri(0)], &[skipped_panzer], false).is_none());
+        assert!(
+            select_tile_road_blend_slot(&[mk_tri(0)], &[skipped_bright_concrete], false).is_none()
+        );
+        assert!(
+            select_tile_road_blend_slot(&[mk_tri(0)], &[dark_concrete_asphalt], false).is_some()
+        );
     }
 
     #[test]
@@ -17206,7 +20566,7 @@ mod tests {
                     rgba[i + 3] = 255;
                 }
             }
-            apply_organic_road_edge_alpha_mask(&mut rgba, w, h, surface);
+            apply_organic_road_edge_alpha_mask(&mut rgba, w, h, surface, 0, None);
             let band = if surface == RoadSurfaceClass::Snow {
                 MASKED_ROAD_EDGE_BAND_SNOW
             } else {
@@ -17321,22 +20681,25 @@ mod tests {
         ];
         let mut edge_pos = pos.clone();
         edge_pos[4] = [0.6, 2.0, 10.0]; // 0.1 m inside c0
-        let (_, gravel_vis) = seat_visual_section0_for_road_edges(
+        let (sc_masked, masked_vis) = seat_visual_section0_for_road_edges(
             &edge_pos,
             &tris,
             &layers,
             &sec1_gravel,
             &sec1_gravel,
             false,
+            true,
         );
-        let raw_sc1 = RoadShoulderConformer::build(&sec1_gravel)
-            .build_visual_section0_terrain_positions(&edge_pos, &tris, &layers);
-        // Gravel/snow 2.0 m vertices must match raw `sc1` identically (no 2.0 m-only edge lift
-        // creating corner craters relative to 0.5 m adaptive subdivision).
-        for (i, (got, want)) in gravel_vis.iter().zip(raw_sc1.iter()).enumerate() {
-            assert!(
-                (got[2] - want[2]).abs() < 1e-6,
-                "gravel vertex {i} diverged from uniform sc1: got {} want {}",
+        assert!(sc_masked.is_none());
+        assert!(
+            matches!(masked_vis, std::borrow::Cow::Borrowed(_)),
+            "masked outer-drape stages must skip 2.0 m recess pass with zero potholes"
+        );
+        for (i, (got, want)) in masked_vis.iter().zip(edge_pos.iter()).enumerate() {
+            assert_eq!(
+                got[2].to_bits(),
+                want[2].to_bits(),
+                "masked vertex {i} changed during 2.0 m pass: got {} want {}",
                 got[2],
                 want[2]
             );
@@ -17358,6 +20721,7 @@ mod tests {
             &sec1_tarmac,
             &road_full,
             true,
+            false,
         );
         assert!(sc_tarmac.is_some());
         // Vertex (2,2) sits strictly under the tarmac outer shoulder (not sec1) -> -1.5 cm recess.
@@ -17460,5 +20824,3027 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn post_bake_section0_bulge_depression_clamps_under_masked_sec1_and_matches_tile_borders() {
+        let shift_m = [0.0, 0.0, 0.0];
+        let mk_tile = |tile_x: i32, x_range: [f32; 2]| {
+            let mut positions_cm = Vec::new();
+            let mut normals = Vec::new();
+            let xs = [
+                x_range[0],
+                f32::midpoint(x_range[0], x_range[1]),
+                x_range[1],
+            ];
+            let ys = [0.0f32, 1.0, 2.0];
+            for &y in &ys {
+                for &x in &xs {
+                    // Bulging +25 mm crest at y=1.0, flat z=10.0 elsewhere.
+                    let z = if (y - 1.0).abs() < 1e-4 { 10.025 } else { 10.0 };
+                    positions_cm.push([x * 100.0, -y * 100.0, z * 100.0]);
+                    normals.push([0.0, 0.0, 1.0]);
+                }
+            }
+            // Add a huge +150 mm spike on x_range[0] at y=1.0 only if we test clamping separately.
+            let mut indices = Vec::new();
+            for r in 0..2u32 {
+                for c in 0..2u32 {
+                    let i = r * 3 + c;
+                    indices.extend_from_slice(&[i, i + 1, i + 4, i, i + 4, i + 3]);
+                }
+            }
+            TerrainTile {
+                tile_x,
+                tile_y: 0,
+                positions_cm,
+                normals,
+                indices,
+            }
+        };
+        // Two tiles sharing border at x = 128.0 m.
+        let mut tiles = vec![mk_tile(0, [126.0, 128.0]), mk_tile(1, [128.0, 130.0])];
+        // Add a +120 mm bulge inside masked ribbon on tile 1 to verify max -80 mm bound.
+        tiles[1].positions_cm[4][2] = 10.120 * 100.0;
+        // Add a lower-deck hairpin triangle 5 m below terrain (must NOT depress terrain).
+        // `edge_u` runs 0.0 at x=126.0 -> 0.08 at x=128.0 (translucent fringe on shared border,
+        // capped at -8 mm) -> 0.12 at x=129.0 (opaque interior, capped at -80 mm) -> 0.16 at x=130.0.
+        let masked_tris = vec![
+            Section1RoadTri {
+                pos: [
+                    [126.0, 0.0, 10.003],
+                    [130.0, 0.0, 10.003],
+                    [130.0, 2.0, 10.003],
+                ],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [0.16, 0.0], [0.16, 1.0]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.16, 0.16],
+                material_slot: 0,
+            },
+            Section1RoadTri {
+                pos: [
+                    [126.0, 0.0, 10.003],
+                    [130.0, 2.0, 10.003],
+                    [126.0, 2.0, 10.003],
+                ],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [0.16, 1.0], [0.0, 1.0]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.16, 0.0],
+                material_slot: 0,
+            },
+            Section1RoadTri {
+                pos: [[125.0, -1.0, 5.0], [131.0, -1.0, 5.0], [128.0, 3.0, 5.0]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [0.16, 0.0], [0.08, 1.0]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.16, 0.08],
+                material_slot: 0,
+            },
+        ];
+        let depressed =
+            depress_section0_bulges_under_masked_section1(&mut tiles, &masked_tris, shift_m);
+        assert!(depressed >= 4);
+        // Shared border vertex at (128, 1.0): tile 0 col 2 row 1 (idx 5) == tile 1 col 0 row 1 (idx 3).
+        // Pass A clamps eu=0.08 to s1 - 3 mm (10.000); Pass B floor keeps it >= s1 - 6 mm (9.997).
+        let z_left = tiles[0].positions_cm[5][2] * 0.01;
+        let z_right = tiles[1].positions_cm[3][2] * 0.01;
+        let min_fringe_z = 10.003 - MASKED_SEC0_FRINGE_PASS_B_FLOOR_M;
+        let max_fringe_z = 10.003 - masked_sec0_vertex_margin_m(0.08);
+        assert!(
+            z_left >= min_fringe_z - 1e-5
+                && z_left <= max_fringe_z + 1e-5
+                && z_left.to_bits() == z_right.to_bits(),
+            "shared border in fringe (eu=0.08) must sit in [{min_fringe_z}, {max_fringe_z}] and match across tiles, got {z_left} vs {z_right}"
+        );
+        // Corner (126.0, 0.0) sits at edge_u = 0.0 inside masked_tris[0] (z = 10.003), staying
+        // within [-6 mm, -3 mm] of s1 (zero poke, zero crater).
+        let z_corner = tiles[0].positions_cm[0][2] * 0.01;
+        assert!(
+            z_corner >= min_fringe_z - 1e-5 && z_corner <= max_fringe_z + 1e-5,
+            "corner at edge_u=0.0 must stay in [{min_fringe_z}, {max_fringe_z}], got {z_corner}"
+        );
+        // +120 mm bulge at opaque eu=0.12 clears cleanly under the 0.25 m cap (no residual poke).
+        let z_cleared = tiles[1].positions_cm[4][2] * 0.01;
+        let expected_cleared = 10.003 - masked_sec0_vertex_margin_m(0.12);
+        assert!(
+            (z_cleared - expected_cleared).abs() < 1e-4,
+            "expected opaque eu=0.12 +120 mm bulge to seat at {expected_cleared}, got {z_cleared}"
+        );
+        // Recomputed normals on modified vertices remain unit +Z upward.
+        assert!(tiles[0].normals[5][2] > 0.99);
+    }
+
+    #[test]
+    fn tarmac_shoulder_vc_clamps_to_full_road_near_wall_and_feathers_in_open() {
+        let wall_tris = vec![([10.0, -5.0, 9.5], [11.0, -5.0, 9.5], [11.0, 15.0, 14.0])];
+        let grid = WallCurbProximityGrid::build(&wall_tris);
+        let tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![[0.0, 0.0, 1000.0]],
+            normals: vec![[0.0, 0.0, 1.0]],
+            indices: Vec::new(),
+        };
+        let shoulder = [Section1RoadTri {
+            // v0 = near wall (x=9.5, d=0.5 m), v1 = open (x=2.0, d=8.0 m), v2 = inner (t_out=0.0)
+            pos: [[9.5, 5.0, 10.0], [2.0, 5.0, 10.0], [5.0, 5.0, 10.0]],
+            nrm: [[0.0, 0.0, 1.0]; 3],
+            uv0: [[1.0, 0.0], [0.0, 0.0], [0.2, 0.0]],
+            outer_weight: [1.0, 1.0, 0.0],
+            edge_u: [0.0, 0.0, 0.2],
+            material_slot: 0,
+        }];
+        let spt = ServiceParkTerrainSharedAssets {
+            layers: BTreeMap::new(),
+            valid_layer_ids: vec![0],
+            roadside_layer_id: 0,
+            roadside_mean_linear_rgb: None,
+            roadside_is_olive: false,
+            layer_zero_id: None,
+            macro_var_mask: ("/Game/Test/Mask".into(), "Mask".into()),
+            tarmac_layer_ids: [false; 128],
+            surface_class: RoadSurfaceClass::Tarmac,
+        };
+        let terrain = empty_test_extracted_terrain("IT", Vec::new());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!("acr_builder_wall_vc_{}", std::process::id()));
+        let wrcg_fs = WrcgFs::new(tmp.clone(), tmp.clone());
+        let donors = DonorClonerPool::open(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let input = test_planar_road_cook_input(&pool, &wrcg_fs, &terrain, &tmp, &donors);
+        let bp = road_blend_surface_params(RoadSurfaceClass::Tarmac);
+        let ServiceParkTileVertexColors { shoulder_vc, .. } =
+            compute_service_park_tile_vertex_colors(
+                &ServiceParkTileBakeArgs {
+                    tile: &tile,
+                    tx_tok: "P0",
+                    ty_tok: "P0",
+                    bounds_m: [0.0, 0.0, 128.0],
+                    touches_road: true,
+                    shoulder_tris: &shoulder,
+                    padded_shoulder_tris: &[],
+                    clipped_sec1: &[],
+                    road_simple_slots: &[],
+                    road_tris: &[],
+                    wall_curb_grid: Some(&grid),
+                    road_blend_slot: Some((TerrainPbrLayerSpec::default(), bp)),
+                    is_snow: false,
+                    spt: &spt,
+                },
+                &input,
+                [0, 0, 0, 0],
+            );
+        // `encode_service_park_terrain_vc_bgra_with_macro` packs slot 3 (`w_road`) into BGRA[3].
+        assert_eq!(
+            shoulder_vc[0][0][3], 255,
+            "wall-bounded tarmac shoulder vertex must clamp w_road = 1.0"
+        );
+        assert!(
+            shoulder_vc[0][1][3] < 100,
+            "open tarmac shoulder vertex must stay feathered (~0.18), got {}",
+            shoulder_vc[0][1][3]
+        );
+    }
+
+    #[test]
+    fn inclined_retaining_wall_exempts_pws_ground_veg_and_preserves_authored_z() {
+        let inclined_wall = PropObstacleObb {
+            center_xy_m: [260.0, 260.0],
+            axis_x_xy: [1.0, 0.0],
+            axis_y_xy: [0.0, 1.0],
+            // WALL_05_INCLINED_MIDDLE_2_IT.PSI: span = 6.16 m < PWS_CLIFF_MIN_SPAN_M (8.0 m).
+            half_extents_m: [1.50, 3.08],
+            min_z_m: 356.78,
+            max_z_m: 362.22,
+            is_building: false,
+        };
+        let house = PropObstacleObb {
+            center_xy_m: [280.0, 260.0],
+            axis_x_xy: [1.0, 0.0],
+            axis_y_xy: [0.0, 1.0],
+            half_extents_m: [3.0, 3.0],
+            min_z_m: 356.0,
+            max_z_m: 364.0,
+            is_building: true,
+        };
+        let obstacles = [inclined_wall, house];
+        let inclined_only = [inclined_wall];
+        let grid = PwsPropObstacleGrid::build_with_inclined_walls(&obstacles, &inclined_only);
+        assert!(
+            !grid.blocks_ground_veg(260.0, 260.0, 356.63),
+            "WALL_05_INCLINED_MIDDLE_2_IT.PSI (span=6.16 m) must not block wall-face ground veg"
+        );
+        assert!(
+            grid.blocks_ground_veg(280.0, 260.0, 358.0),
+            "buildings (is_building = true) must continue blocking ground veg"
+        );
+        // End-to-end check: wall-face AZALEA survives and keeps authored z_m = 356.63 instead of
+        // snapping to the flat terrain surface at z = 358.50.
+        let terrain = ExtractedTerrain {
+            vegetation_ground: vec![PwsVegetationInstance {
+                type_index: 18,
+                x_m: 260.0,
+                y_m: 260.0,
+                z_m: 356.63,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                is_section_d_tree: false,
+            }],
+            ..empty_test_extracted_terrain("IT", Vec::new())
+        };
+        let veg_types = [PlmVegetationType {
+            index: 18,
+            name: "AZALEA".into(),
+            min_scale: 0.8,
+            max_scale: 1.2,
+        }];
+        let mut uris = BTreeMap::new();
+        uris.insert(
+            18u8,
+            "WIN32/GRAPH/VEG/BUSH/NICOTIANAGLAUCA_BUSH1.PSI".into(),
+        );
+        let pos = [
+            [250.0, 250.0, 358.5],
+            [270.0, 250.0, 358.5],
+            [270.0, 270.0, 358.5],
+            [250.0, 270.0, 358.5],
+        ];
+        let sampler = TerrainSurfaceSampler::build(&pos, &[[0, 1, 2], [0, 2, 3]], &[0, 0]);
+        let z_filter = VegetationZFilter::from_stage(Some(&terrain), None, &[]);
+        let (mut grouped, mut foliage) = (BTreeMap::new(), Vec::new());
+        extract_vegetation_from_pws(
+            &terrain,
+            &veg_types,
+            [0.0, 0.0, 0.0],
+            &z_filter,
+            &PwsGrassPlacement {
+                region: FoliageRegion::Mediterranean,
+                surface_sampler: Some(&sampler),
+                road_clearance: None,
+                vegetation_asset_uris: Some(&uris),
+                prop_obstacles: &[inclined_wall, house],
+                inclined_wall_obbs: &[inclined_wall],
+                terrain_layers: &[],
+                is_gravel: false,
+            },
+            &mut grouped,
+            &mut foliage,
+        );
+        assert_eq!(
+            foliage.len(),
+            1,
+            "wall-face AZALEA must survive: {foliage:?}"
+        );
+        let got_z_m = foliage[0].position_cm[2] * 0.01;
+        assert!(
+            (got_z_m - 356.63).abs() < 1e-3,
+            "wall-face AZALEA must keep authored z_m=356.63, got {got_z_m:.3}"
+        );
+    }
+
+    #[test]
+    fn depress_section0_pass_b_clears_concave_all_in_and_mixed_out_in_without_lowering_shoulder() {
+        let shift_m = [0.0, 0.0, 0.0];
+        let sample_z = |tile: &TerrainTile, x: f32, y: f32| {
+            let [p0, p1, p2] = [0, 1, 2].map(|i| {
+                let p = tile.positions_cm[i];
+                [p[0] * 0.01, -p[1] * 0.01, p[2] * 0.01]
+            });
+            let w = s0_tri_barycentric(p0, p1, p2, x, y).unwrap();
+            w[0] * p0[2] + w[1] * p1[2] + w[2] * p2[2]
+        };
+        // Case 1: ALL_IN_BELOW_S1_CONCAVE — all 3 Sec0 verts sit at 10.000 m, slightly below the
+        // edges of a concave Sec1 fold (edge verts 10.005 m, interior valley midpoint at 9.985 m).
+        let mut concave_tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![
+                [0.0, 0.0, 1000.0],
+                [200.0, 0.0, 1000.0],
+                [100.0, -200.0, 1000.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            indices: vec![0, 1, 2],
+        };
+        let concave_s1 = vec![
+            Section1RoadTri {
+                pos: [[0.0, 0.0, 10.005], [1.0, 0.8, 9.985], [2.0, 0.0, 10.005]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.10, 0.0], [0.10, 0.5], [0.10, 1.0]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.10, 0.10, 0.10],
+                material_slot: 0,
+            },
+            Section1RoadTri {
+                pos: [[0.0, 0.0, 10.005], [2.0, 0.0, 10.005], [1.0, 2.0, 10.005]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.10, 0.0], [0.10, 1.0], [0.10, 0.5]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.10, 0.10, 0.10],
+                material_slot: 0,
+            },
+        ];
+        depress_section0_bulges_under_masked_section1(
+            std::slice::from_mut(&mut concave_tile),
+            &concave_s1,
+            shift_m,
+        );
+        let z_s0_mid = sample_z(&concave_tile, 1.0, 0.8);
+        assert!(
+            z_s0_mid <= 9.985 - MASKED_SEC0_TRI_TRIGGER_CLEAR_M + 1e-4,
+            "ALL_IN concave valley must clear s1 by >= 4 mm, got {z_s0_mid:.4}"
+        );
+
+        // Case 2: MIXED_OUT_AND_IN — v0 is OUT (high shoulder at 10.04 m), v1/v2 are IN beneath s1.
+        let mut mixed_tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![
+                [0.0, 0.0, 1004.0],
+                [200.0, 0.0, 1000.0],
+                [200.0, -200.0, 1000.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            indices: vec![0, 1, 2],
+        };
+        // Extend c.y to 3.5 so v2 (2.0, 2.0) truly lies inside mixed_s1 while v0 (0.0, 0.0) stays OUT.
+        let mixed_s1 = vec![Section1RoadTri {
+            pos: [[0.8, -0.5, 10.003], [2.5, -0.5, 10.003], [2.5, 3.5, 10.003]],
+            nrm: [[0.0, 0.0, 1.0]; 3],
+            uv0: [[0.06, 0.0], [0.12, 0.0], [0.12, 1.0]],
+            outer_weight: [0.0; 3],
+            edge_u: [0.06, 0.12, 0.12],
+            material_slot: 0,
+        }];
+        depress_section0_bulges_under_masked_section1(
+            std::slice::from_mut(&mut mixed_tile),
+            &mixed_s1,
+            shift_m,
+        );
+        assert!(
+            (mixed_tile.positions_cm[0][2] * 0.01 - 10.04).abs() < 1e-5,
+            "OUT shoulder vert must stay untouched when sum_w_in >= 0.15, got {}",
+            mixed_tile.positions_cm[0][2] * 0.01
+        );
+        // Sample at s1's opaque centroid (1.933, 0.5) inside s0 (eu = 0.100 >= 0.092).
+        let z_edge_sample = sample_z(&mixed_tile, 1.933, 0.5);
+        assert!(
+            z_edge_sample <= 10.003 - MASKED_SEC0_TRI_TRIGGER_CLEAR_M + 1e-3,
+            "MIXED_OUT_AND_IN opaque interior sample must clear s1, got {z_edge_sample:.4}"
+        );
+    }
+
+    #[test]
+    fn depress_section0_pass_c_flattens_opposing_hairpin_berm_and_keeps_open_hillside() {
+        let shift_m = [0.0, 0.0, 0.0];
+        let mut tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![
+                // v0: +0.08 m berm trapped midway between opposing edges at x=10.0 and x=11.0
+                [1050.0, -500.0, 1008.0],
+                // v1: open hillside outside single outer edge at x=8.0 (must stay untouched!)
+                [800.0, -500.0, 1008.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 2],
+            indices: Vec::new(),
+        };
+        let masked_tris = vec![
+            // Left hairpin leg outer edge along x = 10.0, z = 10.00
+            Section1RoadTri {
+                pos: [[10.0, 0.0, 10.00], [10.0, 10.0, 10.00], [8.5, 5.0, 10.00]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [0.0, 1.0], [0.12, 0.5]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.0, 0.12],
+                material_slot: 0,
+            },
+            // Right hairpin leg outer edge along x = 11.0, z = 10.00
+            Section1RoadTri {
+                pos: [[11.0, 0.0, 10.00], [12.5, 5.0, 10.00], [11.0, 10.0, 10.00]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [0.12, 0.5], [0.0, 1.0]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.12, 0.0],
+                material_slot: 0,
+            },
+        ];
+        depress_section0_bulges_under_masked_section1(
+            std::slice::from_mut(&mut tile),
+            &masked_tris,
+            shift_m,
+        );
+        let z_berm = tile.positions_cm[0][2] * 0.01;
+        let z_hill = tile.positions_cm[1][2] * 0.01;
+        assert!(
+            (z_berm - 10.00).abs() < 1e-4,
+            "narrow hairpin berm must flatten to linear bridge 10.00 m, got {z_berm:.4}"
+        );
+        assert!(
+            (z_hill - 10.08).abs() < 1e-4,
+            "open hillside outside single edge must stay untouched at 10.08 m, got {z_hill:.4}"
+        );
+    }
+
+    #[test]
+    fn inclined_wall_shrub_pushes_outward_toward_road_without_encroaching_on_tarmac() {
+        let obb = PropObstacleObb {
+            center_xy_m: [10.0, 10.0],
+            axis_x_xy: [1.0, 0.0],
+            axis_y_xy: [0.0, 1.0],
+            half_extents_m: [1.0, 4.0],
+            min_z_m: 8.0,
+            max_z_m: 14.0,
+            is_building: false,
+        };
+        // Open clearance: shifts full +0.48 m toward the road (+X) and boosts scale by 1.25x (cap 1.25).
+        let (pushed, sc) = resolve_inclined_wall_shrub_push(
+            [10.0, 10.0],
+            10.0,
+            &obb,
+            Some([15.0, 10.0]),
+            None,
+            0.9,
+        );
+        assert!((pushed[0] - 10.48).abs() < 1e-4 && (pushed[1] - 10.0).abs() < 1e-4);
+        assert!((sc - 1.125).abs() < 1e-4);
+        let (_, sc_capped) = resolve_inclined_wall_shrub_push(
+            [10.0, 10.0],
+            10.0,
+            &obb,
+            Some([15.0, 10.0]),
+            None,
+            1.15,
+        );
+        assert!((sc_capped - 1.25).abs() < 1e-4);
+
+        // Tight road clearance (0.25 m cells): x=10.00 -> 0.65 m, x=10.25 -> 0.40 m (< 0.45 m).
+        let (w, h) = (80usize, 80usize);
+        let mut dist_m = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let wx = x as f32 * 0.25;
+                dist_m[y * w + x] = (10.65 - wx).max(0.0);
+            }
+        }
+        let field = RoadClearanceField {
+            origin_m: [0.0, 0.0],
+            cell_m: 0.25,
+            width: w,
+            height: h,
+            dist_m,
+            curb_dist_m: Vec::new(),
+            road_z_m: Vec::new(),
+            has_road: true,
+        };
+        let (clamped_xy, _) = resolve_inclined_wall_shrub_push(
+            [10.0, 10.0],
+            10.0,
+            &obb,
+            Some([15.0, 10.0]),
+            Some(&field),
+            1.0,
+        );
+        assert!(
+            field.sample_dist_3d_m(clamped_xy[0], clamped_xy[1], 10.0) >= 0.449,
+            "pushed shrub must never encroach < 0.45 m onto tarmac, got x={}",
+            clamped_xy[0]
+        );
+        assert!(
+            clamped_xy[0] > 10.15 && clamped_xy[0] < 10.26,
+            "expected partial clamp before x=10.25 cell boundary, got {}",
+            clamped_xy[0]
+        );
+    }
+
+    #[test]
+    fn tarmac_wall_apron_clamps_raw_tarmac_splat_sec0_vertices_to_full_road() {
+        let wall_tris = vec![([12.0, -5.0, 9.5], [13.0, -5.0, 9.5], [13.0, 15.0, 14.0])];
+        let grid = WallCurbProximityGrid::build(&wall_tris);
+        let road_tris = vec![([7.0, 0.0, 10.0], [9.0, 0.0, 10.0], [9.0, 10.0, 10.0])];
+        // v0 at x=10.5 is 1.5 m from wall (<= 2.40 m) and 1.5 m from road (<= 3.0 m) on pure Tarmac.
+        // v1 at x=10.5, y=20.0 is far from wall (open).
+        let tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![[1050.0, -500.0, 1000.0], [1050.0, -2000.0, 1000.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 2],
+            indices: Vec::new(),
+        };
+        let mut tarmac_ids = [false; 128];
+        tarmac_ids[13] = true;
+        let spt = ServiceParkTerrainSharedAssets {
+            layers: BTreeMap::new(),
+            valid_layer_ids: vec![1, 13],
+            roadside_layer_id: 1,
+            roadside_mean_linear_rgb: None,
+            roadside_is_olive: false,
+            layer_zero_id: None,
+            macro_var_mask: ("/Game/Test/Mask".into(), "Mask".into()),
+            tarmac_layer_ids: tarmac_ids,
+            surface_class: RoadSurfaceClass::Tarmac,
+        };
+        let terrain = ExtractedTerrain {
+            splat_tiles: vec![wrcg_formats::terrain_extract::PwsSplatTile {
+                node: wrcg_formats::terrain_extract::PwsNode {
+                    index: 0,
+                    level: 5,
+                    x0_m: 0.0,
+                    y0_m: 0.0,
+                    size_m: 64.0,
+                    offset: 0,
+                    compressed_size: 1,
+                },
+                splat: vec![[13u8, 13u8, 255u8]; 68 * 68],
+            }],
+            ..empty_test_extracted_terrain("IT", Vec::new())
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!("acr_builder_apron_vc_{}", std::process::id()));
+        let wrcg_fs = WrcgFs::new(tmp.clone(), tmp.clone());
+        let donors = DonorClonerPool::open(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let input = test_planar_road_cook_input(&pool, &wrcg_fs, &terrain, &tmp, &donors);
+        let bp = road_blend_surface_params(RoadSurfaceClass::Tarmac);
+        let ServiceParkTileVertexColors {
+            sec0_vc,
+            sec0_wall_apron,
+            ..
+        } = compute_service_park_tile_vertex_colors(
+            &ServiceParkTileBakeArgs {
+                tile: &tile,
+                tx_tok: "P0",
+                ty_tok: "P0",
+                bounds_m: [0.0, 0.0, 128.0],
+                touches_road: true,
+                shoulder_tris: &[],
+                padded_shoulder_tris: &[],
+                clipped_sec1: &[],
+                road_simple_slots: &[],
+                road_tris: &road_tris,
+                wall_curb_grid: Some(&grid),
+                road_blend_slot: Some((TerrainPbrLayerSpec::default(), bp)),
+                is_snow: false,
+                spt: &spt,
+            },
+            &input,
+            [1, 13, 0, 0],
+        );
+        assert_eq!(
+            sec0_vc[0][3], 255,
+            "raw tarmac splat apron within 2.40 m of wall must clamp w_road = 1.0"
+        );
+        assert!(sec0_wall_apron[0]);
+        assert!(!sec0_wall_apron[1]);
+        assert_eq!(
+            sec0_vc[1][3], 0,
+            "open tarmac vertex far from wall and road (> 0.45 m) must remain w_road = 0.0"
+        );
+    }
+
+    #[test]
+    fn finalize_masked_section1_redrapes_outer_edge_after_section0_depression() {
+        let shift_m = [0.0, 0.0, 0.0];
+        // Build a 4x4 grid (x=0..3, y=0..3) with a +0.06 m ridge/berm along x=1.5..2.0
+        // flanked by two opposing road outer edges at x=1.0 and x=2.5 (reproducing pt_02 crevice).
+        let mut positions_cm = Vec::new();
+        let mut normals = Vec::new();
+        let xs = [0.0f32, 1.0, 1.75, 2.5, 4.0];
+        let ys = [0.0f32, 2.0, 4.0];
+        for &y in &ys {
+            for &x in &xs {
+                let z = if (x - 1.75).abs() < 1e-3 {
+                    10.060
+                } else {
+                    10.000
+                };
+                positions_cm.push([x * 100.0, -y * 100.0, z * 100.0]);
+                normals.push([0.0, 0.0, 1.0]);
+            }
+        }
+        let mut indices = Vec::new();
+        for r in 0..2u32 {
+            for c in 0..4u32 {
+                let i = r * 5 + c;
+                indices.extend_from_slice(&[i, i + 1, i + 6, i, i + 6, i + 5]);
+            }
+        }
+        let mut tiles = vec![TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm,
+            normals,
+            indices,
+        }];
+        let mut scene = RoadBakeScene::for_masked_seating_test(
+            RoadSurfaceClass::GravelOrDirt,
+            vec![
+                // Left leg outer edge at x=1.0 (eu=0.0), inland edge at x=0.0 (eu=0.14)
+                Section1RoadTri {
+                    pos: [[0.0, 0.0, 10.00], [1.0, 0.0, 10.00], [1.0, 4.0, 10.00]],
+                    nrm: [[0.0, 0.0, 1.0]; 3],
+                    uv0: [[0.14, 0.0], [0.0, 0.0], [0.0, 1.0]],
+                    outer_weight: [0.0; 3],
+                    edge_u: [0.14, 0.0, 0.0],
+                    material_slot: 0,
+                },
+                Section1RoadTri {
+                    pos: [[0.0, 0.0, 10.00], [1.0, 4.0, 10.00], [0.0, 4.0, 10.00]],
+                    nrm: [[0.0, 0.0, 1.0]; 3],
+                    uv0: [[0.14, 0.0], [0.0, 1.0], [0.14, 1.0]],
+                    outer_weight: [0.0; 3],
+                    edge_u: [0.14, 0.0, 0.14],
+                    material_slot: 0,
+                },
+                // Right leg outer edge at x=2.5 (eu=0.0), inland edge at x=4.0 (eu=0.14)
+                Section1RoadTri {
+                    pos: [[2.5, 0.0, 10.00], [4.0, 0.0, 10.00], [4.0, 4.0, 10.00]],
+                    nrm: [[0.0, 0.0, 1.0]; 3],
+                    uv0: [[0.0, 0.0], [0.14, 0.0], [0.14, 1.0]],
+                    outer_weight: [0.0; 3],
+                    edge_u: [0.0, 0.14, 0.14],
+                    material_slot: 0,
+                },
+                Section1RoadTri {
+                    pos: [[2.5, 0.0, 10.00], [4.0, 4.0, 10.00], [2.5, 4.0, 10.00]],
+                    nrm: [[0.0, 0.0, 1.0]; 3],
+                    uv0: [[0.0, 0.0], [0.14, 1.0], [0.0, 1.0]],
+                    outer_weight: [0.0; 3],
+                    edge_u: [0.0, 0.14, 0.0],
+                    material_slot: 0,
+                },
+            ],
+        );
+        // Move left c0 vertex (x=1.0, y=2.0) initially over the +0.06 m ridge slope (so Step 1
+        // lifts c0 to ~10.03+ m before Pass C flattens x=1.75 down to 10.00 m).
+        let (final_sampler, _) =
+            finalize_masked_section1_and_section0_seating(&mut scene, &mut tiles, shift_m);
+        let c0_checks = scene.masked_section1_tris();
+        let mut checked = 0usize;
+        for tri in &c0_checks {
+            for k in 0..3 {
+                if tri.edge_u[k] <= 0.001 {
+                    let p = tri.pos[k];
+                    let z_s0 = final_sampler
+                        .sample_z_and_normal(p[0], p[1])
+                        .expect("s0 sample")
+                        .0;
+                    let gap = p[2] - z_s0;
+                    assert!(
+                        (0.0..=0.0035).contains(&gap),
+                        "Section 1 c0 at ({:.2},{:.2}) must sit within +3.5 mm of depressed Section 0, got gap {:.4} m",
+                        p[0],
+                        p[1],
+                        gap
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 4);
+    }
+
+    fn road_edge_clip_eu_per_row(rgba: &[u8], w: u32, h: u32) -> Vec<f32> {
+        let mut clips = Vec::with_capacity((h * 2) as usize);
+        for y in 0..h {
+            let mut left_eu = 0.0f32;
+            for x in 0..(w / 2) {
+                if rgba[((y * w + x) * 4 + 3) as usize] >= 85 {
+                    left_eu = (x as f32 + 0.5) / w as f32;
+                    break;
+                }
+            }
+            let mut right_eu = 0.0f32;
+            for dx in 0..(w / 2) {
+                let x = w - 1 - dx;
+                if rgba[((y * w + x) * 4 + 3) as usize] >= 85 {
+                    right_eu = 1.0 - (x as f32 + 0.5) / w as f32;
+                    break;
+                }
+            }
+            clips.push(left_eu);
+            clips.push(right_eu);
+        }
+        clips
+    }
+
+    fn min_v_slice_std(series: &[f32], win: usize) -> f32 {
+        let n = series.len();
+        let mut min_std = f32::INFINITY;
+        for start in 0..n {
+            let mut sum = 0.0f32;
+            let mut sum2 = 0.0f32;
+            for k in 0..win {
+                let v = series[(start + k) % n];
+                sum += v;
+                sum2 += v * v;
+            }
+            let mean = sum / win as f32;
+            min_std = min_std.min((sum2 / win as f32 - mean * mean).max(0.0).sqrt());
+        }
+        min_std
+    }
+
+    #[test]
+    fn organic_road_edge_alpha_mask_tight_slots_differ_and_no_flat_v_plateau() {
+        let (w, h) = (512u32, 512u32);
+        let mk_strip = || {
+            vec![180u8; (w * h * 4) as usize]
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| if i % 4 == 3 { 255 } else { v })
+                .collect::<Vec<u8>>()
+        };
+        let shoulder = [0.12f32, 0.10, 0.07];
+        let mut strips = Vec::new();
+        for slot_idx in 0..4usize {
+            let mut buf = mk_strip();
+            apply_organic_road_edge_alpha_mask(
+                &mut buf,
+                w,
+                h,
+                RoadSurfaceClass::GravelOrDirt,
+                slot_idx,
+                Some(shoulder),
+            );
+            strips.push(buf);
+        }
+        let alphas0: Vec<u8> = strips[0].iter().skip(3).step_by(4).copied().collect();
+        let alphas1: Vec<u8> = strips[1].iter().skip(3).step_by(4).copied().collect();
+        assert_ne!(
+            alphas0, alphas1,
+            "distinct slot_idx values must yield distinct cutout silhouettes"
+        );
+        let win = (h as usize * 4) / 10;
+        for (slot_idx, rgba) in strips.iter().enumerate() {
+            let clips = road_edge_clip_eu_per_row(rgba, w, h);
+            let mut sorted = clips.clone();
+            sorted.sort_by(f32::total_cmp);
+            let p50 = sorted[sorted.len() / 2];
+            let max_eu = *sorted.last().unwrap();
+            assert!(
+                (0.015..=0.045).contains(&p50),
+                "slot {slot_idx} p50 clip eu={p50:.4} outside [0.015, 0.045]"
+            );
+            assert!(
+                max_eu <= 0.070,
+                "slot {slot_idx} max clip eu={max_eu:.4} exceeds 0.070"
+            );
+            let left_series: Vec<f32> = clips.iter().step_by(2).copied().collect();
+            let right_series: Vec<f32> = clips.iter().skip(1).step_by(2).copied().collect();
+            let min_std =
+                min_v_slice_std(&left_series, win).min(min_v_slice_std(&right_series, win));
+            assert!(
+                min_std >= 0.008,
+                "slot {slot_idx} min 40% V-slice std={min_std:.5} indicates flat plateau"
+            );
+        }
+        // Gravel outer RGB feather softens pixels toward shoulder inside u < 0.085, while interior stays 180.
+        let outer_px = &strips[0][(10 * w as usize + 6) * 4..][..4];
+        let inner_px = &strips[0][(10 * w as usize + (w as usize / 2)) * 4..][..4];
+        assert!(outer_px[0] < 180 && outer_px[2] < outer_px[0]);
+        assert_eq!(&inner_px[..3], &[180, 180, 180]);
+        // Snow RGB stays untouched by shoulder feather.
+        let mut snow = mk_strip();
+        apply_organic_road_edge_alpha_mask(
+            &mut snow,
+            w,
+            h,
+            RoadSurfaceClass::Snow,
+            0,
+            Some(shoulder),
+        );
+        let snow_outer = &snow[(10 * w as usize + 6) * 4..][..4];
+        assert_eq!(&snow_outer[..3], &[180, 180, 180]);
+    }
+
+    #[test]
+    fn wall_bounded_tarmac_apron_promotion_moves_only_full_apron_tris_to_planar_slot() {
+        let tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            // 4 verts: v0, v1, v2 are apron (true); v3 is outside wall (false).
+            positions_cm: vec![
+                [1000.0, -2000.0, 500.0],
+                [1200.0, -2000.0, 500.0],
+                [1000.0, -2400.0, 500.0],
+                [1400.0, -2400.0, 500.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            // tri 0 = (0,1,2) -> 3/3 apron (promote); tri 1 = (1,3,2) -> 2/3 apron (keep in Sec0).
+            indices: vec![0, 1, 2, 1, 3, 2],
+        };
+        let apron = [true, true, true, false];
+        let tile_uv = [4.0f32, 5.0f32];
+        let (filtered, promoted) =
+            promote_wall_bounded_tarmac_apron_tris(&tile, &apron, 2, tile_uv, [0.0, 0.0, 0.0]);
+        let filtered = filtered.expect("must return filtered Section 0 tile");
+        assert_eq!(filtered.indices, vec![1, 3, 2]);
+        assert_eq!(filtered.positions_cm.len(), tile.positions_cm.len());
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].material_slot, 2);
+        assert_eq!(promoted[0].edge_u, [0.5; 3]);
+        assert!((promoted[0].uv0[0][0] - 10.0 / 4.0).abs() < 1e-5);
+        assert!((promoted[0].uv0[0][1] - 20.0 / 5.0).abs() < 1e-5);
+        assert!((promoted[0].uv0[1][0] - 12.0 / 4.0).abs() < 1e-5);
+        assert!((promoted[0].uv0[2][1] - 24.0 / 5.0).abs() < 1e-5);
+
+        let (none_filtered, none_promoted) = promote_wall_bounded_tarmac_apron_tris(
+            &tile,
+            &[true, false, true, false],
+            2,
+            tile_uv,
+            [0.0; 3],
+        );
+        assert!(none_filtered.is_none());
+        assert!(none_promoted.is_empty());
+    }
+
+    #[test]
+    fn non_tarmac_top4_ordering_promotes_road_corridor_gravel_out_of_material4() {
+        // Build a 128x128 tile where layer 11 (`Gravel_2`) dominates within 12 m of the road
+        // (y in [0, 12]), while layer 5 (`FarGrass`) dominates the rest of the tile so raw top4
+        // places 11 in slot 3 (`Material4`).
+        let mut splat = vec![[5u8, 5u8, 255u8]; PWS_SPLAT_DIM * PWS_SPLAT_DIM];
+        for sy in 0..PWS_SPLAT_DIM {
+            // Note PWS row inversion: ty = 1 - (sy - 2) / 63, so small wy -> large sy.
+            if sy >= 54 {
+                for sx in 0..PWS_SPLAT_DIM {
+                    splat[sy * PWS_SPLAT_DIM + sx] = [11u8, 11u8, 255u8];
+                }
+            }
+        }
+        let splat_tiles = vec![wrcg_formats::terrain_extract::PwsSplatTile {
+            node: wrcg_formats::terrain_extract::PwsNode {
+                index: 0,
+                level: 5,
+                x0_m: 0.0,
+                y0_m: 0.0,
+                size_m: 128.0,
+                offset: 0,
+                compressed_size: 1,
+            },
+            splat,
+        }];
+        let road_tris = vec![([0.0, 2.0, 0.0], [128.0, 2.0, 0.0], [128.0, 6.0, 0.0])];
+        let ordered = prioritize_road_corridor_top4_layers(
+            [1, 5, 7, 11],
+            [0.0, 0.0, 128.0],
+            &splat_tiles,
+            &road_tris,
+            None,
+        );
+        assert_eq!(ordered[0], 1, "slot 0 (roadside_layer_id) stays pinned");
+        assert_eq!(
+            ordered[1], 5,
+            "slot 1 (Material2, dominant off-road layer) must stay pinned to prevent ee_08 seams: {ordered:?}"
+        );
+        assert_eq!(
+            ordered[2], 11,
+            "roadside Gravel_2 (11) must swap from Material4 into Material3: {ordered:?}"
+        );
+        assert_eq!(
+            ordered[3], 7,
+            "displaced Material3 layer moves into Material4: {ordered:?}"
+        );
+    }
+
+    #[test]
+    fn post_redrape_pass_b_clears_convex_ridge_without_hovering_c0() {
+        let shift_m = [0.0, 0.0, 0.0];
+        // Section 0 forms a 2x2 quad grid over x=[0, 2, 4], y=[0, 2, 4] with an interior ridge
+        // vertex at (2, 2) (eu = 0.030 >= 0.025) poking +10 mm above a flat +3 mm re-draped
+        // Section 1 band, keeping the outer c0 edge at x=0.0 flush at +3.0 mm.
+        let mut positions_cm = Vec::new();
+        let mut normals = Vec::new();
+        let xs = [0.0f32, 2.0, 4.0];
+        let ys = [0.0f32, 2.0, 4.0];
+        for &y in &ys {
+            for &x in &xs {
+                let z = if (x - 2.0).abs() < 1e-3 && (y - 2.0).abs() < 1e-3 {
+                    10.013
+                } else {
+                    10.000
+                };
+                positions_cm.push([x * 100.0, -y * 100.0, z * 100.0]);
+                normals.push([0.0, 0.0, 1.0]);
+            }
+        }
+        let mut indices = Vec::new();
+        for r in 0..2u32 {
+            for c in 0..2u32 {
+                let i = r * 3 + c;
+                indices.extend_from_slice(&[i, i + 1, i + 4, i, i + 4, i + 3]);
+            }
+        }
+        let mut tiles = vec![TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm,
+            normals,
+            indices,
+        }];
+        let redraped_tris = vec![
+            Section1RoadTri {
+                pos: [[0.0, 0.0, 10.003], [4.0, 0.0, 10.003], [4.0, 4.0, 10.003]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [0.24, 0.0], [0.24, 1.0]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.24, 0.24],
+                material_slot: 0,
+            },
+            Section1RoadTri {
+                pos: [[0.0, 0.0, 10.003], [4.0, 4.0, 10.003], [0.0, 4.0, 10.003]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [0.24, 1.0], [0.0, 1.0]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.24, 0.0],
+                material_slot: 0,
+            },
+        ];
+        let moved = depress_section0_ridges_after_redrape(&mut tiles, &redraped_tris, shift_m);
+        assert!(moved >= 1);
+        let z_ridge = tiles[0].positions_cm[4][2] * 0.01;
+        assert!(
+            (9.999..10.0005).contains(&z_ridge),
+            "convex ridge poking above opaque eu>=0.092 Section 1 must drop to ~9.9995 m, got {z_ridge:.4}"
+        );
+        for c0_idx in [0usize, 3, 6] {
+            let z_c0 = tiles[0].positions_cm[c0_idx][2] * 0.01;
+            let gap = 10.003 - z_c0;
+            assert!(
+                (0.0029..=0.0031).contains(&gap),
+                "c0 vertex {c0_idx} must stay flush at +3.0 mm without hovering cliff, got gap {gap:.4} m"
+            );
+        }
+    }
+
+    #[test]
+    fn post_redrape_pass_b_never_depresses_out_verts_or_reopens_c0_hover() {
+        let shift_m = [0.0, 0.0, 0.0];
+        // Grid spans x=[-1.0, 0.0, 1.0, 3.0], y=[0.0, 2.0, 4.0].
+        // Road covers x=[0.0, 3.0] with c0 at x=0.0 (edge_u=0.0) and interior x=3.0 (edge_u=0.09).
+        // x=-1.0 is strictly OUT outside c0 (elevated slightly at 10.020 m so a straddling
+        // triangle chord slices above Section 1 at 10.003 m).
+        // Interior IN vertex at (1.0, 2.0) (edge_u=0.12) pokes +60 mm (10.063 m) -> must cap at
+        // 45 mm drop (10.018 m), while all OUT verts at x=-1.0 move 0.0 mm and c0 stays +3.0 mm.
+        let xs = [-1.0f32, 0.0, 1.0, 3.0];
+        let ys = [0.0f32, 2.0, 4.0];
+        let mut positions_cm = Vec::new();
+        let mut normals = Vec::new();
+        for &y in &ys {
+            for &x in &xs {
+                let z = if x < -0.5 {
+                    10.020
+                } else if (x - 1.0).abs() < 1e-3 && (y - 2.0).abs() < 1e-3 {
+                    10.063
+                } else {
+                    10.000
+                };
+                positions_cm.push([x * 100.0, -y * 100.0, z * 100.0]);
+                normals.push([0.0, 0.0, 1.0]);
+            }
+        }
+        let mut indices = Vec::new();
+        for r in 0..2u32 {
+            for c in 0..3u32 {
+                let i = r * 4 + c;
+                indices.extend_from_slice(&[i, i + 1, i + 5, i, i + 5, i + 4]);
+            }
+        }
+        let mut tiles = vec![TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm,
+            normals,
+            indices,
+        }];
+        let redraped_tris = vec![
+            Section1RoadTri {
+                pos: [[0.0, 0.0, 10.003], [3.0, 0.0, 10.003], [3.0, 4.0, 10.003]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [0.36, 0.0], [0.36, 1.0]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.36, 0.36],
+                material_slot: 0,
+            },
+            Section1RoadTri {
+                pos: [[0.0, 0.0, 10.003], [3.0, 4.0, 10.003], [0.0, 4.0, 10.003]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [0.36, 1.0], [0.0, 1.0]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.36, 0.0],
+                material_slot: 0,
+            },
+        ];
+        let moved = depress_section0_ridges_after_redrape(&mut tiles, &redraped_tris, shift_m);
+        assert!(moved >= 1);
+        for out_idx in [0usize, 4, 8] {
+            let z_out = tiles[0].positions_cm[out_idx][2] * 0.01;
+            assert!(
+                (z_out - 10.020).abs() < 1e-6,
+                "OUT vertex {out_idx} outside c0 must move 0.0 mm, got {z_out:.5}"
+            );
+        }
+        for c0_idx in [1usize, 5, 9] {
+            let z_c0 = tiles[0].positions_cm[c0_idx][2] * 0.01;
+            let gap = 10.003 - z_c0;
+            assert!(
+                gap <= 0.0035,
+                "c0 vertex {c0_idx} must stay within +3.5 mm, got gap {gap:.5} m"
+            );
+        }
+        let z_in = tiles[0].positions_cm[6][2] * 0.01;
+        assert!(
+            (9.999..=10.0005).contains(&z_in),
+            "IN interior +60 mm poke must clear under 80 mm post-redrape cap, got z={z_in:.5}"
+        );
+    }
+
+    fn test_service_park_shared_assets(
+        surface_class: RoadSurfaceClass,
+        layer_zero_id: Option<u8>,
+    ) -> ServiceParkTerrainSharedAssets {
+        ServiceParkTerrainSharedAssets {
+            layers: BTreeMap::new(),
+            valid_layer_ids: vec![1, 2, 3],
+            roadside_layer_id: 1,
+            roadside_mean_linear_rgb: None,
+            roadside_is_olive: false,
+            layer_zero_id,
+            macro_var_mask: ("/Game/Test/Mask".into(), "Mask".into()),
+            tarmac_layer_ids: [false; 128],
+            surface_class,
+        }
+    }
+
+    #[test]
+    fn gravel_fringe_suppresses_non_material1_channels_only_on_gravel_non_blend() {
+        let road_tris = vec![
+            ([0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 10.0, 0.0]),
+            ([0.0, 0.0, 0.0], [20.0, 10.0, 0.0], [0.0, 10.0, 0.0]),
+        ];
+        // Distances above y=10.0: 0.0 m, 0.15 m, 0.50 m, 0.85 m, 1.50 m.
+        let tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![
+                [1000.0, -900.0, 0.0],
+                [1000.0, -1015.0, 0.0],
+                [1000.0, -1050.0, 0.0],
+                [1000.0, -1085.0, 0.0],
+                [1000.0, -1150.0, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 5],
+            indices: Vec::new(),
+        };
+        let terrain = ExtractedTerrain {
+            splat_tiles: vec![test_uniform_splat_tile(128.0 / 2.0, [2u8, 3u8, 160u8])],
+            ..empty_test_extracted_terrain("PT", Vec::new())
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let tmp =
+            std::env::temp_dir().join(format!("acr_builder_gravel_fringe_{}", std::process::id()));
+        let wrcg_fs = WrcgFs::new(tmp.clone(), tmp.clone());
+        let donors = DonorClonerPool::open(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let input = test_planar_road_cook_input(&pool, &wrcg_fs, &terrain, &tmp, &donors);
+        let run_case = |surface_class: RoadSurfaceClass, is_snow: bool| {
+            let spt = test_service_park_shared_assets(surface_class, None);
+            compute_service_park_tile_vertex_colors(
+                &ServiceParkTileBakeArgs {
+                    tile: &tile,
+                    tx_tok: "P0",
+                    ty_tok: "P0",
+                    bounds_m: [0.0, 0.0, 128.0],
+                    touches_road: true,
+                    shoulder_tris: &[],
+                    padded_shoulder_tris: &[],
+                    clipped_sec1: &[],
+                    road_simple_slots: &[],
+                    road_tris: &road_tris,
+                    wall_curb_grid: None,
+                    road_blend_slot: None,
+                    is_snow,
+                    spt: &spt,
+                },
+                &input,
+                [1, 2, 3, 4],
+            )
+            .sec0_vc
+        };
+        let gravel_vc = run_case(RoadSurfaceClass::GravelOrDirt, false);
+        // BGRA layout: [B, G, R, A].
+        assert_eq!(gravel_vc[0], [0, 0, 255, 0], "inside road must be pure M1");
+        assert_eq!(
+            gravel_vc[1],
+            [0, 0, 255, 0],
+            "d_road=0.15 m must remain pure M1"
+        );
+        let far = gravel_vc[4];
+        assert!(
+            far[1] > 100 && far[0] > 50,
+            "far vertex must keep grass/B weights: {far:?}"
+        );
+        assert_eq!(gravel_vc[3], far, "d_road=0.85 m must be untouched");
+        assert_eq!(gravel_vc[2][2], 255, "mid fringe keeps R=255");
+        assert!(
+            gravel_vc[2][1] > 0 && gravel_vc[2][1] < far[1],
+            "d_road=0.50 m must smoothly taper G: {:?} vs {far:?}",
+            gravel_vc[2]
+        );
+        // Snow and Tarmac (even without road_blend_slot) must remain untouched at d_road=0.0 m.
+        assert_eq!(
+            run_case(RoadSurfaceClass::Snow, true)[0],
+            far,
+            "snow must not apply gravel fringe"
+        );
+        assert_eq!(
+            run_case(RoadSurfaceClass::Tarmac, false)[0],
+            far,
+            "tarmac must not apply gravel fringe"
+        );
+    }
+
+    fn test_uniform_splat_tile(
+        size_m: f32,
+        pixel: [u8; 3],
+    ) -> wrcg_formats::terrain_extract::PwsSplatTile {
+        wrcg_formats::terrain_extract::PwsSplatTile {
+            node: wrcg_formats::terrain_extract::PwsNode {
+                index: 0,
+                level: 5,
+                x0_m: 0.0,
+                y0_m: 0.0,
+                size_m,
+                offset: 0,
+                compressed_size: 1,
+            },
+            splat: vec![pixel; PWS_SPLAT_DIM * PWS_SPLAT_DIM],
+        }
+    }
+
+    #[test]
+    fn tarmac_wall_apron_promotes_vertex_inside_road_tris_with_non_tarmac_splat() {
+        let wall_tris = vec![([12.0, -5.0, 9.5], [13.0, -5.0, 9.5], [13.0, 15.0, 14.0])];
+        let grid = WallCurbProximityGrid::build(&wall_tris);
+        // Road triangle spans x=[8.0, 11.5], y=[0.0, 10.0], containing v0=(10.5, 5.0) strictly inside
+        // (d_road_m == 0.0) while d_shoulder_m > 1e-3 and raw .PWS base is non-tarmac (layer 2).
+        let road_tris = vec![([8.0, 0.0, 10.0], [11.5, 0.0, 10.0], [11.5, 10.0, 10.0])];
+        let tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![[1050.0, -500.0, 1000.0], [1050.0, -2000.0, 1000.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 2],
+            indices: Vec::new(),
+        };
+        let mut tarmac_ids = [false; 128];
+        tarmac_ids[13] = true;
+        let spt = ServiceParkTerrainSharedAssets {
+            layers: BTreeMap::new(),
+            valid_layer_ids: vec![1, 2, 13],
+            roadside_layer_id: 1,
+            roadside_mean_linear_rgb: None,
+            roadside_is_olive: false,
+            layer_zero_id: None,
+            macro_var_mask: ("/Game/Test/Mask".into(), "Mask".into()),
+            tarmac_layer_ids: tarmac_ids,
+            surface_class: RoadSurfaceClass::Tarmac,
+        };
+        let terrain = ExtractedTerrain {
+            splat_tiles: vec![wrcg_formats::terrain_extract::PwsSplatTile {
+                node: wrcg_formats::terrain_extract::PwsNode {
+                    index: 0,
+                    level: 5,
+                    x0_m: 0.0,
+                    y0_m: 0.0,
+                    size_m: 64.0,
+                    offset: 0,
+                    compressed_size: 1,
+                },
+                splat: vec![[2u8, 2u8, 255u8]; PWS_SPLAT_DIM * PWS_SPLAT_DIM],
+            }],
+            ..empty_test_extracted_terrain("IT", Vec::new())
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "acr_builder_apron_inside_road_{}",
+            std::process::id()
+        ));
+        let wrcg_fs = WrcgFs::new(tmp.clone(), tmp.clone());
+        let donors = DonorClonerPool::open(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let input = test_planar_road_cook_input(&pool, &wrcg_fs, &terrain, &tmp, &donors);
+        let bp = road_blend_surface_params(RoadSurfaceClass::Tarmac);
+        let ServiceParkTileVertexColors {
+            sec0_vc,
+            sec0_wall_apron,
+            ..
+        } = compute_service_park_tile_vertex_colors(
+            &ServiceParkTileBakeArgs {
+                tile: &tile,
+                tx_tok: "P0",
+                ty_tok: "P0",
+                bounds_m: [0.0, 0.0, 128.0],
+                touches_road: true,
+                shoulder_tris: &[],
+                padded_shoulder_tris: &[],
+                clipped_sec1: &[],
+                road_simple_slots: &[],
+                road_tris: &road_tris,
+                wall_curb_grid: Some(&grid),
+                road_blend_slot: Some((TerrainPbrLayerSpec::default(), bp)),
+                is_snow: false,
+                spt: &spt,
+            },
+            &input,
+            [1, 2, 13, 0],
+        );
+        assert!(
+            sec0_wall_apron[0],
+            "vertex inside road_tris near retaining wall must be promoted even with non-tarmac .PWS"
+        );
+        assert_eq!(sec0_vc[0][3], 255);
+        assert!(!sec0_wall_apron[1]);
+        assert_eq!(sec0_vc[1][3], 0);
+    }
+
+    #[test]
+    fn tarmac_tile_top4_preserves_pws_asphalt_layer_when_road_blend_reserves_slot3() {
+        // 128x128 tile where Lyr0 (grass) is pinned roadside, Lyr2 (mulch) and Lyr1 (moss)
+        // dominate, and Lyr3 (grey asphalt) occupies a ~5% plaza (ranked 4th, evicted by slot 3).
+        let mut splat = vec![[2u8, 2u8, 255u8]; PWS_SPLAT_DIM * PWS_SPLAT_DIM];
+        for sy in 2..PWS_SPLAT_DIM - 2 {
+            for sx in 2..PWS_SPLAT_DIM - 2 {
+                if sy < 30 {
+                    splat[sy * PWS_SPLAT_DIM + sx] = [1u8, 1u8, 255u8];
+                } else if sy >= 60 && sx < 26 {
+                    splat[sy * PWS_SPLAT_DIM + sx] = [3u8, 3u8, 255u8];
+                }
+            }
+        }
+        let splat_tiles = vec![wrcg_formats::terrain_extract::PwsSplatTile {
+            node: wrcg_formats::terrain_extract::PwsNode {
+                index: 0,
+                level: 5,
+                x0_m: 0.0,
+                y0_m: 0.0,
+                size_m: 128.0,
+                offset: 0,
+                compressed_size: 1,
+            },
+            splat,
+        }];
+        let mut tarmac_ids = [false; 128];
+        tarmac_ids[3] = true;
+        let spt = ServiceParkTerrainSharedAssets {
+            layers: BTreeMap::new(),
+            valid_layer_ids: vec![0, 1, 2, 3],
+            roadside_layer_id: 0,
+            roadside_mean_linear_rgb: None,
+            roadside_is_olive: false,
+            layer_zero_id: None,
+            macro_var_mask: ("/Game/Test/Mask".into(), "Mask".into()),
+            tarmac_layer_ids: tarmac_ids,
+            surface_class: RoadSurfaceClass::Tarmac,
+        };
+        let bp = road_blend_surface_params(RoadSurfaceClass::Tarmac);
+        let tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            // v0 lies on pure road edge (d_road = 0 -> w_road = 1.0); v1 lies outside (> 0.45 m).
+            positions_cm: vec![[500.0, -500.0, 1000.0], [5000.0, -5000.0, 1000.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 2],
+            indices: Vec::new(),
+        };
+        let road_tris = vec![([4.0, 0.0, 10.0], [6.0, 0.0, 10.0], [6.0, 10.0, 10.0])];
+        let args = ServiceParkTileBakeArgs {
+            tile: &tile,
+            tx_tok: "P0",
+            ty_tok: "P6",
+            bounds_m: [0.0, 0.0, 128.0],
+            touches_road: true,
+            shoulder_tris: &[],
+            padded_shoulder_tris: &[],
+            clipped_sec1: &[],
+            road_simple_slots: &[],
+            road_tris: &road_tris,
+            wall_curb_grid: None,
+            road_blend_slot: Some((TerrainPbrLayerSpec::default(), bp)),
+            is_snow: false,
+            spt: &spt,
+        };
+        let top4 = select_service_park_tile_top4(&args, &splat_tiles);
+        assert_eq!(top4[0], 0);
+        assert_eq!(top4[1], 2, "higher-weight mulch stays in slot 1");
+        assert_eq!(top4[2], 3, "PWS asphalt Lyr3 must be promoted into slot 2");
+        assert_eq!(
+            top4[3], 1,
+            "lowest-weight non-tarmac Lyr1 moves into evicted slot 3"
+        );
+
+        // When no PWS tarmac layer is present on a tile, leave raw top4 untouched.
+        let mulch_only = vec![wrcg_formats::terrain_extract::PwsSplatTile {
+            node: splat_tiles[0].node,
+            splat: vec![[2u8, 2u8, 255u8]; PWS_SPLAT_DIM * PWS_SPLAT_DIM],
+        }];
+        let untouched = select_service_park_tile_top4(&args, &mulch_only);
+        assert_eq!(untouched[..3], [0, 2, 1]);
+
+        // Verify w_road = 1.0 (is_apron near retaining wall) preserves B=255 (when top4[2] is
+        // tarmac) and G=255 (when top4[1] is tarmac) so interpolation to a pure Lyr3 vertex never
+        // leaks weight onto Lyr0 green grass.
+        let wall_tris = vec![([6.0, 0.0, 9.5], [7.0, 0.0, 9.5], [7.0, 10.0, 14.0])];
+        let wall_grid = WallCurbProximityGrid::build(&wall_tris);
+        let apron_args = ServiceParkTileBakeArgs {
+            wall_curb_grid: Some(&wall_grid),
+            ..args
+        };
+        let terrain_b = ExtractedTerrain {
+            splat_tiles,
+            ..empty_test_extracted_terrain("JP", Vec::new())
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "acr_builder_jp_asphalt_halo_{}",
+            std::process::id()
+        ));
+        let wrcg_fs = WrcgFs::new(tmp.clone(), tmp.clone());
+        let donors = DonorClonerPool::open(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let input = test_planar_road_cook_input(&pool, &wrcg_fs, &terrain_b, &tmp, &donors);
+        let vc_b = compute_service_park_tile_vertex_colors(&apron_args, &input, [0, 2, 3, 1]);
+        assert!(vc_b.sec0_wall_apron[0]);
+        assert_eq!(vc_b.sec0_vc[0], [255, 0, 255, 255]);
+        let vc_g = compute_service_park_tile_vertex_colors(&apron_args, &input, [0, 3, 2, 1]);
+        assert_eq!(vc_g.sec0_vc[0], [0, 255, 255, 255]);
+    }
+
+    fn opposing_hairpin_gap_fixture() -> (Vec<[f32; 3]>, u32, u32, Vec<Section1RoadTri>) {
+        // 5-row strip between opposing hairpin legs at x=10 and x=11:
+        // row k has (in legA at x=9.5, gap at x=10.5, in legB at x=11.5).
+        let mut positions_cm = Vec::new();
+        for row in 0..5 {
+            let y = -(row as f32 * 200.0);
+            positions_cm.push([950.0, y, 1000.0]);
+            positions_cm.push([1050.0, y, 1000.0]);
+            positions_cm.push([1150.0, y, 1000.0]);
+        }
+        let outside_a = positions_cm.len() as u32;
+        positions_cm.push([700.0, -200.0, 1000.0]);
+        let outside_b = positions_cm.len() as u32;
+        positions_cm.push([700.0, -400.0, 1000.0]);
+        let masked_tris = vec![
+            Section1RoadTri {
+                pos: [[10.0, -1.0, 10.00], [10.0, 9.0, 10.00], [8.5, 9.0, 10.00]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [0.0, 1.0], [0.12, 1.0]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.0, 0.12],
+                material_slot: 0,
+            },
+            Section1RoadTri {
+                pos: [[10.0, -1.0, 10.00], [8.5, 9.0, 10.00], [8.5, -1.0, 10.00]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [0.12, 1.0], [0.12, 0.0]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.12, 0.12],
+                material_slot: 0,
+            },
+            Section1RoadTri {
+                pos: [[11.0, -1.0, 10.00], [12.5, 9.0, 10.00], [11.0, 9.0, 10.00]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [0.12, 1.0], [0.0, 1.0]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.12, 0.0],
+                material_slot: 0,
+            },
+            Section1RoadTri {
+                pos: [[11.0, -1.0, 10.00], [12.5, -1.0, 10.00], [12.5, 9.0, 10.00]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0, 0.0], [0.12, 0.0], [0.12, 1.0]],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.12, 0.12],
+                material_slot: 0,
+            },
+        ];
+        (positions_cm, outside_a, outside_b, masked_tris)
+    }
+
+    #[test]
+    fn opposing_hairpin_gap_promotion_requires_two_gap_verts_and_six_tris() {
+        let shift_m = [0.0, 0.0, 0.0];
+        let (positions_cm, outside_a, outside_b, masked_tris) = opposing_hairpin_gap_fixture();
+        // Small 4-tri curve tile (mx_02/ee_05 pattern): must NOT promote.
+        let mut small_tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: positions_cm.clone(),
+            normals: vec![[0.0, 0.0, 1.0]; positions_cm.len()],
+            indices: vec![
+                1, 4, 3, // gap, gap, in (2 gap verts)
+                1, 2, 4, // gap, in, gap (2 gap verts)
+                4, 7, 6, // gap, gap, in (2 gap verts)
+                4, 5, 7, // gap, in, gap (2 gap verts)
+                0, 1, 3, // in, gap, in (1 gap vert -> never promote)
+                outside_a, 0, outside_b,
+            ],
+        };
+        let (_dep, small_masks) = depress_section0_bulges_under_masked_section1_with_masks(
+            std::slice::from_mut(&mut small_tile),
+            &masked_tris,
+            shift_m,
+        );
+        let small_mask = &small_masks[0];
+        assert!(!opposing_hairpin_gap_tri_is_promotable(
+            [0, 1, 3],
+            small_mask
+        ));
+        assert!(opposing_hairpin_gap_tri_is_promotable(
+            [1, 4, 3],
+            small_mask
+        ));
+        assert!(!has_promotable_opposing_hairpin_gap_tri(
+            &small_tile,
+            small_mask
+        ));
+        let (small_ft, small_promoted) =
+            promote_opposing_hairpin_gap_tris(&small_tile, small_mask, 2, [4.0, 5.0], shift_m);
+        assert!(small_ft.is_none() && small_promoted.is_empty());
+
+        // Full 6+ promotable-tri hairpin seam (pt_02 / ee_05 / ee_09 pattern): expands 3 vertex-
+        // hops strictly within `in_mask || gap` so `gap_count == 1` and nearby `in_mask` fringe
+        // tris move into opaque planar Section 1 while tris beyond 3 hops and outside tris stay.
+        let mut chain_positions = positions_cm;
+        let h1 = chain_positions.len() as u32;
+        chain_positions.push([900.0, 0.0, 1000.0]);
+        let h2 = chain_positions.len() as u32;
+        chain_positions.push([900.0, -200.0, 1000.0]);
+        let h1_b = chain_positions.len() as u32;
+        chain_positions.push([880.0, -200.0, 1000.0]);
+        let h3 = chain_positions.len() as u32;
+        chain_positions.push([900.0, -400.0, 1000.0]);
+        let h4 = chain_positions.len() as u32;
+        chain_positions.push([900.0, -600.0, 1000.0]);
+        let h5 = chain_positions.len() as u32;
+        chain_positions.push([900.0, -800.0, 1000.0]);
+        let mut tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            normals: vec![[0.0, 0.0, 1.0]; chain_positions.len()],
+            positions_cm: chain_positions,
+            indices: vec![
+                0, 1, 3, // 1 gap vert -> promoted (hop 0 -> 1)
+                1, 4, 3, // core 2 gap verts -> promoted
+                1, 2, 4, // core 2 gap verts -> promoted
+                4, 7, 6, // core 2 gap verts -> promoted
+                4, 5, 7, // core 2 gap verts -> promoted
+                7, 10, 9, // core 2 gap verts -> promoted
+                7, 8, 10, // core 2 gap verts -> promoted
+                0, 3, h1, // in_mask hop 1 -> 2 -> promoted
+                h1, h2, h1_b, // in_mask hop 2 -> 3 -> promoted
+                h2, h3, h4, // in_mask touching hop-3 vert h2 -> promoted
+                h3, h4, h5, // in_mask beyond 3 hops -> stays in Section 0
+                outside_a, 0, outside_b, // outside vertices -> never promoted
+                outside_a, 1, h1, // gap vert paired with outside -> never promoted
+            ],
+        };
+        let (_depressed, masks) = depress_section0_bulges_under_masked_section1_with_masks(
+            std::slice::from_mut(&mut tile),
+            &masked_tris,
+            shift_m,
+        );
+        let mask = &masks[0];
+        assert!(has_promotable_opposing_hairpin_gap_tri(&tile, mask));
+        let (filtered, promoted) =
+            promote_opposing_hairpin_gap_tris(&tile, mask, 2, [4.0, 5.0], shift_m);
+        let filtered = filtered.expect("must return filtered Section 0 tile");
+        assert_eq!(
+            filtered.indices,
+            vec![h3, h4, h5, outside_a, 0, outside_b, outside_a, 1, h1]
+        );
+        assert_eq!(promoted.len(), 10);
+        for tri in &promoted {
+            assert_eq!(tri.material_slot, 2);
+            assert_eq!(tri.edge_u, [0.5; 3]);
+            assert_eq!(tri.outer_weight, [0.0; 3]);
+        }
+        assert!((promoted[0].uv0[0][0] - 9.5 / 4.0).abs() < 1e-5);
+        assert!((promoted[0].uv0[1][0] - 10.5 / 4.0).abs() < 1e-5);
+        assert!((promoted[1].uv0[1][1] - 2.0 / 5.0).abs() < 1e-5);
+    }
+
+    fn notched_hairpin_fixture() -> (TerrainTile, Vec<Section1RoadTri>, [u32; 4], Vec<u32>) {
+        let (mut positions_cm, _outside_a, _outside_b, mut masked_tris) =
+            opposing_hairpin_gap_fixture();
+        // Leg B outer x=12.50 boundary plus perpendicular flange at (12.80, 3.30)-(14.00, 3.30)
+        // forming a ~102 deg concave pocket (dot = -0.21) without hitting -0.70 opposing-gap cutoff.
+        let tri = |pos| Section1RoadTri {
+            pos,
+            nrm: [[0.0, 0.0, 1.0]; 3],
+            uv0: [[0.0, 0.0], [0.0, 1.0], [0.12, 1.0]],
+            outer_weight: [0.0; 3],
+            edge_u: [0.0, 0.0, 0.12],
+            material_slot: 0,
+        };
+        masked_tris.push(tri([
+            [12.5, -1.0, 10.0],
+            [12.5, 9.0, 10.0],
+            [11.5, 9.0, 10.0],
+        ]));
+        masked_tris.push(tri([
+            [12.8, 3.3, 10.0],
+            [14.0, 3.3, 10.0],
+            [14.0, 3.2, 10.0],
+        ]));
+        let mut push = |p| {
+            let idx = positions_cm.len() as u32;
+            positions_cm.push(p);
+            idx
+        };
+        let v_crotch_sealed = push([1265.0, -400.0, 1010.0]); // +10 cm checks no Pass C flatten
+        let v_crotch_pinch2 = push([1265.0, -260.0, 1000.0]); // concave, only 2 tris
+        let v_non_crotch_pinch3 = push([800.0, -400.0, 1000.0]); // non-crotch, 3 tris
+        let v_straight_edge = push([1256.0, -700.0, 1000.0]); // 0.06 m off straight edge
+        let kept_tris = [
+            [2, 5, v_crotch_pinch2],
+            [5, 8, v_crotch_pinch2],
+            [3, 6, v_non_crotch_pinch3],
+            [6, 9, v_non_crotch_pinch3],
+            [3, 9, v_non_crotch_pinch3],
+        ];
+        let indices: Vec<u32> = [
+            [1, 4, 3],
+            [1, 2, 4],
+            [4, 7, 6],
+            [4, 5, 7],
+            [7, 10, 9],
+            [7, 8, 10],
+            [10, 11, 13],
+            [2, 5, v_crotch_sealed],
+            [5, 8, v_crotch_sealed],
+            [8, 11, v_crotch_sealed],
+        ]
+        .into_iter()
+        .chain(kept_tris)
+        .flatten()
+        .collect();
+        let tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            normals: vec![[0.0, 0.0, 1.0]; positions_cm.len()],
+            positions_cm,
+            indices,
+        };
+        (
+            tile,
+            masked_tris,
+            [
+                v_crotch_sealed,
+                v_crotch_pinch2,
+                v_non_crotch_pinch3,
+                v_straight_edge,
+            ],
+            kept_tris.into_iter().flatten().collect(),
+        )
+    }
+
+    #[test]
+    fn opposing_hairpin_gap_promotion_seals_tight_crotch_and_pinched_notch_tris() {
+        let shift_m = [0.0, 0.0, 0.0];
+        let (
+            mut tile,
+            masked_tris,
+            [
+                v_crotch_sealed,
+                v_crotch_pinch2,
+                v_non_crotch_pinch3,
+                v_straight_edge,
+            ],
+            expected_kept,
+        ) = notched_hairpin_fixture();
+        let (_depressed, masks) = depress_section0_bulges_under_masked_section1_with_masks(
+            std::slice::from_mut(&mut tile),
+            &masked_tris,
+            shift_m,
+        );
+        let mask = &masks[0];
+        for v in [v_crotch_sealed, v_crotch_pinch2] {
+            let vi = v as usize;
+            assert!(
+                !mask.sec1_mask[vi]
+                    && !mask.in_opposing_hairpin_gap[vi]
+                    && mask.in_tight_crotch[vi]
+            );
+        }
+        assert!((tile.positions_cm[v_crotch_sealed as usize][2] - 1010.0).abs() < 1e-4);
+        assert!(
+            !mask.sec1_mask[v_non_crotch_pinch3 as usize]
+                && !mask.in_opposing_hairpin_gap[v_non_crotch_pinch3 as usize]
+                && !mask.in_tight_crotch[v_non_crotch_pinch3 as usize]
+        );
+        assert!(!mask.in_tight_crotch[v_straight_edge as usize]);
+        let (filtered, promoted) =
+            promote_opposing_hairpin_gap_tris(&tile, mask, 2, [4.0, 5.0], shift_m);
+        assert_eq!(
+            filtered
+                .expect("must return filtered Section 0 tile")
+                .indices,
+            expected_kept
+        );
+        assert_eq!(promoted.len(), 10);
+
+        let concave = [([0.0, 0.25, 10.0], 0.25), ([0.40, -0.45, 10.0], 0.602)];
+        assert!(is_tight_crotch_vertex(
+            [0.0, 0.0],
+            [0.0, 0.25, 10.0],
+            0.25,
+            &concave
+        ));
+        let straight = [([0.0, 0.25, 10.0], 0.25), ([0.40, 0.25, 10.0], 0.472)];
+        assert!(!is_tight_crotch_vertex(
+            [0.0, 0.0],
+            [0.0, 0.25, 10.0],
+            0.25,
+            &straight
+        ));
+        let close_straight = [([0.0, 0.06, 10.0], 0.06), ([0.50, 0.06, 10.0], 0.504)];
+        assert!(!is_tight_crotch_vertex(
+            [0.0, 0.0],
+            [0.0, 0.06, 10.0],
+            0.06,
+            &close_straight
+        ));
+    }
+
+    #[test]
+    fn pt02_opposing_hairpin_gap_promotes_at_2p64m_without_single_ribbon_spillover() {
+        let shift_m = [0.0, 0.0, 0.0];
+        // v0 = (-0.05, 0.0) in 2.0 m cell (-1, 0):
+        //   p1 = (-0.22, 0.0) -> d1 = 0.17 m, v1 = (-1.0, 0.0).
+        //   p2 = (-0.05 + 2.47 * 0.74, 2.47 * sqrt(1 - 0.74^2)) -> d2 = 2.47 m, sum = 2.64 m, dot = -0.74.
+        // v1 = (-0.05, 10.0) in cell (-1, 5): d1 = 0.17 m, d2 = 2.15 m across cell boundary (cx=-1 -> cx=+1).
+        // v2 = (-3.0, 0.0): single-ribbon outside edge (must never promote).
+        let cos_t = 0.74f32;
+        let sin_t = (1.0f32 - cos_t * cos_t).sqrt();
+        let vx0 = -0.05f32;
+        let p2 = [vx0 + 2.47 * cos_t, 2.47 * sin_t];
+        let tang = [-sin_t, cos_t];
+        let mut tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![
+                [vx0 * 100.0, 0.0, 1005.0],
+                [vx0 * 100.0, -1000.0, 1005.0],
+                [-300.0, 0.0, 1005.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            indices: Vec::new(),
+        };
+        let masked_tris = vec![
+            // Left outer edge at x = -0.22 spanning y = [-2.0, 12.0].
+            Section1RoadTri {
+                pos: [[-0.22, -2.0, 10.0], [-0.22, 12.0, 10.0], [-1.72, 5.0, 10.0]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0; 2]; 3],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.0, 0.12],
+                material_slot: 0,
+            },
+            // Right angled opposing outer edge centered at p2 (dot = -0.74, d1+d2 = 2.64 m).
+            Section1RoadTri {
+                pos: [
+                    [p2[0] - tang[0] * 0.6, p2[1] - tang[1] * 0.6, 10.0],
+                    [p2[0] + tang[0] * 0.6, p2[1] + tang[1] * 0.6, 10.0],
+                    [p2[0] + cos_t * 1.5, p2[1] + sin_t * 1.5, 10.0],
+                ],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0; 2]; 3],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.0, 0.12],
+                material_slot: 0,
+            },
+            // Cross-cell opposing outer edge at x = 2.10 (cx = +1 vs v1's cx = -1).
+            Section1RoadTri {
+                pos: [[2.10, 8.5, 10.0], [3.60, 10.0, 10.0], [2.10, 11.5, 10.0]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0; 2]; 3],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.12, 0.0],
+                material_slot: 0,
+            },
+        ];
+        let (_depressed, masks) = depress_section0_bulges_under_masked_section1_with_masks(
+            std::slice::from_mut(&mut tile),
+            &masked_tris,
+            shift_m,
+        );
+        let mask = &masks[0];
+        assert!(
+            mask.in_opposing_hairpin_gap[0],
+            "pt_02 geometry (d1=0.17, d2=2.47, sum=2.64, dot=-0.74) must promote"
+        );
+        assert!(
+            mask.in_opposing_hairpin_gap[1],
+            "cross-cell opposing edge (cx=-1 to cx=+1, dx=2) must promote"
+        );
+        assert!(
+            !mask.in_opposing_hairpin_gap[2],
+            "single-ribbon outside vertex must have zero spillover"
+        );
+        assert!((tile.positions_cm[0][2] * 0.01 - 10.00).abs() < 1e-4);
+        assert!((tile.positions_cm[2][2] * 0.01 - 10.05).abs() < 1e-5);
+    }
+
+    #[test]
+    fn masked_sec0_clamps_fringe_pokes_protects_flush_and_recesses_worldpave() {
+        let shift_m = [0.0, 0.0, 0.0];
+        // Case A: +240 mm snow poke at eu=0.03 drops cleanly to s1 - [3..6] mm (zero poke, zero
+        // crater), an isolated already-flush region at s1 - 4 mm moves 0.0 mm, OUT neighbor moves
+        // 0.0 mm, and WorldPave interior (eu=0.5) recesses cleanly to s1 - 30 mm.
+        let mut fringe_tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![
+                [0.0, 0.0, 1024.3],
+                [100.0, 0.0, 1002.5],
+                [-100.0, 0.0, 1005.0],
+                [0.0, -100.0, 1002.5],
+                [500.0, 0.0, 1002.0],
+                [1000.0, 0.0, 999.9],
+                [1100.0, 0.0, 999.9],
+                [1000.0, -100.0, 999.9],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 8],
+            indices: vec![0, 1, 3, 2, 0, 3, 5, 6, 7],
+        };
+        let fringe_s1 = vec![
+            Section1RoadTri {
+                pos: [
+                    [-0.2, -0.2, 10.003],
+                    [1.5, -0.2, 10.003],
+                    [0.5, 1.5, 10.003],
+                ],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0; 2]; 3],
+                outer_weight: [0.0; 3],
+                edge_u: [0.02, 0.04, 0.03],
+                material_slot: 0,
+            },
+            Section1RoadTri {
+                pos: [[4.0, -1.0, 10.003], [6.0, -1.0, 10.003], [5.0, 1.0, 10.003]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0; 2]; 3],
+                outer_weight: [0.0; 3],
+                edge_u: [0.5; 3],
+                material_slot: 1,
+            },
+            Section1RoadTri {
+                pos: [
+                    [9.5, -0.5, 10.003],
+                    [11.5, -0.5, 10.003],
+                    [10.5, 1.5, 10.003],
+                ],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0; 2]; 3],
+                outer_weight: [0.0; 3],
+                edge_u: [0.02, 0.04, 0.03],
+                material_slot: 0,
+            },
+        ];
+        depress_section0_bulges_under_masked_section1(
+            std::slice::from_mut(&mut fringe_tile),
+            &fringe_s1,
+            shift_m,
+        );
+        let z_poke = fringe_tile.positions_cm[0][2] * 0.01;
+        assert!(
+            (9.997 - 1e-4..=10.000 + 1e-4).contains(&z_poke),
+            "eu=0.03 +240 mm snow poke must clamp flush to s1 - [3..6] mm, got {z_poke:.4}"
+        );
+        let z_flush = fringe_tile.positions_cm[5][2] * 0.01;
+        assert!(
+            (z_flush - 9.999).abs() < 1e-5,
+            "already-flush vertex (s1 - 4 mm) must move 0.0 mm, got {z_flush:.5}"
+        );
+        let z_out = fringe_tile.positions_cm[2][2] * 0.01;
+        assert!(
+            (z_out - 10.050).abs() < 1e-5,
+            "OUT vertex must never drop with allow_out_drop=false, got {z_out:.5}"
+        );
+        let z_worldpave = fringe_tile.positions_cm[4][2] * 0.01;
+        assert!(
+            (z_worldpave - 9.973).abs() < 1e-4,
+            "WorldPave (eu=0.5) must recess cleanly to s1 - 30 mm (9.973), got {z_worldpave:.4}"
+        );
+    }
+
+    #[test]
+    fn masked_sec0_normalizes_tri_pair_drop_weights() {
+        // Direct check of evaluate_tri_pair_drop weight normalization (no 1/w_in cratering).
+        // At s1=(0.4, 0.4), w_s0 = [0.20, 0.40, 0.40]: old 1/sum_w_in_sq amplified delta=0.012 m by
+        // 5x into a 0.060 m crater; normalized w/sum_w_in keeps req_drop[0] == delta (0.012 m).
+        let s1 = MaskedSec1BaryTri::from_tri(&Section1RoadTri {
+            pos: [[0.2, 0.4, 10.000], [0.4, 0.4, 10.000], [0.2, 0.6, 10.000]],
+            nrm: [[0.0, 0.0, 1.0]; 3],
+            uv0: [[0.0; 2]; 3],
+            outer_weight: [0.0; 3],
+            edge_u: [0.12, 0.12, 0.12],
+            material_slot: 0,
+        })
+        .unwrap();
+        let mut req_drop = [0.0f32; 3];
+        evaluate_tri_pair_drop(
+            [[0.0, 0.0, 10.006], [1.0, 0.0, 10.006], [0.0, 1.0, 10.006]],
+            [true, false, false],
+            &s1,
+            &mut req_drop,
+            [0, 1, 2],
+            MaskedSec0TriClearanceCfg {
+                iters: 1,
+                min_edge_u: MASKED_SEC0_TRI_MIN_EDGE_U,
+                trigger_clear_m: MASKED_SEC0_TRI_TRIGGER_CLEAR_M,
+                target_clear_m: MASKED_SEC0_TRI_TARGET_CLEAR_M,
+                include_s0_verts: false,
+                blame_only_above_plane: false,
+                allow_out_drop: false,
+                max_in_drop_m: MASKED_SEC0_OVERLAP_Z_CAP_M,
+            },
+        );
+        assert!(
+            (req_drop[0] - 0.012).abs() < 1e-4,
+            "normalized weight drop must stay delta=0.012 m (not 5x=0.060 m), got {:.4}",
+            req_drop[0]
+        );
+        assert_eq!(req_drop[1], 0.0);
+        assert_eq!(req_drop[2], 0.0);
+    }
+
+    #[test]
+    fn post_redrape_pass_b_clamps_opaque_and_fringe_snow_pokes_with_floor() {
+        let shift_m = [0.0, 0.0, 0.0];
+        // Both opaque snow poke (+16 mm at eu=0.12) and fringe snow poke (+17 mm at eu=0.06)
+        // clear cleanly post-redrape without pushing eu=0.06 below s1 - 6 mm (9.997 m).
+        let mut snow_tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![
+                [0.0, 0.0, 1000.0],
+                [100.0, 0.0, 1002.0],
+                [200.0, 0.0, 1001.9],
+                [300.0, 0.0, 1000.0],
+                [0.0, -200.0, 1000.0],
+                [100.0, -200.0, 1000.0],
+                [200.0, -200.0, 1000.0],
+                [300.0, -200.0, 1000.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 8],
+            indices: vec![0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6],
+        };
+        let snow_s1 = vec![
+            Section1RoadTri {
+                pos: [[0.0, 0.0, 10.003], [3.0, 0.0, 10.003], [3.0, 2.0, 10.003]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0; 2]; 3],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.18, 0.18],
+                material_slot: 0,
+            },
+            Section1RoadTri {
+                pos: [[0.0, 0.0, 10.003], [3.0, 2.0, 10.003], [0.0, 2.0, 10.003]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0; 2]; 3],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.18, 0.0],
+                material_slot: 0,
+            },
+        ];
+        depress_section0_ridges_after_redrape(
+            std::slice::from_mut(&mut snow_tile),
+            &snow_s1,
+            shift_m,
+        );
+        let z_snow_opaque = snow_tile.positions_cm[2][2] * 0.01;
+        let z_snow_fringe = snow_tile.positions_cm[1][2] * 0.01;
+        assert!(
+            z_snow_opaque <= 10.0005,
+            "opaque eu=0.12 +16 mm snow poke must clear cleanly post-redrape, got {z_snow_opaque:.4}"
+        );
+        assert!(
+            (9.997 - 1e-4..=10.0005).contains(&z_snow_fringe),
+            "fringe eu=0.06 snow poke must clear cleanly without dropping below 9.997 m, got {z_snow_fringe:.4}"
+        );
+    }
+
+    #[test]
+    fn olive_roadside_material1_skips_gravel_fringe_while_warm_material1_keeps_it() {
+        // Genuine green/olive pixels (G - R >= 5) trigger >1.5%, while neutral speckle (G - R = +1..+4)
+        // on warm tan gravel (MX Lyr0_C) stays 0.0%.
+        let mut olive_rgba = vec![0u8; 200 * 4];
+        for (i, px) in olive_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = if i < 9 {
+                [110, 115, 90, 255]
+            } else {
+                [150, 130, 100, 255]
+            };
+        }
+        let mut warm_speckle_rgba = [150u8, 128, 96, 255].repeat(200);
+        for px in warm_speckle_rgba.as_chunks_mut::<4>().0.iter_mut().take(40) {
+            *px = [120, 124, 96, 255];
+        }
+        let olive_frac = compute_rgba_green_over_red_frac(&olive_rgba);
+        let warm_frac = compute_rgba_green_over_red_frac(&warm_speckle_rgba);
+        assert!((olive_frac - 0.045).abs() < 1e-5);
+        assert_eq!(warm_frac, 0.0);
+
+        let road_tris = vec![([0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 10.0, 0.0])];
+        let tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![[1000.0, -200.0, 0.0], [1000.0, -1500.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 2],
+            indices: Vec::new(),
+        };
+        let mut splat = vec![[2u8, 3u8, 180u8]; PWS_SPLAT_DIM * PWS_SPLAT_DIM];
+        splat[0] = [2u8, 3u8, 180u8];
+        let terrain = ExtractedTerrain {
+            splat_tiles: vec![wrcg_formats::terrain_extract::PwsSplatTile {
+                node: wrcg_formats::terrain_extract::PwsNode {
+                    index: 0,
+                    level: 5,
+                    x0_m: 0.0,
+                    y0_m: 0.0,
+                    size_m: 128.0,
+                    offset: 0,
+                    compressed_size: 1,
+                },
+                splat,
+            }],
+            ..empty_test_extracted_terrain("MX", Vec::new())
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let tmp =
+            std::env::temp_dir().join(format!("acr_builder_olive_fringe_{}", std::process::id()));
+        let wrcg_fs = WrcgFs::new(tmp.clone(), tmp.clone());
+        let donors = DonorClonerPool::open(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let input = test_planar_road_cook_input(&pool, &wrcg_fs, &terrain, &tmp, &donors);
+        let run = |roadside_is_olive: bool| {
+            let spt = ServiceParkTerrainSharedAssets {
+                layers: BTreeMap::new(),
+                valid_layer_ids: vec![1, 2, 3],
+                roadside_layer_id: 1,
+                roadside_mean_linear_rgb: None,
+                roadside_is_olive,
+                layer_zero_id: None,
+                macro_var_mask: ("/Game/Test/Mask".into(), "Mask".into()),
+                tarmac_layer_ids: [false; 128],
+                surface_class: RoadSurfaceClass::GravelOrDirt,
+            };
+            compute_service_park_tile_vertex_colors(
+                &ServiceParkTileBakeArgs {
+                    tile: &tile,
+                    tx_tok: "P0",
+                    ty_tok: "P0",
+                    bounds_m: [0.0, 0.0, 128.0],
+                    touches_road: true,
+                    shoulder_tris: &[],
+                    padded_shoulder_tris: &[],
+                    clipped_sec1: &[],
+                    road_simple_slots: &[],
+                    road_tris: &road_tris,
+                    wall_curb_grid: None,
+                    road_blend_slot: None,
+                    is_snow: false,
+                    spt: &spt,
+                },
+                &input,
+                [1, 2, 3, 4],
+            )
+            .sec0_vc
+        };
+        let olive_vc = run(olive_frac > ROADSIDE_OLIVE_GREEN_FRAC_MAX);
+        let warm_vc = run(warm_frac > ROADSIDE_OLIVE_GREEN_FRAC_MAX);
+        assert_eq!(
+            olive_vc[0], olive_vc[1],
+            "olive Material1 (>1.5% G>R) must skip gravel_fringe_material1_weight override"
+        );
+        assert_eq!(
+            warm_vc[0],
+            [0, 0, 255, 0],
+            "warm Material1 (0.0% G>R) must keep pure M1 gravel fringe"
+        );
+    }
+
+    #[test]
+    fn disambiguate_ptx_stems_resolves_bark_and_infested_collisions_deterministically() {
+        let a = "WIN32/GRAPH/VEGETATIONS_HOUDINI/TREE/CRYPTOMERIAJAPONICA/TEXTURES/BARK_DIFF.PTX";
+        let b = "WIN32/GRAPH/VEGETATIONS_HOUDINI/TREE/GINKO/TEXTURES/BARK_DIFF.PTX";
+        let c = "WIN32/GRAPH/VEGETATIONS_HOUDINI/TREE/ERABLE/TEXTURES/INFESTEDTREEBARK_DIFF.PTX";
+        let d = "WIN32/GRAPH/VEGETATIONS_HOUDINI/BUSH/ERABLE/TEXTURES/INFESTEDTREEBARK_DIFF.PTX";
+        let u = "WIN32/GRAPH/VEGETATIONS_HOUDINI/TREE/CEDAR/TEXTURES/UNIQUE_LEAF_DIFF.PTX";
+        let m1 = build_disambiguated_ptx_stems([a, b, c, d, u]);
+        let m2 = build_disambiguated_ptx_stems([u, d, b, c, a]);
+        assert_eq!(m1, m2, "disambiguation must be order-independent");
+        assert_eq!(m1[&normalize_vpath_key(a)], "CRYPTOMERIAJAPONICA_BARK_DIFF");
+        assert_eq!(m1[&normalize_vpath_key(b)], "GINKO_BARK_DIFF");
+        assert_eq!(
+            m1[&normalize_vpath_key(c)],
+            "TREE_ERABLE_INFESTEDTREEBARK_DIFF"
+        );
+        assert_eq!(
+            m1[&normalize_vpath_key(d)],
+            "BUSH_ERABLE_INFESTEDTREEBARK_DIFF"
+        );
+        assert_eq!(
+            m1[&normalize_vpath_key(u)],
+            "UNIQUE_LEAF_DIFF",
+            "unambiguous stem must stay unchanged"
+        );
+        let all_upper: HashSet<String> = m1.values().map(|s| s.to_ascii_uppercase()).collect();
+        assert_eq!(all_upper.len(), 5, "all UE5 object names must be unique");
+    }
+
+    #[test]
+    fn curb_bounded_tarmac_shoulder_clamps_to_full_asphalt_while_open_side_feathers() {
+        // Mirrors fr_09 (P0_M4): no retaining walls, concrete sidewalk/curb strictly along x = 10.0.
+        let curb_tris = vec![([10.0, -5.0, 9.8], [12.0, -5.0, 9.8], [12.0, 15.0, 10.15])];
+        let grid = WallCurbProximityGrid::build(&curb_tris);
+        let tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![[0.0, 0.0, 1000.0]],
+            normals: vec![[0.0, 0.0, 1.0]],
+            indices: Vec::new(),
+        };
+        let shoulder = [Section1RoadTri {
+            // v0 = curb-bounded right outer edge (0.35 m from sidewalk), v1 = open left outer edge,
+            // v2 = inner white paint line (t_out = 0.0).
+            pos: [[9.65, 5.0, 10.0], [3.0, 5.0, 10.0], [6.5, 5.0, 10.0]],
+            nrm: [[0.0, 0.0, 1.0]; 3],
+            uv0: [[1.0, 0.0], [0.0, 0.0], [0.2, 0.0]],
+            outer_weight: [1.0, 1.0, 0.0],
+            edge_u: [0.0, 0.0, 0.2],
+            material_slot: 0,
+        }];
+        let spt = ServiceParkTerrainSharedAssets {
+            layers: BTreeMap::new(),
+            valid_layer_ids: vec![0, 2, 6],
+            roadside_layer_id: 0,
+            roadside_mean_linear_rgb: None,
+            roadside_is_olive: false,
+            layer_zero_id: None,
+            macro_var_mask: ("/Game/Test/Mask".into(), "Mask".into()),
+            tarmac_layer_ids: [false; 128],
+            surface_class: RoadSurfaceClass::Tarmac,
+        };
+        let terrain = empty_test_extracted_terrain("FR", Vec::new());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let tmp =
+            std::env::temp_dir().join(format!("acr_builder_fr09_curb_vc_{}", std::process::id()));
+        let wrcg_fs = WrcgFs::new(tmp.clone(), tmp.clone());
+        let donors = DonorClonerPool::open(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let input = test_planar_road_cook_input(&pool, &wrcg_fs, &terrain, &tmp, &donors);
+        let bp = road_blend_surface_params(RoadSurfaceClass::Tarmac);
+        let ServiceParkTileVertexColors { shoulder_vc, .. } =
+            compute_service_park_tile_vertex_colors(
+                &ServiceParkTileBakeArgs {
+                    tile: &tile,
+                    tx_tok: "P0",
+                    ty_tok: "M4",
+                    bounds_m: [0.0, 0.0, 128.0],
+                    touches_road: true,
+                    shoulder_tris: &shoulder,
+                    padded_shoulder_tris: &[],
+                    clipped_sec1: &[],
+                    road_simple_slots: &[],
+                    road_tris: &[],
+                    wall_curb_grid: Some(&grid),
+                    road_blend_slot: Some((TerrainPbrLayerSpec::default(), bp)),
+                    is_snow: false,
+                    spt: &spt,
+                },
+                &input,
+                [0, 2, 6, 0],
+            );
+        assert_eq!(
+            shoulder_vc[0][0][3], 255,
+            "curb-bounded fr_09 right shoulder must stay pure Material4 asphalt (A=255)"
+        );
+        assert!(
+            shoulder_vc[0][1][3] < 100,
+            "open opposite tarmac shoulder must remain feathered, got {}",
+            shoulder_vc[0][1][3]
+        );
+    }
+
+    fn decode_bc3_alpha_block(block: &[u8]) -> [u8; 16] {
+        let a0 = block[0];
+        let a1 = block[1];
+        let mut pal = [0u8; 8];
+        pal[0] = a0;
+        pal[1] = a1;
+        if a0 > a1 {
+            for i in 1..=6 {
+                pal[i + 1] =
+                    (((7 - i) as u16 * u16::from(a0) + i as u16 * u16::from(a1)) / 7) as u8;
+            }
+        } else {
+            for i in 1..=4 {
+                pal[i + 1] =
+                    (((5 - i) as u16 * u16::from(a0) + i as u16 * u16::from(a1)) / 5) as u8;
+            }
+            pal[6] = 0;
+            pal[7] = 255;
+        }
+        let mut bits = 0u64;
+        for (i, &b) in block[2..8].iter().enumerate() {
+            bits |= u64::from(b) << (i * 8);
+        }
+        let mut out = [0u8; 16];
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = pal[((bits >> (i * 3)) & 7) as usize];
+        }
+        out
+    }
+
+    #[test]
+    fn bayer4x4_alpha_dither_is_binary_preserves_mean_and_keeps_downsampling_undithered() {
+        for alpha in [0u8, 8, 9, 64, 128, 192, 244, 245, 255] {
+            let mut rgba = vec![120u8; 8 * 8 * 4];
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px[3] = alpha;
+            }
+            apply_bayer4x4_alpha_dither(&mut rgba, 8, 8);
+            let mut sum = 0u64;
+            for px in rgba.as_chunks::<4>().0 {
+                assert!(px[3] == 0 || px[3] == 255, "non-binary alpha {}", px[3]);
+                sum += u64::from(px[3]);
+            }
+            if alpha <= 8 {
+                assert_eq!(sum, 0);
+            } else if alpha >= 245 {
+                assert_eq!(sum, 64 * 255);
+            } else {
+                let mean = sum as f32 / 64.0;
+                assert!(
+                    (mean - f32::from(alpha)).abs() <= 16.0,
+                    "alpha={alpha} mean={mean}"
+                );
+            }
+        }
+
+        // Constant alpha=128 across 16x16: mip0 AND mip1 AND mip2 must stay strictly {0, 255}
+        // with exact 8/16 (50%) coverage in every 4x4 block, proving cur_rgba stayed un-dithered.
+        let mut strip = vec![60u8; 16 * 16 * 4];
+        for px in strip.as_chunks_mut::<4>().0 {
+            px[3] = 128;
+        }
+        let dithered_mips = build_rgba_bc3_mip_chain(&strip, 16, 16, true).expect("bc3 dither");
+        assert!(dithered_mips.len() >= 3);
+        for mip in &dithered_mips[..3] {
+            let blocks = mip.data.as_chunks::<16>().0;
+            assert_ne!(blocks.len(), 0);
+            for blk in blocks {
+                let alphas = decode_bc3_alpha_block(&blk[..8]);
+                assert!(
+                    alphas.iter().all(|&a| a == 0 || a == 255),
+                    "mip {}x{} produced non-binary alpha {alphas:?}",
+                    mip.size_x,
+                    mip.size_y
+                );
+                let ones = alphas
+                    .iter()
+                    .fold(0usize, |acc, &a| acc + usize::from(a == 255));
+                assert_eq!(
+                    ones, 8,
+                    "mip {}x{} lost un-dithered 50% coverage (got {ones}/16)",
+                    mip.size_x, mip.size_y
+                );
+            }
+        }
+
+        // Non-dithered path preserves intermediate alpha (not binarized).
+        let smooth_mips = build_rgba_bc3_mip_chain(&strip, 16, 16, false).expect("bc3 smooth");
+        let smooth_a = decode_bc3_alpha_block(&smooth_mips[0].data[..8]);
+        assert!(smooth_a.iter().all(|&a| (126..=130).contains(&a)));
+    }
+
+    #[test]
+    fn split_static_wall_and_bridge_tris_isolates_bridge_aabbs_and_rejects_signs() {
+        let mk_asset = |vpath: &str, bmin: Vec3, bmax: Vec3| ExtractedPropAsset {
+            psi_path: vpath.to_string(),
+            p3d_path: vpath.replace(".PSI", ".P3D"),
+            psi_bindings: BTreeMap::new(),
+            psi_bindings_by_slot: BTreeMap::new(),
+            materials_by_node: BTreeMap::new(),
+            materials_by_pma: BTreeMap::new(),
+            mesh_bbox_min: bmin,
+            mesh_bbox_max: bmax,
+            mesh_count: 1,
+            phys_shapes: Vec::new(),
+        };
+        let mk_inst = |node_id: u32, name: &str, path: &str, pos: Vec3| PlacedPropInstance {
+            node_id,
+            node_name: name.to_string(),
+            psi_path: path.to_string(),
+            p3d_path: Some(path.replace(".PSI", ".P3D")),
+            world_transform: Mat4::from_translation(pos),
+            materials: Vec::new(),
+            simple_colliders: Vec::new(),
+            has_triangle_mesh_collider: false,
+            max_visible_distance: None,
+            is_static_baked: true,
+            custom_color: None,
+            is_water: false,
+        };
+        let mut ir = empty_test_stage_ir();
+        ir.prop_catalog.insert(
+            "DATA:/PROPS/WALL_01.PSI".to_string(),
+            mk_asset(
+                "DATA:/PROPS/WALL_01.PSI",
+                Vec3::new(-1.0, -2.0, 0.0),
+                Vec3::new(1.0, 2.0, 3.0),
+            ),
+        );
+        ir.prop_catalog.insert(
+            "DATA:/PROPS/MC_BRIDGE_01.PSI".to_string(),
+            mk_asset(
+                "DATA:/PROPS/MC_BRIDGE_01.PSI",
+                Vec3::new(-4.0, -5.0, -18.0),
+                Vec3::new(4.0, 5.0, 0.87),
+            ),
+        );
+        ir.prop_catalog.insert(
+            "DATA:/PROPS/BRIDGE_SIGN_01.PSI".to_string(),
+            mk_asset(
+                "DATA:/PROPS/BRIDGE_SIGN_01.PSI",
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, 1.0, 2.0),
+            ),
+        );
+        ir.prop_instances.push(mk_inst(
+            1,
+            "WrcgProp_0001_WALL_01",
+            "DATA:/PROPS/WALL_01.PSI",
+            Vec3::new(10.0, 0.0, 0.0),
+        ));
+        ir.prop_instances.push(mk_inst(
+            2,
+            "WrcgProp_01360_MC_BRIDGE_01",
+            "DATA:/PROPS/MC_BRIDGE_01.PSI",
+            Vec3::new(100.0, 50.0, 20.0),
+        ));
+        ir.prop_instances.push(mk_inst(
+            3,
+            "WrcgProp_01361_BRIDGE_SIGN_01",
+            "DATA:/PROPS/BRIDGE_SIGN_01.PSI",
+            Vec3::ZERO,
+        ));
+
+        let raw_tris = collect_static_wall_footprint_tris(&ir);
+        assert_eq!(raw_tris.len(), 16, "12 wall tris + 4 bridge quad tris");
+        let (wall_only, bridge_aabbs) = split_static_wall_and_bridge_tris(&raw_tris);
+        assert_eq!(wall_only.len(), 12);
+        assert_eq!(bridge_aabbs.len(), 1);
+        assert_eq!(bridge_aabbs[0], ([96.0, 45.0, 2.0], [104.0, 55.0, 20.87]));
+
+        // Arbitrary hand-written triangles remain untouched as wall tris with zero bridges.
+        let custom = [([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])];
+        let (w_custom, b_custom) = split_static_wall_and_bridge_tris(&custom);
+        assert_eq!(w_custom.len(), 1);
+        assert_eq!(b_custom, []);
+    }
+
+    #[test]
+    fn opposing_hairpin_single_curve_bend_minus_0p60_is_rejected() {
+        let shift_m = [0.0, 0.0, 0.0];
+        let cos_t = 0.60f32;
+        let sin_t = (1.0f32 - cos_t * cos_t).sqrt();
+        let vx0 = -0.05f32;
+        let p2 = [vx0 + 2.0 * cos_t, 2.0 * sin_t];
+        let tang = [-sin_t, cos_t];
+        let mut tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![[vx0 * 100.0, 0.0, 1005.0]],
+            normals: vec![[0.0, 0.0, 1.0]],
+            indices: Vec::new(),
+        };
+        let masked_tris = vec![
+            Section1RoadTri {
+                pos: [[-0.22, -2.0, 10.0], [-0.22, 2.0, 10.0], [-1.72, 0.0, 10.0]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0; 2]; 3],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.0, 0.12],
+                material_slot: 0,
+            },
+            Section1RoadTri {
+                pos: [
+                    [p2[0] - tang[0] * 0.6, p2[1] - tang[1] * 0.6, 10.0],
+                    [p2[0] + tang[0] * 0.6, p2[1] + tang[1] * 0.6, 10.0],
+                    [p2[0] + cos_t * 1.5, p2[1] + sin_t * 1.5, 10.0],
+                ],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0; 2]; 3],
+                outer_weight: [0.0; 3],
+                edge_u: [0.0, 0.0, 0.12],
+                material_slot: 0,
+            },
+        ];
+        let (_depressed, masks) = depress_section0_bulges_under_masked_section1_with_masks(
+            std::slice::from_mut(&mut tile),
+            &masked_tris,
+            shift_m,
+        );
+        assert!(
+            !masks[0].in_opposing_hairpin_gap[0],
+            "dot = -0.60 single-curve bend must be rejected under -0.70 threshold"
+        );
+    }
+
+    #[test]
+    fn masked_sec0_initial_pass_b_skips_sub_plane_in_mask_vert_and_caps_drop_at_60mm() {
+        let shift_m = [0.0, 0.0, 0.0];
+        // Case 1 (pt_02 s0[11032]): mixed tri with lone IN vertex already below flat s1 (9.975 m)
+        // and an OUT neighbor elevated +220 mm above s1. Must NOT crater the IN vertex.
+        let mut mixed_tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![
+                [0.0, 0.0, 1022.0],
+                [100.0, 0.0, 997.5],
+                [0.0, -100.0, 998.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            indices: vec![0, 1, 2],
+        };
+        let flat_s1 = vec![Section1RoadTri {
+            pos: [[0.6, -0.2, 10.0], [1.4, -0.2, 10.0], [1.0, 0.5, 10.0]],
+            nrm: [[0.0, 0.0, 1.0]; 3],
+            uv0: [[0.0; 2]; 3],
+            outer_weight: [0.0; 3],
+            edge_u: [0.12; 3],
+            material_slot: 0,
+        }];
+        depress_section0_bulges_under_masked_section1(
+            std::slice::from_mut(&mut mixed_tile),
+            &flat_s1,
+            shift_m,
+        );
+        assert!(
+            (mixed_tile.positions_cm[1][2] * 0.01 - 9.975).abs() < 1e-5,
+            "sub-plane IN vertex must not be cratered by elevated OUT neighbor, got {:.4}",
+            mixed_tile.positions_cm[1][2] * 0.01
+        );
+        assert!(
+            (mixed_tile.positions_cm[0][2] * 0.01 - 10.220).abs() < 1e-5,
+            "OUT vertex must remain untouched, got {:.4}",
+            mixed_tile.positions_cm[0][2] * 0.01
+        );
+
+        // Case 2: steep concave s1 dip triggers > 100 mm Pass B demand on v2; INITIAL_CFG caps
+        // the initial Pass B per-vertex drop at MASKED_SEC0_TRI_INITIAL_MAX_IN_DROP_M (0.06 m).
+        let mut concave_tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![
+                [0.0, 0.0, 1000.0],
+                [200.0, 0.0, 1000.0],
+                [100.0, -200.0, 1000.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            indices: vec![0, 1, 2],
+        };
+        let deep_concave_s1 = vec![
+            Section1RoadTri {
+                pos: [[0.0, 0.0, 10.005], [1.0, 0.8, 9.900], [2.0, 0.0, 10.005]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0; 2]; 3],
+                outer_weight: [0.0; 3],
+                edge_u: [0.10; 3],
+                material_slot: 0,
+            },
+            Section1RoadTri {
+                pos: [[0.0, 0.0, 10.005], [2.0, 0.0, 10.005], [1.0, 2.0, 10.005]],
+                nrm: [[0.0, 0.0, 1.0]; 3],
+                uv0: [[0.0; 2]; 3],
+                outer_weight: [0.0; 3],
+                edge_u: [0.10; 3],
+                material_slot: 0,
+            },
+        ];
+        depress_section0_bulges_under_masked_section1(
+            std::slice::from_mut(&mut concave_tile),
+            &deep_concave_s1,
+            shift_m,
+        );
+        let z_capped = concave_tile.positions_cm[2][2] * 0.01;
+        let expected_floor = 10.000 - MASKED_SEC0_TRI_INITIAL_MAX_IN_DROP_M;
+        assert!(
+            (z_capped - expected_floor).abs() < 1e-4,
+            "initial Pass B must cap IN drop at 0.06 m ({expected_floor:.4}), got {z_capped:.4}"
+        );
+    }
+
+    #[test]
+    fn masked_sec0_pass_a_clamps_poke_and_caps_at_overlap_limit() {
+        let shift_m = [0.0, 0.0, 0.0];
+        let flat_s1 = vec![Section1RoadTri {
+            pos: [[0.6, -0.2, 10.0], [1.4, -0.2, 10.0], [1.0, 0.5, 10.0]],
+            nrm: [[0.0, 0.0, 1.0]; 3],
+            uv0: [[0.0; 2]; 3],
+            outer_weight: [0.0; 3],
+            edge_u: [0.12; 3],
+            material_slot: 0,
+        }];
+        // Pass A clamps a +200 mm IN poke down to s1 - margin(0.12), and caps a +240 mm
+        // IN poke at MASKED_SEC0_OVERLAP_Z_CAP_M (0.25 m) below orig_wz (9.9900 m).
+        let mut poke_tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![[100.0, 0.0, 1020.0]],
+            normals: vec![[0.0, 0.0, 1.0]],
+            indices: Vec::new(),
+        };
+        depress_section0_bulges_under_masked_section1(
+            std::slice::from_mut(&mut poke_tile),
+            &flat_s1,
+            shift_m,
+        );
+        let z_poke = poke_tile.positions_cm[0][2] * 0.01;
+        let expected_poke = 10.000 - masked_sec0_vertex_margin_m(0.12);
+        assert!(
+            (z_poke - expected_poke).abs() < 1e-4,
+            "Pass A must clamp +200 mm poke to {expected_poke:.4}, got {z_poke:.4}"
+        );
+        let mut capped_poke_tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            positions_cm: vec![[100.0, 0.0, 1024.0]],
+            normals: vec![[0.0, 0.0, 1.0]],
+            indices: Vec::new(),
+        };
+        depress_section0_bulges_under_masked_section1(
+            std::slice::from_mut(&mut capped_poke_tile),
+            &flat_s1,
+            shift_m,
+        );
+        let z_capped_poke = capped_poke_tile.positions_cm[0][2] * 0.01;
+        let expected_capped_poke = 10.240 - MASKED_SEC0_OVERLAP_Z_CAP_M;
+        assert!(
+            (z_capped_poke - expected_capped_poke).abs() < 1e-4,
+            "Pass A must cap +240 mm poke at {expected_capped_poke:.4}, got {z_capped_poke:.4}"
+        );
+    }
+
+    struct RoadSimpleSlotTestEnv {
+        tmp: PathBuf,
+        tex_road: PathBuf,
+        mat_road: PathBuf,
+        donors: DonorClonerPool,
+        surf_tex: StageTerrainSurfaceTextures,
+    }
+
+    impl RoadSimpleSlotTestEnv {
+        fn new(tag: &str) -> Self {
+            let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3) else {
+                panic!("expected repo root three levels above acr-builder");
+            };
+            let donors = DonorClonerPool::open(repo_root);
+            let tmp =
+                std::env::temp_dir().join(format!("acr_builder_{tag}_{}", std::process::id()));
+            let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+            let (tex_terrain, tex_road, mat_road) = (
+                tmp.join("Textures").join("Terrain"),
+                tmp.join("Textures").join("Road"),
+                tmp.join("Materials").join("Road"),
+            );
+            for dir in [&tex_terrain, &tex_road, &mat_road] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            let flat_normal =
+                emit_shared_terrain_flat_normal("WrcgPtTest", "/Game/Test", &tex_terrain).unwrap();
+            let surf_tex = StageTerrainSurfaceTextures {
+                flat_normal: Some(flat_normal),
+                ..Default::default()
+            };
+            Self {
+                tmp,
+                tex_road,
+                mat_road,
+                donors,
+                surf_tex,
+            }
+        }
+
+        fn emit(
+            &self,
+            stage_name: &'static str,
+            surface_class: RoadSurfaceClass,
+            is_planar_intersection: bool,
+            rgba: [u8; 4],
+            diffuse_uri: &str,
+        ) -> Option<RoadSimpleCookedSlot> {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let wrcg_fs = WrcgFs::new(self.tmp.clone(), self.tmp.clone());
+            let terrain = empty_test_extracted_terrain("PT", Vec::new());
+            let mut input =
+                test_planar_road_cook_input(&pool, &wrcg_fs, &terrain, &self.tmp, &self.donors);
+            input.stage_name = stage_name;
+            let (w, h) = (64u32, 64u32);
+            let diffuse = rgba.repeat((w * h) as usize);
+            let variant = crate::road_bake::RoadSimpleVariantRgba {
+                width: w,
+                height: h,
+                diffuse_rgba: &diffuse,
+                normal_rgba: None,
+            };
+            emit_single_road_simple_slot(&RoadSimpleSlotEmitInput {
+                input: &input,
+                pkgs: None,
+                tex_road_dir: &self.tex_road,
+                mat_road_dir: &self.mat_road,
+                slot_idx: 0,
+                is_planar_intersection,
+                diffuse_uri,
+                ior_uri: None,
+                tire_map_rgba: None,
+                surface_class,
+                variant,
+                surface_textures: &self.surf_tex,
+                terrain_mean_linear_rgb: None,
+                roadside_mean_linear_rgb: None,
+            })
+            .unwrap()
+        }
+    }
+
+    impl Drop for RoadSimpleSlotTestEnv {
+        fn drop(&mut self) {
+            let _ = stage_core::fs_ops::remove_dir_retry(&self.tmp);
+        }
+    }
+
+    #[test]
+    fn road_simple_dither_gravel_vs_bright_snow() {
+        let env = RoadSimpleSlotTestEnv::new("iter21_road_dither");
+        // Masked GravelOrDirt enables Bayer 4x4 BC3 dithering (strictly binary {0, 255}).
+        let gravel_slot = env.emit(
+            "WrcgGravelDither",
+            RoadSurfaceClass::GravelOrDirt,
+            false,
+            [148, 122, 92, 255],
+            "DATA:/ROADS/RS_GRAVEL_01.PTX",
+        );
+        let gravel_tex_path = env.tex_road.join("T_WrcgGravelDitherRoadSimpleB.uasset");
+        let gravel_asset = Texture2DAsset::read_from_files(&gravel_tex_path).unwrap();
+        assert_eq!(gravel_asset.pixel_format, PixelFormat::Dxt5);
+        let gravel_decoded = decode_road_texture_rgba8(&gravel_tex_path, PtxFormat::Bc3);
+        let gravel_alphas: Vec<u8> = gravel_decoded
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[3])
+            .collect();
+        assert!(
+            gravel_alphas.iter().all(|&a| a == 0 || a == 255),
+            "masked GravelOrDirt must emit Bayer-dithered binary alpha"
+        );
+        assert!(gravel_alphas.contains(&0) && gravel_alphas.contains(&255));
+
+        // Bright Snow (luma >= 110) stays un-dithered (retains intermediate alpha 8 < a < 245).
+        let _snow_slot = env.emit(
+            "WrcgSnowBright",
+            RoadSurfaceClass::Snow,
+            false,
+            [220, 224, 232, 255],
+            "DATA:/ROADS/RS_SNOW_01.PTX",
+        );
+        let snow_tex_path = env.tex_road.join("T_WrcgSnowBrightRoadSimpleB.uasset");
+        let snow_asset = Texture2DAsset::read_from_files(&snow_tex_path).unwrap();
+        assert_eq!(snow_asset.pixel_format, PixelFormat::Dxt5);
+        let snow_decoded = decode_road_texture_rgba8(&snow_tex_path, PtxFormat::Bc3);
+        assert!(
+            snow_decoded
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] > 8 && p[3] < 245),
+            "bright Snow (luma >= 110) must stay un-dithered"
+        );
+
+        if env.donors.has_masked_road() {
+            let slot = gravel_slot.expect("masked gravel slot");
+            let cloner = ue_asset::material::MaterialInstanceCloner::open_donor(
+                &env.mat_road
+                    .join(format!("{}.uasset", slot.material_ref.asset_name)),
+            )
+            .unwrap();
+            assert_eq!(
+                cloner.parent_material().map(|(_, p)| p).as_deref(),
+                Some("M_MasterMaskedSurfaces")
+            );
+        }
+    }
+
+    #[test]
+    fn road_simple_planar_gravel_uses_masked_donor_and_tarmac_stays_opaque() {
+        let env = RoadSimpleSlotTestEnv::new("iter21_road_planar");
+        // GravelOrDirt RoadSimplePlanar uses M_MasterMaskedSurfaces with solid opaque PF_DXT5.
+        let gravel_planar = env.emit(
+            "WrcgGravelPlanar",
+            RoadSurfaceClass::GravelOrDirt,
+            true,
+            [148, 122, 92, 255],
+            "DATA:/ROADS/RS_GRAVEL_01.PTX",
+        );
+        let gp_tex_path = env
+            .tex_road
+            .join("T_WrcgGravelPlanarRoadSimpleBPlanar.uasset");
+        let gp_asset = Texture2DAsset::read_from_files(&gp_tex_path).unwrap();
+        assert_eq!(gp_asset.pixel_format, PixelFormat::Dxt5);
+        let gp_decoded = decode_road_texture_rgba8(&gp_tex_path, PtxFormat::Bc3);
+        assert!(
+            gp_decoded.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+            "GravelOrDirt RoadSimplePlanar must stay solid opaque alpha=255"
+        );
+
+        // Tarmac RoadSimplePlanar stays on DonorArchetype::Opaque (PF_DXT1 + M_Simple).
+        let tarmac_planar = env.emit(
+            "WrcgTarmacPlanar",
+            RoadSurfaceClass::Tarmac,
+            true,
+            [100, 100, 100, 255],
+            "DATA:/ROADS/RS_ASPHALT_01.PTX",
+        );
+        let tp_tex_path = env
+            .tex_road
+            .join("T_WrcgTarmacPlanarRoadSimpleBPlanar.uasset");
+        let tp_asset = Texture2DAsset::read_from_files(&tp_tex_path).unwrap();
+        assert_eq!(tp_asset.pixel_format, PixelFormat::Dxt1);
+
+        if env.donors.has_masked_road() {
+            let slot = gravel_planar.expect("masked gravel planar slot");
+            let cloner = ue_asset::material::MaterialInstanceCloner::open_donor(
+                &env.mat_road
+                    .join(format!("{}.uasset", slot.material_ref.asset_name)),
+            )
+            .unwrap();
+            assert_eq!(
+                cloner.parent_material().map(|(_, p)| p).as_deref(),
+                Some("M_MasterMaskedSurfaces")
+            );
+        }
+        if env.donors.has_any() {
+            let slot = tarmac_planar.expect("tarmac planar slot");
+            let cloner = ue_asset::material::MaterialInstanceCloner::open_donor(
+                &env.mat_road
+                    .join(format!("{}.uasset", slot.material_ref.asset_name)),
+            )
+            .unwrap();
+            assert_ne!(
+                cloner.parent_material().map(|(_, p)| p).as_deref(),
+                Some("M_MasterMaskedSurfaces")
+            );
+        }
+    }
+
+    #[test]
+    fn non_med_gravel_pws_clearance_targets_low_shoulders_without_touching_banks_or_other_regions()
+    {
+        let field = RoadClearanceField {
+            origin_m: [-4.0, -4.0],
+            cell_m: 1.0,
+            width: 8,
+            height: 8,
+            dist_m: vec![1.30; 64],
+            curb_dist_m: Vec::new(),
+            road_z_m: vec![10.0; 64],
+            has_road: true,
+        };
+        let low_pos = [0.0, 0.0, 10.35];
+        let bank_pos = [0.0, 0.0, 10.80];
+        const { assert!(0.35 < crate::foliage_07::NON_MED_GRAVEL_SHOULDER_MAX_DZ_M) };
+        const { assert!(0.80 >= crate::foliage_07::NON_MED_GRAVEL_SHOULDER_MAX_DZ_M) };
+
+        let ce_low =
+            gravel_pws_grass_road_clearance(FoliageRegion::CentralEurope, Some(&field), low_pos);
+        assert_eq!(
+            ce_low,
+            Some((
+                non_med_gravel_road_clear_m(FoliageRegion::CentralEurope),
+                SPLAT_GRASS_NON_MED_GRAVEL_FOOTPRINT_SHARE
+            ))
+        );
+        assert_eq!(
+            gravel_pws_grass_road_clearance(FoliageRegion::CentralEurope, Some(&field), bank_pos),
+            None
+        );
+        assert_eq!(
+            gravel_pws_grass_road_clearance(FoliageRegion::Portugal, Some(&field), low_pos),
+            None
+        );
+        assert_eq!(
+            gravel_pws_grass_road_clearance(FoliageRegion::AridDesert, Some(&field), low_pos),
+            None
+        );
+        assert_eq!(
+            gravel_pws_grass_road_clearance(FoliageRegion::Mediterranean, Some(&field), low_pos),
+            Some((GRAVEL_PWS_GRASS_ROAD_CLEAR_M, 0.0))
+        );
+
+        let def = crate::foliage_07::GroundcoverSpeciesDef {
+            id: "test_weed",
+            kind: crate::foliage_07::GroundcoverKind::Grass,
+            mesh_package: "",
+            mesh_object: "",
+            override_materials: &[],
+            scale: [1.0, 1.0],
+            radius_m: 0.40,
+            height_m: 0.30,
+            max_slope_deg: 60.0,
+            cull_start_cm: 0,
+            cull_end_cm: 0,
+            sink_cm: 0.0,
+            weights: [1.0; 5],
+            verge_weight: 0.0,
+            verge_mix_weight: 0.0,
+            variants: &[],
+        };
+        // At dist = 1.30 m, 1.05 + 0.75 * 0.40 = 1.35 m culls low-shoulder weeds while bank grass
+        // and Portugal/AridDesert keep the non-override 0.10 + min(0.40, 0.35) = 0.45 m clearance.
+        assert_eq!(
+            resolve_pws_veg_scale_inner(&PwsVegScaleQuery {
+                raw_scale: 1.0,
+                pos_m: low_pos,
+                species: "grass",
+                mapped_def: Some(&def),
+                road_clearance: Some(&field),
+                gravel_tuft_clear: ce_low,
+            }),
+            None
+        );
+        assert!(
+            resolve_pws_veg_scale_inner(&PwsVegScaleQuery {
+                raw_scale: 1.0,
+                pos_m: bank_pos,
+                species: "grass",
+                mapped_def: Some(&def),
+                road_clearance: Some(&field),
+                gravel_tuft_clear: gravel_pws_grass_road_clearance(
+                    FoliageRegion::CentralEurope,
+                    Some(&field),
+                    bank_pos,
+                ),
+            })
+            .is_some()
+        );
+    }
+
+    fn mixed_tarmac_gravel_fixture() -> ([RoadSimpleCookedSlot; 2], [Section1RoadTri; 4]) {
+        let mk_slot = |surface_class: RoadSurfaceClass| RoadSimpleCookedSlot {
+            material_ref: StaticMeshMaterialRef {
+                package_path: "/Game/Test/M".into(),
+                asset_name: "M".into(),
+                slot_name: "S".into(),
+                class_name: MaterialImportClass::MaterialInstanceConstant,
+            },
+            v_scale: 1.0,
+            diffuse_uri_key: String::new(),
+            road_blend_layer: None,
+            surface_class,
+        };
+        let mk_tri = |pos: [[f32; 3]; 3], material_slot: u16| Section1RoadTri {
+            pos,
+            nrm: [[0.0, 0.0, 1.0]; 3],
+            uv0: [[0.0; 2]; 3],
+            outer_weight: [0.0; 3],
+            edge_u: [0.5; 3],
+            material_slot,
+        };
+        let slots = [
+            mk_slot(RoadSurfaceClass::Tarmac),
+            mk_slot(RoadSurfaceClass::GravelOrDirt),
+        ];
+        // Tarmac covers x in [1, 3] and [7, 9]; gravel overlaps x in [1, 6].
+        let clipped_sec1 = [
+            mk_tri([[1.0, 0.0, 10.0], [3.0, 0.0, 10.0], [2.0, 10.0, 10.0]], 0),
+            mk_tri([[7.0, 0.0, 10.0], [9.0, 0.0, 10.0], [8.0, 10.0, 10.0]], 0),
+            mk_tri([[1.0, 0.0, 10.0], [6.0, 0.0, 10.0], [6.0, 10.0, 10.0]], 1),
+            mk_tri([[1.0, 0.0, 10.0], [6.0, 10.0, 10.0], [1.0, 10.0, 10.0]], 1),
+        ];
+        (slots, clipped_sec1)
+    }
+
+    #[test]
+    fn mixed_tarmac_gravel_attenuates_road_blend_under_overlapping_gravel() {
+        let tmp = std::env::temp_dir().join(format!(
+            "acr_builder_pt05_mixed_road_blend_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let wrcg_fs = WrcgFs::new(tmp.clone(), tmp.clone());
+        let donors = DonorClonerPool::open(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let terrain = ExtractedTerrain {
+            splat_tiles: vec![test_uniform_splat_tile(128.0, [1u8, 2u8, 200u8])],
+            ..empty_test_extracted_terrain("PT", Vec::new())
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let input = test_planar_road_cook_input(&pool, &wrcg_fs, &terrain, &tmp, &donors);
+        let bp = road_blend_surface_params(RoadSurfaceClass::Tarmac);
+        let mut spt = test_service_park_shared_assets(RoadSurfaceClass::Tarmac, Some(1));
+        spt.valid_layer_ids.push(4);
+        let tile = TerrainTile {
+            tile_x: 0,
+            tile_y: 0,
+            // v0 = (5, 5) under gravel only; v1 = (2, 5) tarmac+gravel overlap; v2 = (8, 5) tarmac only.
+            positions_cm: vec![
+                [500.0, -500.0, 1000.0],
+                [200.0, -500.0, 1000.0],
+                [800.0, -500.0, 1000.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            indices: Vec::new(),
+        };
+        let road_tris = vec![
+            ([1.0, 0.0, 10.0], [9.0, 0.0, 10.0], [9.0, 10.0, 10.0]),
+            ([1.0, 0.0, 10.0], [9.0, 10.0, 10.0], [1.0, 10.0, 10.0]),
+        ];
+        let (slots, clipped_sec1, curb_wall_grid, shoulder_tris) = mixed_tarmac_gravel_curb_setup();
+        let eval = |sec1: &[Section1RoadTri],
+                    sl: &[RoadSimpleCookedSlot],
+                    wall_grid: Option<&WallCurbProximityGrid>| {
+            compute_service_park_tile_vertex_colors(
+                &ServiceParkTileBakeArgs {
+                    tile: &tile,
+                    tx_tok: "P8",
+                    ty_tok: "P10",
+                    bounds_m: [0.0, 0.0, 128.0],
+                    touches_road: true,
+                    shoulder_tris: &shoulder_tris,
+                    padded_shoulder_tris: &[],
+                    clipped_sec1: sec1,
+                    road_simple_slots: sl,
+                    road_tris: &road_tris,
+                    wall_curb_grid: wall_grid,
+                    road_blend_slot: Some((TerrainPbrLayerSpec::default(), bp)),
+                    is_snow: false,
+                    spt: &spt,
+                },
+                &input,
+                [1, 2, 3, 4],
+            )
+        };
+        let pure = eval(&[], &[], None);
+        assert!(pure.sec0_vc[0][3] > 0 && pure.sec0_vc[1][3] > 0 && pure.sec0_vc[2][3] > 0);
+        let mixed = eval(&clipped_sec1, &slots, Some(&curb_wall_grid));
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+        assert_eq!(mixed.sec0_vc[0][3], 0);
+        assert!(!mixed.sec0_wall_apron[0]);
+        assert_eq!(mixed.shoulder_vc[0][0][3], 0);
+        assert_eq!(mixed.shoulder_vc[0][2][3], 255);
+        assert_eq!(mixed.sec0_vc[1][3], pure.sec0_vc[1][3]);
+        assert_eq!(mixed.sec0_vc[2][3], 255);
+    }
+
+    fn mixed_tarmac_gravel_curb_setup() -> (
+        [RoadSimpleCookedSlot; 2],
+        [Section1RoadTri; 4],
+        WallCurbProximityGrid,
+        [Section1RoadTri; 1],
+    ) {
+        let (slots, clipped_sec1) = mixed_tarmac_gravel_fixture();
+        // Curb wall sits within 2.40 m of BOTH gravel-only v0 (5, 5) and tarmac-only v2 (8, 5).
+        let curb_wall_tris = [
+            ([4.8, 4.0, 10.0], [8.2, 4.0, 10.0], [8.2, 4.5, 10.5]),
+            ([4.8, 4.0, 10.0], [8.2, 4.5, 10.5], [4.8, 4.5, 10.5]),
+        ];
+        let curb_wall_grid = WallCurbProximityGrid::build(&curb_wall_tris);
+        let shoulder_tris = [Section1RoadTri {
+            pos: [[5.0, 5.0, 10.0], [2.0, 5.0, 10.0], [8.0, 5.0, 10.0]],
+            nrm: [[0.0, 0.0, 1.0]; 3],
+            uv0: [[0.0; 2]; 3],
+            outer_weight: [1.0, 0.0, 0.0],
+            edge_u: [0.0; 3],
+            material_slot: 0,
+        }];
+        (slots, clipped_sec1, curb_wall_grid, shoulder_tris)
+    }
+
+    #[test]
+    fn spline_curb_ribbon_clips_tris_intersecting_gravel_section1() {
+        let mk_curb = |positions: Vec<[f32; 3]>, indices: Vec<u32>| ExtractedPrmAsset {
+            virtual_path: "DATA:/ROADS/PT2_SS4_ROAD21_KERB_3899918303.PRM".into(),
+            kind: PrmSourceKind::SplineSkinned,
+            node_id: None,
+            prm: PrmFile {
+                materials: Vec::new(),
+                phys_meshes: Vec::new(),
+                sections: vec![wrcg_formats::prm::PrmSection {
+                    transform: Mat4::IDENTITY,
+                    lods: vec![wrcg_formats::prm::PrmLod {
+                        lod_index: 0,
+                        submeshes: vec![PrmSubmesh {
+                            geom_index: 0,
+                            material_index: 0,
+                            positions,
+                            normals: Vec::new(),
+                            uv_raw: Vec::new(),
+                            tangents_raw: Vec::new(),
+                            colors_raw: Vec::new(),
+                            wet_raw: Vec::new(),
+                            indices,
+                        }],
+                    }],
+                }],
+            },
+            materials: Vec::new(),
+            phys_triangle_count: 0,
+            surface_tokens: Vec::new(),
+        };
+        let gravel_tris = [([0.0, -1.0, 10.0], [2.0, -1.0, 10.0], [1.0, 2.0, 10.0])];
+        let curb = mk_curb(
+            vec![
+                // Tri A (0..3): crosses gravel at dz = +0.08 m -> drop.
+                [0.0, 0.0, 10.08],
+                [2.0, 0.0, 10.08],
+                [0.0, 1.0, 10.08],
+                // Tri B (3..6): far from gravel in XY -> keep with zero taper drop.
+                [10.0, 0.0, 10.08],
+                [12.0, 0.0, 10.08],
+                [10.0, 1.0, 10.08],
+                // Tri C (6..9): directly above gravel at +1.20 m -> keep with zero taper drop.
+                [0.0, 0.0, 11.20],
+                [2.0, 0.0, 11.20],
+                [0.0, 1.0, 11.20],
+                // Tri D (9..12): 2.00 m from gravel (inside 2.20 m clip radius) -> drop.
+                [4.0, -1.0, 10.08],
+                [4.8, -1.0, 10.08],
+                [4.4, -2.0, 10.08],
+                // Tri E (12..15): midpoint vertex at d = 2.90 m (taper -0.08 m), outer at d = 4.00 m.
+                [4.9, -1.0, 10.08],
+                [6.0, -1.0, 10.08],
+                [5.5, -2.0, 10.08],
+            ],
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        );
+        assert!(is_spline_curb_ribbon(&curb));
+        let grid = GravelSec1ClipGrid::build(&gravel_tris).expect("non-empty gravel grid");
+        assert!((grid.curb_vertex_taper_drop_m([4.20, -1.0, 10.08]) - 0.16).abs() < 1e-5);
+        assert!((grid.curb_vertex_taper_drop_m([4.90, -1.0, 10.08]) - 0.08).abs() < 1e-5);
+        assert_eq!(grid.curb_vertex_taper_drop_m([5.60, -1.0, 10.08]), 0.0);
+        assert_eq!(grid.curb_vertex_taper_drop_m([10.0, 0.0, 10.08]), 0.0);
+        assert_eq!(grid.curb_vertex_taper_drop_m([4.90, -1.0, 11.20]), 0.0);
+
+        let clipped_plans = compute_elevated_submesh_plans(&curb, None, None, Some(&grid));
+        assert_eq!(clipped_plans.len(), 1);
+        assert_eq!(clipped_plans[0].indices, vec![3, 4, 5, 6, 7, 8, 12, 13, 14]);
+        let tapered = clipped_plans[0]
+            .positions_override
+            .as_ref()
+            .expect("surviving curb vertex in 2.20..3.60 m band must taper underground");
+        assert!((tapered[12][2] - 10.00).abs() < 1e-5);
+        assert!((tapered[13][2] - 10.08).abs() < 1e-5);
+        assert!((tapered[3][2] - 10.08).abs() < 1e-5);
+
+        // Empty gravel list keeps all curb triangles untouched (pure tarmac stages).
+        let unclipped_plans = compute_elevated_submesh_plans(&curb, None, None, None);
+        assert_eq!(
+            unclipped_plans[0].indices,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        );
+        assert!(unclipped_plans[0].positions_override.is_none());
+
+        // All-clipped curb ribbon produces zero submesh plans so no empty actor is emitted.
+        let fully_covered = mk_curb(
+            vec![[0.0, 0.0, 10.08], [2.0, 0.0, 10.08], [0.0, 1.0, 10.08]],
+            vec![0, 1, 2],
+        );
+        assert!(compute_elevated_submesh_plans(&fully_covered, None, None, Some(&grid)).is_empty());
     }
 }

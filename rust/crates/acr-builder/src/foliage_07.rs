@@ -26,7 +26,7 @@ use wrcg_formats::terrain_extract::ExtractedTerrain;
 
 use crate::bakeddata::{SimpleBoxCollider, SimpleCapsuleCollider};
 use crate::crowd_07::PropObstacleObb;
-use crate::terrain::TerrainSurfaceSampler;
+use crate::terrain::{TerrainSurfaceSampler, WorldTri};
 
 /// Geographic biome region driving verified stock ACR 0.7 tree and multi-species groundcover
 /// rosters (so Wales/Germany never spawn Mediterranean `AleppoPine` or dry pinkish grass, and
@@ -875,6 +875,18 @@ pub struct GroundcoverMeshVariant {
     pub height_m: f32,
 }
 
+impl GroundcoverMeshVariant {
+    /// Worst-case horizontal distance (m) from the mesh pivot to its axis-aligned XY bounding
+    /// box corners, accounting for off-center pivots (e.g. `SM_BroomCreeper05` reaching
+    /// `0.92 m` despite a symmetric `0.486 m` `radius_m`).
+    #[must_use]
+    pub fn max_horizontal_reach_m(&self) -> f32 {
+        let max_x = self.origin_cm[0].abs() + self.extent_cm[0].abs();
+        let max_y = self.origin_cm[1].abs() + self.extent_cm[1].abs();
+        (max_x.hypot(max_y) * 0.01) as f32
+    }
+}
+
 /// Verified stock ACR 0.7 groundcover species definition shared by dense splat scatter and
 /// HISM emission. `weights` are per-m² densities indexed by `GroundcoverClass` (grass, dry,
 /// gravel-grass, forest, bare); `verge_weight` adds short-tuft density along vegetated
@@ -1495,7 +1507,7 @@ const MED_GROUNDCOVER: &[GroundcoverSpeciesDef] = &[
         [1.05, 2.05],
         0.501,
         0.368,
-        [0.0, 0.30, 0.20, 0.0, 0.12],
+        [0.0, 0.30, 0.28, 0.0, 0.12],
         0.60,
     ),
     gs!(
@@ -1561,7 +1573,7 @@ const MED_GROUNDCOVER: &[GroundcoverSpeciesDef] = &[
         [1.05, 1.75],
         1.027,
         0.371,
-        [0.10, 0.20, 0.10, 0.0, 0.03],
+        [0.10, 0.20, 0.14, 0.0, 0.03],
         0.50,
     ),
     gs!(
@@ -2396,6 +2408,9 @@ pub const ROAD_CLEARANCE_MAX_DZ_M: f32 = 4.0;
 /// Conservative safety margin (m) rasterized around every ground/Section-1 road triangle so
 /// grass tufts and roadside stones never sprout through asphalt edges or inner apexes.
 pub const ROAD_SAFETY_MARGIN_M: f32 = 0.30;
+/// Tighter road-triangle rasterization safety margin (m) for unpaved gravel stages with zero
+/// curbs so roadside grass populates narrow dirt/gravel shoulders without letting wide tufts overhang.
+pub const ROAD_GRAVEL_SAFETY_MARGIN_M: f32 = 0.18;
 /// Maximum horizontal route margin (m) for allocating the `0.5 m` road-clearance EDT grid
 /// (keeps memory bounded even when `SPLAT_GRASS_MAX_DIST_M` extends out to `380 m`).
 const ROAD_CLEARANCE_ROUTE_MARGIN_M: f32 = 185.0;
@@ -2411,22 +2426,28 @@ pub const WALL_CREST_ALLOWANCE_M: f32 = 0.30;
 const WALL_STEEP_MAX_ABS_NZ: f32 = 0.55;
 /// Minimum triangle vertical span (m) for wall-crest encoding so low curbs/parapets stay blocked.
 const WALL_CREST_MIN_TRI_HEIGHT_M: f32 = 0.5;
-/// Exclusion margin (m) around concrete gutter/curb triangles (`curb_tris`) for grass and shrubs
-/// (wide enough that 0.6–0.9 m blade canopies never overhang the concrete gutter lip).
-pub const CURB_EXCLUSION_MARGIN_M: f32 = 0.72;
+/// Exclusion margin (m) around concrete gutter/curb triangles (`curb_tris`) forced to `0.0 m` in
+/// `dist_m` (clears raw `.PWS` grass/shrubs out to `0.38 + half_cell_diag ≈ 0.73 m` while
+/// per-instance slope-aware clearance against [`RoadClearanceField::curb_dist_m`] handles wide or
+/// sloped tufts without stripping compact foreground bank grass at `0.75..1.58 m`).
+pub const CURB_EXCLUSION_MARGIN_M: f32 = 0.38;
 /// Vertical merge window (m) when reconciling curb triangles onto an excluded cell.
 pub const CURB_EXCLUSION_MAX_DZ_M: f32 = 1.5;
-/// Outer distance (m) propagated from `curb_tris` into `RoadClearanceField::dist_m` so stone and
-/// pebble groundcover (`>= 1.20 m` plus footprint) clears curbs without pushing grass past `0.72 m`.
-const CURB_STONE_PROPAGATE_MAX_M: f32 = 2.0;
+/// Outer unsigned horizontal distance (m) recorded in [`RoadClearanceField::curb_dist_m`] for
+/// per-instance slope-aware curb overhang clearance.
+const CURB_REACH_BAND_M: f32 = 3.5;
+/// Multiplier applied to slope-projected horizontal reach when testing `curb_dist_m`.
+const CURB_SLOPE_REACH_SCALE: f32 = 0.90;
+/// Fixed extra clearance pad (m) added beyond scaled slope-projected reach near curbs.
+const CURB_SLOPE_REACH_PAD_M: f32 = 0.15;
 /// Maximum horizontal BFS distance (m) for propagating road elevation `road_z_m` outward from
 /// masked road/lane cells (covers gap closing plus all grass/shrub/rock/tree clearance margins).
 const ROAD_Z_PROPAGATE_MAX_M: f32 = 8.0;
 
 struct ExclusionTriRule {
     excl_margin: f32,
-    propagate_max: f32,
     merge_max_dz: f32,
+    record_curb_dist: bool,
 }
 
 /// Sampled 0.5 m road-footprint clearance distance field (meters to the nearest closed road
@@ -2441,6 +2462,9 @@ pub struct RoadClearanceField {
     /// Road elevation (WRCG meters) propagated from the nearest road/lane cell (`f32::NAN` when
     /// unavailable, in which case [`Self::sample_dist_3d_m`] falls back to 2D `dist_m`).
     pub road_z_m: Vec<f32>,
+    /// Unsigned horizontal distance (m) to the nearest concrete gutter/curb triangle within
+    /// [`CURB_REACH_BAND_M`] (`f32::INFINITY` outside the band or when empty/unpopulated).
+    pub curb_dist_m: Vec<f32>,
     pub has_road: bool,
 }
 
@@ -2495,21 +2519,55 @@ impl RoadClearanceField {
         self.dist_m[idx]
     }
 
+    /// Propagated road surface elevation (m) at `(x_m, y_m)`, or `None` if outside the grid or unknown.
+    #[must_use]
+    pub fn sample_road_z_m(&self, x_m: f32, y_m: f32) -> Option<f32> {
+        let idx = self.cell_index(x_m, y_m)?;
+        let rz = *self.road_z_m.get(idx)?;
+        rz.is_finite().then_some(rz)
+    }
+
+    /// Unsigned horizontal distance (m) from `(x_m, y_m, z_m)` to the nearest concrete gutter/curb
+    /// triangle within [`CURB_REACH_BAND_M`] (`3.5 m`) and [`ROAD_CLEARANCE_MAX_DZ_M`] (`4.0 m`)
+    /// vertically. Returns `f32::INFINITY` when outside the grid, vertically separated, or when
+    /// `curb_dist_m` is empty or no curb lies within the `3.5 m` probe band.
+    #[must_use]
+    pub fn sample_curb_dist_3d_m(&self, x_m: f32, y_m: f32, z_m: f32) -> f32 {
+        let Some(idx) = self.cell_index(x_m, y_m) else {
+            return f32::INFINITY;
+        };
+        let Some(&d_curb) = self.curb_dist_m.get(idx) else {
+            return f32::INFINITY;
+        };
+        if !d_curb.is_finite() || d_curb >= CURB_REACH_BAND_M {
+            return f32::INFINITY;
+        }
+        if z_m.is_finite()
+            && let Some(&rz) = self.road_z_m.get(idx)
+            && rz.is_finite()
+            && (z_m - rz).abs() > ROAD_CLEARANCE_MAX_DZ_M
+        {
+            return f32::INFINITY;
+        }
+        d_curb
+    }
+
     /// Rasterize retaining-wall (`wall_tris`) and concrete gutter/curb (`curb_tris`) exclusions
     /// into this field in place, keeping existing struct fields backwards-compatible.
     ///
-    /// - Cells within [`WALL_EXCLUSION_MARGIN_M`] (`0.65 m`, expanded by half a cell so jittered
-    ///   roots cannot leak onto battered masonry faces) of `wall_tris` are forced to `0.0 m`.
-    ///   For steep/vertical retaining walls (`|n.z| < 0.55`, height `>= 0.5 m`), `road_z_m` encodes
-    ///   the wall-crest cutoff so foliage perched at or above `wall_crest_z - 0.30 m` survives
-    ///   while vertical masonry faces (and any pre-existing road elevation in that cell) stay
-    ///   blocked.
-    /// - Cells within [`CURB_EXCLUSION_MARGIN_M`] (`0.72 m`, expanded by half a cell) of
-    ///   `curb_tris` are forced to `0.0 m`, and distances up to `2.0 m` outside curbs are lowered
-    ///   to curb distance so stone/pebble groundcover (`>= 1.20 m`) clears curbs while grass keeps
-    ///   growing beyond `0.72 m`.
+    /// - Cells within [`WALL_EXCLUSION_MARGIN_M`] (`0.65 m`, expanded by half a cell diagonal so
+    ///   jittered roots cannot leak onto battered masonry faces) of `wall_tris` are forced to
+    ///   `0.0 m`. For steep/vertical retaining walls (`|n.z| < 0.55`, height `>= 0.5 m`), `road_z_m`
+    ///   encodes the wall-crest cutoff so foliage perched at or above `wall_crest_z - 0.30 m`
+    ///   survives while vertical masonry faces (and any pre-existing road elevation in that cell)
+    ///   stay blocked.
+    /// - Cells within [`CURB_EXCLUSION_MARGIN_M`] (`0.38 m`, expanded by the half-cell diagonal) of
+    ///   `curb_tris` are forced to `0.0 m` in `dist_m` (clearing raw `.PWS` grass/shrubs near curbs).
+    ///   Unsigned horizontal distances `(d_center - half_cell_diag).max(0.0)` are recorded into
+    ///   `curb_dist_m` across [`CURB_REACH_BAND_M`] (`3.5 m`) without subtracting margin from
+    ///   `dist_m`, enabling per-instance slope-aware clearance for wide or sloped grass/shrubs.
     /// - Because [`RoadClearanceField`] stores a single `road_z_m` per cell,
-    ///   [`Self::sample_dist_3d_m`] still gates vertical separation by
+    ///   [`Self::sample_dist_3d_m`] and [`Self::sample_curb_dist_3d_m`] gate vertical separation by
     ///   [`ROAD_CLEARANCE_MAX_DZ_M`] (`4.0 m`), while merging onto an already-zero cell uses
     ///   [`WALL_EXCLUSION_MAX_DZ_M`] (`4.0 m`) / [`CURB_EXCLUSION_MAX_DZ_M`] (`1.5 m`).
     pub fn apply_wall_and_curb_exclusions(
@@ -2522,8 +2580,8 @@ impl RoadClearanceField {
             curb_tris,
             &ExclusionTriRule {
                 excl_margin: CURB_EXCLUSION_MARGIN_M,
-                propagate_max: CURB_STONE_PROPAGATE_MAX_M,
                 merge_max_dz: CURB_EXCLUSION_MAX_DZ_M,
+                record_curb_dist: true,
             },
             None,
         );
@@ -2532,8 +2590,8 @@ impl RoadClearanceField {
     fn apply_wall_exclusion(&mut self, wall_tris: &[([f32; 3], [f32; 3], [f32; 3])]) {
         let rule = ExclusionTriRule {
             excl_margin: WALL_EXCLUSION_MARGIN_M,
-            propagate_max: WALL_EXCLUSION_MARGIN_M,
             merge_max_dz: WALL_EXCLUSION_MAX_DZ_M,
+            record_curb_dist: false,
         };
         let steep_cells = self.collect_steep_wall_crest_cells(wall_tris, &rule);
         let skip = (!steep_cells.is_empty()).then_some(&steep_cells);
@@ -2571,7 +2629,7 @@ impl RoadClearanceField {
             return out;
         }
         let cell = self.cell_m;
-        let excl_cutoff = rule.excl_margin + 0.5 * cell;
+        let excl_cutoff = rule.excl_margin + 0.5 * cell * std::f32::consts::SQRT_2;
         let max_x_bound = self.origin_m[0] + self.width as f32 * cell;
         let max_y_bound = self.origin_m[1] + self.height as f32 * cell;
         for &(ta, tb, tc) in tris {
@@ -2648,10 +2706,17 @@ impl RoadClearanceField {
         if self.road_z_m.len() < cells {
             self.road_z_m.resize(cells, f32::NAN);
         }
+        if rule.record_curb_dist && self.curb_dist_m.len() < cells {
+            self.curb_dist_m.resize(cells, f32::INFINITY);
+        }
         let cell = self.cell_m;
-        let half_cell = 0.5 * cell;
-        let excl_cutoff = rule.excl_margin + half_cell;
-        let pad_m = rule.propagate_max.max(rule.excl_margin) + half_cell;
+        let half_cell_diag = 0.5 * cell * std::f32::consts::SQRT_2;
+        let excl_cutoff = rule.excl_margin + half_cell_diag;
+        let pad_m = if rule.record_curb_dist {
+            CURB_REACH_BAND_M.max(rule.excl_margin)
+        } else {
+            rule.excl_margin
+        } + half_cell_diag;
         let max_x_bound = self.origin_m[0] + self.width as f32 * cell;
         let max_y_bound = self.origin_m[1] + self.height as f32 * cell;
         let mut modified = false;
@@ -2693,27 +2758,15 @@ impl RoadClearanceField {
                     }
                     let px = self.origin_m[0] + (gx as f32 + 0.5) * cell;
                     let (d_center, tri_z) = closest_point_dist_and_z_to_tri_xy(px, py, a, b, c);
-                    if d_center <= excl_cutoff {
-                        let was_zero = self.dist_m[idx] <= 0.0;
-                        self.dist_m[idx] = 0.0;
-                        if tri_z.is_finite() {
-                            let existing = self.road_z_m[idx];
-                            if existing.is_nan() || !was_zero {
-                                self.road_z_m[idx] = tri_z;
-                            } else if (existing - tri_z).abs() <= rule.merge_max_dz {
-                                self.road_z_m[idx] = f32::midpoint(existing, tri_z);
-                            }
-                        }
+                    if self.apply_tri_exclusion_cell(
+                        idx,
+                        d_center,
+                        tri_z,
+                        excl_cutoff,
+                        half_cell_diag,
+                        rule,
+                    ) {
                         modified = true;
-                    } else if rule.propagate_max > rule.excl_margin {
-                        let eff_d = (d_center - half_cell).max(rule.excl_margin);
-                        if eff_d <= rule.propagate_max && eff_d < self.dist_m[idx] {
-                            self.dist_m[idx] = eff_d;
-                            if self.road_z_m[idx].is_nan() && tri_z.is_finite() {
-                                self.road_z_m[idx] = tri_z;
-                            }
-                            modified = true;
-                        }
                     }
                 }
             }
@@ -2721,6 +2774,50 @@ impl RoadClearanceField {
         if modified {
             self.has_road = true;
         }
+    }
+
+    fn apply_tri_exclusion_cell(
+        &mut self,
+        idx: usize,
+        d_center: f32,
+        tri_z: f32,
+        excl_cutoff: f32,
+        half_cell_diag: f32,
+        rule: &ExclusionTriRule,
+    ) -> bool {
+        let existing = self.road_z_m[idx];
+        let z_near = !existing.is_finite()
+            || !tri_z.is_finite()
+            || (existing - tri_z).abs() <= rule.merge_max_dz;
+        if d_center <= excl_cutoff {
+            let was_zero = self.dist_m[idx] <= 0.0;
+            self.dist_m[idx] = 0.0;
+            if tri_z.is_finite() {
+                if existing.is_nan() || !was_zero {
+                    self.road_z_m[idx] = tri_z;
+                } else if z_near {
+                    self.road_z_m[idx] = f32::midpoint(existing, tri_z);
+                }
+            }
+            if rule.record_curb_dist {
+                let d_curb = (d_center - half_cell_diag).max(0.0);
+                if z_near && d_curb < self.curb_dist_m[idx] {
+                    self.curb_dist_m[idx] = d_curb;
+                }
+            }
+            return true;
+        }
+        if rule.record_curb_dist {
+            let d_curb = (d_center - half_cell_diag).max(0.0);
+            if d_curb < CURB_REACH_BAND_M && z_near && d_curb < self.curb_dist_m[idx] {
+                self.curb_dist_m[idx] = d_curb;
+                if existing.is_nan() && tri_z.is_finite() {
+                    self.road_z_m[idx] = tri_z;
+                }
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -2838,6 +2935,7 @@ struct RoadMaskRaster<'a> {
     h: usize,
     origin_m: [f32; 2],
     cell_m: f32,
+    safety_margin_m: f32,
 }
 
 fn is_road_prm_asset(asset: &ExtractedPrmAsset) -> bool {
@@ -2867,16 +2965,79 @@ fn is_road_prm_asset(asset: &ExtractedPrmAsset) -> bool {
         .any(|tok| up.contains(tok))
 }
 
+fn rasterize_tri_into_mask(
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    sample_ground_z: &impl Fn(f32, f32) -> f32,
+    raster: &mut RoadMaskRaster<'_>,
+) -> bool {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+        return false;
+    }
+    let w = raster.w;
+    let h = raster.h;
+    let origin_m = raster.origin_m;
+    let cell_m = raster.cell_m;
+    let pad_m = raster.safety_margin_m + 0.5 * cell_m;
+    let min_x = a.x.min(b.x).min(c.x) - pad_m;
+    let max_x = a.x.max(b.x).max(c.x) + pad_m;
+    let min_y = a.y.min(b.y).min(c.y) - pad_m;
+    let max_y = a.y.max(b.y).max(c.y) + pad_m;
+    if max_x < origin_m[0]
+        || max_y < origin_m[1]
+        || min_x > origin_m[0] + w as f32 * cell_m
+        || min_y > origin_m[1] + h as f32 * cell_m
+    {
+        return false;
+    }
+    let gx0 = ((min_x - origin_m[0]) / cell_m).floor().max(0.0) as isize;
+    let gx1 = (((max_x - origin_m[0]) / cell_m).ceil() as isize).min(w as isize - 1);
+    let gy0 = ((min_y - origin_m[1]) / cell_m).floor().max(0.0) as isize;
+    let gy1 = (((max_y - origin_m[1]) / cell_m).ceil() as isize).min(h as isize - 1);
+    let mut hit = false;
+    for gy in gy0..=gy1 {
+        let py = origin_m[1] + (gy as f32 + 0.5) * cell_m;
+        for gx in gx0..=gx1 {
+            let px = origin_m[0] + (gx as f32 + 0.5) * cell_m;
+            // Exact closest-point distance & edge-clamped Z prevent both zero-margin
+            // inner-apex leaks and wild barycentric Z extrapolation on steep ramps.
+            let (d_center, z) = closest_point_dist_and_z_to_tri_xy(px, py, a, b, c);
+            if d_center <= pad_m {
+                let idx = gy as usize * w + gx as usize;
+                raster.mask[idx] = true;
+                hit = true;
+                if z.is_finite() {
+                    let cnt = raster.z_cnt[idx];
+                    if cnt == 0 {
+                        raster.z_sum[idx] = z;
+                        raster.z_cnt[idx] = 1;
+                    } else {
+                        let avg = raster.z_sum[idx] / cnt as f32;
+                        if (z - avg).abs() <= ROAD_CLEARANCE_MAX_DZ_M * 0.75 {
+                            raster.z_sum[idx] += z;
+                            raster.z_cnt[idx] = cnt.saturating_add(1);
+                        } else {
+                            let ground_z = sample_ground_z(px, py);
+                            if ground_z.is_finite() && (z - ground_z).abs() < (avg - ground_z).abs()
+                            {
+                                raster.z_sum[idx] = z;
+                                raster.z_cnt[idx] = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hit
+}
+
 fn rasterize_prm_roads_into_mask(
     prm_assets: &[ExtractedPrmAsset],
     sample_ground_z: &impl Fn(f32, f32) -> f32,
     raster: &mut RoadMaskRaster<'_>,
 ) -> bool {
-    let w = raster.w;
-    let h = raster.h;
-    let origin_m = raster.origin_m;
-    let cell_m = raster.cell_m;
-    let pad_m = ROAD_SAFETY_MARGIN_M + 0.5 * cell_m;
     let mut any_road = false;
     for asset in prm_assets {
         if !is_road_prm_asset(asset) {
@@ -2897,60 +3058,33 @@ fn rasterize_prm_roads_into_mask(
                     let a = xf.transform_point3(Vec3::from_array(sub.positions[i0]));
                     let b = xf.transform_point3(Vec3::from_array(sub.positions[i1]));
                     let c = xf.transform_point3(Vec3::from_array(sub.positions[i2]));
-                    let min_x = a.x.min(b.x).min(c.x) - pad_m;
-                    let max_x = a.x.max(b.x).max(c.x) + pad_m;
-                    let min_y = a.y.min(b.y).min(c.y) - pad_m;
-                    let max_y = a.y.max(b.y).max(c.y) + pad_m;
-                    if max_x < origin_m[0]
-                        || max_y < origin_m[1]
-                        || min_x > origin_m[0] + w as f32 * cell_m
-                        || min_y > origin_m[1] + h as f32 * cell_m
-                    {
-                        continue;
-                    }
-                    let gx0 = ((min_x - origin_m[0]) / cell_m).floor().max(0.0) as isize;
-                    let gx1 =
-                        (((max_x - origin_m[0]) / cell_m).ceil() as isize).min(w as isize - 1);
-                    let gy0 = ((min_y - origin_m[1]) / cell_m).floor().max(0.0) as isize;
-                    let gy1 =
-                        (((max_y - origin_m[1]) / cell_m).ceil() as isize).min(h as isize - 1);
-                    for gy in gy0..=gy1 {
-                        let py = origin_m[1] + (gy as f32 + 0.5) * cell_m;
-                        for gx in gx0..=gx1 {
-                            let px = origin_m[0] + (gx as f32 + 0.5) * cell_m;
-                            // Exact closest-point distance & edge-clamped Z prevent both zero-margin
-                            // inner-apex leaks and wild barycentric Z extrapolation on steep ramps.
-                            let (d_center, z) = closest_point_dist_and_z_to_tri_xy(px, py, a, b, c);
-                            if d_center <= pad_m {
-                                let idx = gy as usize * w + gx as usize;
-                                raster.mask[idx] = true;
-                                any_road = true;
-                                if z.is_finite() {
-                                    let cnt = raster.z_cnt[idx];
-                                    if cnt == 0 {
-                                        raster.z_sum[idx] = z;
-                                        raster.z_cnt[idx] = 1;
-                                    } else {
-                                        let avg = raster.z_sum[idx] / cnt as f32;
-                                        if (z - avg).abs() <= ROAD_CLEARANCE_MAX_DZ_M * 0.75 {
-                                            raster.z_sum[idx] += z;
-                                            raster.z_cnt[idx] = cnt.saturating_add(1);
-                                        } else {
-                                            let ground_z = sample_ground_z(px, py);
-                                            if ground_z.is_finite()
-                                                && (z - ground_z).abs() < (avg - ground_z).abs()
-                                            {
-                                                raster.z_sum[idx] = z;
-                                                raster.z_cnt[idx] = 1;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if rasterize_tri_into_mask(a, b, c, sample_ground_z, raster) {
+                        any_road = true;
                     }
                 }
             }
+        }
+    }
+    any_road
+}
+
+fn rasterize_world_tris_into_mask(
+    tris: &[WorldTri],
+    sample_ground_z: &impl Fn(f32, f32) -> f32,
+    raster: &mut RoadMaskRaster<'_>,
+) -> bool {
+    let mut any_road = false;
+    for &(pa, pb, pc) in tris {
+        let a = Vec3::from_array(pa);
+        let b = Vec3::from_array(pb);
+        let c = Vec3::from_array(pc);
+        if !(a.is_finite() && b.is_finite() && c.is_finite())
+            || (b - a).cross(c - a).length_squared() <= 1e-10
+        {
+            continue;
+        }
+        if rasterize_tri_into_mask(a, b, c, sample_ground_z, raster) {
+            any_road = true;
         }
     }
     any_road
@@ -2970,6 +3104,7 @@ fn point_near_tri_2d(px: f32, py: f32, a: [f32; 2], b: [f32; 2], c: [f32; 2]) ->
 
 fn road_clearance_region(
     prm_assets: &[ExtractedPrmAsset],
+    extra_road_tris: &[WorldTri],
     route: &[RoutePoint],
     terrain_window: Option<([f32; 2], f32)>,
 ) -> Option<([f32; 2], usize, usize)> {
@@ -3013,6 +3148,23 @@ fn road_clearance_region(
                     any_road = true;
                 }
             }
+        }
+    }
+    for &(pa, pb, pc) in extra_road_tris {
+        let a = Vec3::from_array(pa);
+        let b = Vec3::from_array(pb);
+        let c = Vec3::from_array(pc);
+        if !(a.is_finite() && b.is_finite() && c.is_finite())
+            || (b - a).cross(c - a).length_squared() <= 1e-10
+        {
+            continue;
+        }
+        for q in [a, b, c] {
+            road_min[0] = road_min[0].min(q.x);
+            road_min[1] = road_min[1].min(q.y);
+            road_max[0] = road_max[0].max(q.x);
+            road_max[1] = road_max[1].max(q.y);
+            any_road = true;
         }
     }
     if any_road {
@@ -3151,9 +3303,10 @@ fn propagate_road_z_m(
     }
 }
 
-/// Build the shared 0.5 m road-footprint clearance field: PRM road collision mask, morphological
-/// closing over junction mouths/road-piece gaps (`ROAD_GAP_CLOSE_M`), off-road route-lane bare
-/// band (`ROAD_ROUTE_LANE_M`), propagated road elevation `road_z_m`, and exact EDT distance in meters.
+/// Build the shared 0.5 m road-footprint clearance field using the default
+/// [`ROAD_SAFETY_MARGIN_M`]: PRM road collision mask, morphological closing over junction
+/// mouths/road-piece gaps (`ROAD_GAP_CLOSE_M`), off-road route-lane bare band (`ROAD_ROUTE_LANE_M`),
+/// propagated road elevation `road_z_m`, and exact EDT distance in meters.
 #[must_use]
 pub fn build_road_clearance_field(
     prm_assets: &[ExtractedPrmAsset],
@@ -3161,7 +3314,54 @@ pub fn build_road_clearance_field(
     terrain_window: Option<([f32; 2], f32)>,
     sample_ground_z: impl Fn(f32, f32) -> f32,
 ) -> Option<RoadClearanceField> {
-    let (origin_m, width, height) = road_clearance_region(prm_assets, route, terrain_window)?;
+    build_road_clearance_field_with_margin(
+        prm_assets,
+        route,
+        terrain_window,
+        ROAD_SAFETY_MARGIN_M,
+        sample_ground_z,
+    )
+}
+
+/// Variant of [`build_road_clearance_field`] allowing an explicit road-triangle rasterization
+/// margin (pass [`ROAD_GRAVEL_SAFETY_MARGIN_M`] for unpaved gravel stages with zero curbs).
+#[must_use]
+pub fn build_road_clearance_field_with_margin(
+    prm_assets: &[ExtractedPrmAsset],
+    route: &[RoutePoint],
+    terrain_window: Option<([f32; 2], f32)>,
+    road_safety_margin_m: f32,
+    sample_ground_z: impl Fn(f32, f32) -> f32,
+) -> Option<RoadClearanceField> {
+    build_road_clearance_field_with_extra_roads(
+        prm_assets,
+        &[],
+        route,
+        terrain_window,
+        road_safety_margin_m,
+        sample_ground_z,
+    )
+}
+
+/// Variant of [`build_road_clearance_field_with_margin`] that also rasterizes additional WRCG
+/// world-meter road triangles (such as baked `Section 1` visual road ribbons wider than raw
+/// `.PRM` meshes) into the shared road-clearance mask.
+#[must_use]
+pub fn build_road_clearance_field_with_extra_roads(
+    prm_assets: &[ExtractedPrmAsset],
+    extra_road_tris: &[WorldTri],
+    route: &[RoutePoint],
+    terrain_window: Option<([f32; 2], f32)>,
+    road_safety_margin_m: f32,
+    sample_ground_z: impl Fn(f32, f32) -> f32,
+) -> Option<RoadClearanceField> {
+    let safety_margin_m = if road_safety_margin_m.is_finite() {
+        road_safety_margin_m.max(0.0)
+    } else {
+        ROAD_SAFETY_MARGIN_M
+    };
+    let (origin_m, width, height) =
+        road_clearance_region(prm_assets, extra_road_tris, route, terrain_window)?;
     let cell = ROAD_MASK_CELL_M;
     let cells = width * height;
     let mut on_road = vec![false; cells];
@@ -3175,8 +3375,12 @@ pub fn build_road_clearance_field(
         h: height,
         origin_m,
         cell_m: cell,
+        safety_margin_m,
     };
-    let has_road = rasterize_prm_roads_into_mask(prm_assets, &sample_ground_z, &mut raster);
+    let prm_has_road = rasterize_prm_roads_into_mask(prm_assets, &sample_ground_z, &mut raster);
+    let extra_has_road =
+        rasterize_world_tris_into_mask(extra_road_tris, &sample_ground_z, &mut raster);
+    let has_road = prm_has_road || extra_has_road;
     if !has_road {
         return Some(RoadClearanceField {
             origin_m,
@@ -3185,6 +3389,7 @@ pub fn build_road_clearance_field(
             height,
             dist_m: vec![f32::INFINITY; cells],
             road_z_m: Vec::new(),
+            curb_dist_m: vec![f32::INFINITY; cells],
             has_road: false,
         });
     }
@@ -3217,6 +3422,7 @@ pub fn build_road_clearance_field(
         height,
         dist_m,
         road_z_m,
+        curb_dist_m: vec![f32::INFINITY; cells],
         has_road: true,
     })
 }
@@ -4042,6 +4248,92 @@ pub const SPLAT_GRASS_ROAD_CLEAR_M: f32 = 0.10;
 /// Stem-footprint fraction of a grass mesh's full XY radius kept clear of the road mask so
 /// outer blades feather naturally to curbs while keeping 100% of roots off the pavement.
 pub const SPLAT_GRASS_FOOTPRINT_SHARE: f32 = 0.45;
+/// Bare margin between a plant's stem footprint and an unpaved gravel road edge (m).
+pub const SPLAT_GRASS_GRAVEL_ROAD_CLEAR_M: f32 = 0.10;
+/// Bare margin between a plant's stem footprint and an unpaved gravel road edge (m) on
+/// non-Mediterranean, non-Portugal gravel stages (`ee_ss2`, etc.) so overhanging blades never
+/// reach onto bare gravel shoulders or ditches (`d_s1 = 1.15..1.61 m`).
+pub const SPLAT_GRASS_NON_MED_GRAVEL_ROAD_CLEAR_M: f32 = 1.05;
+/// Bare margin preserved for Portugal (`pt_ss4`) gravel stages whose roadside bushes already
+/// passed visual QA at `0.70 m` without thinning verge lushness.
+pub const SPLAT_GRASS_PORTUGAL_GRAVEL_ROAD_CLEAR_M: f32 = 0.70;
+/// Stem-footprint fraction kept clear of unpaved gravel road edges on non-Mediterranean stages.
+pub const SPLAT_GRASS_NON_MED_GRAVEL_FOOTPRINT_SHARE: f32 = 0.75;
+/// Extra buffer (m) beyond [`non_med_gravel_road_clear_m`] below which non-Mediterranean gravel
+/// stages suppress verge density boost and `verge_weight` / `verge_mix_weight` (`1.20 m` for
+/// Portugal, `1.55 m` for Estonia/`CentralEurope`/other temperate-northern-alpine gravel stages).
+const SPLAT_NON_MED_GRAVEL_VERGE_SUPPRESS_PAD_M: f32 = 0.50;
+/// Maximum height above the propagated road surface (m) treated as a low road-level
+/// shoulder/ditch apron for non-Mediterranean gravel clearance (`ee_06`: `+0.04..+0.38 m`,
+/// `ee_07`: `+0.29..+0.55 m`). Elevated grassy cut-banks (`ee_03`: `+0.62..+2.09 m`) stay
+/// on normal clearance with full verge boost.
+pub const NON_MED_GRAVEL_SHOULDER_MAX_DZ_M: f32 = 0.58;
+
+/// True when `(x_m, y_m, z_m)` lies on a low road-level shoulder/ditch apron
+/// (`z_m - road_z < NON_MED_GRAVEL_SHOULDER_MAX_DZ_M`, or road elevation unknown) rather than
+/// up on an elevated grassy cut-bank (`ee_03`: `dz = +0.62..+2.09 m`).
+#[must_use]
+pub fn is_at_gravel_shoulder_elevation(
+    road_clearance: Option<&RoadClearanceField>,
+    x_m: f32,
+    y_m: f32,
+    z_m: f32,
+) -> bool {
+    let Some(rz) = road_clearance.and_then(|rc| rc.sample_road_z_m(x_m, y_m)) else {
+        return true;
+    };
+    !z_m.is_finite() || (z_m - rz) < NON_MED_GRAVEL_SHOULDER_MAX_DZ_M
+}
+
+/// Region-specific bare-shoulder road clearance (m) for non-Mediterranean gravel stages:
+/// keeps Portugal (`pt_ss4`) at `0.70 m` while widening Estonia/`CentralEurope` and other
+/// temperate/northern/alpine gravel stages to `1.05 m`.
+#[must_use]
+pub const fn non_med_gravel_road_clear_m(region: FoliageRegion) -> f32 {
+    match region {
+        FoliageRegion::Portugal => SPLAT_GRASS_PORTUGAL_GRAVEL_ROAD_CLEAR_M,
+        _ => SPLAT_GRASS_NON_MED_GRAVEL_ROAD_CLEAR_M,
+    }
+}
+
+const fn non_med_gravel_verge_suppress_m(region: FoliageRegion) -> f32 {
+    non_med_gravel_road_clear_m(region) + SPLAT_NON_MED_GRAVEL_VERGE_SUPPRESS_PAD_M
+}
+
+/// True for temperate/northern/alpine foliage regions whose gravel stages use wider bare-shoulder
+/// clearance ([`non_med_gravel_road_clear_m`] + `0.75 * reach`) without altering
+/// Mediterranean (`gr_ss3`), `AridDesert` (`ar_ss2`), `Savanna`, or `EastAsia`.
+#[must_use]
+pub const fn uses_non_med_gravel_shoulder_clearance(region: FoliageRegion) -> bool {
+    matches!(
+        region,
+        FoliageRegion::CentralEurope
+            | FoliageRegion::Wales
+            | FoliageRegion::TemperateRainforest
+            | FoliageRegion::Portugal
+            | FoliageRegion::Alpine
+            | FoliageRegion::NordicSnow
+    )
+}
+/// Stem-footprint fraction kept clear of unpaved gravel road edges for compact grass tufts
+/// (`radius_m < 0.75 m`) when `gravel_verge_clearance` is enabled.
+pub const SPLAT_GRASS_GRAVEL_FOOTPRINT_SHARE: f32 = 0.65;
+/// Stem-footprint fraction kept clear of unpaved gravel road edges for medium-wide grass tufts
+/// (`0.75 m <= radius_m < 1.50 m`) so tufts never cantilever onto tyre tracks or shoulders.
+const SPLAT_GRASS_GRAVEL_MED_FOOTPRINT_SHARE: f32 = 0.90;
+/// Stem-footprint fraction kept clear of unpaved gravel road edges for wide grass carpets
+/// (`radius_m >= 1.50 m`, e.g. `SM_WildGrassElatia01Wide`) so mats never shelf over road edges.
+const SPLAT_GRASS_GRAVEL_WIDE_FOOTPRINT_SHARE: f32 = 1.05;
+
+fn gravel_footprint_share(radius_m: f32) -> f32 {
+    if radius_m >= 1.5 {
+        SPLAT_GRASS_GRAVEL_WIDE_FOOTPRINT_SHARE
+    } else if radius_m >= 0.75 {
+        SPLAT_GRASS_GRAVEL_MED_FOOTPRINT_SHARE
+    } else {
+        SPLAT_GRASS_GRAVEL_FOOTPRINT_SHARE
+    }
+}
 /// Resolution of the road-footprint mask / EDT field (m), matching legacy 0.5 m texels.
 pub const ROAD_MASK_CELL_M: f32 = 0.5;
 /// Morphological closing radius (m) that seals tiny road-mesh cracks up to `1.0 m` wide without
@@ -4064,6 +4356,44 @@ pub const MAX_TOTAL_GRASS_INSTANCES: usize = 650_000;
 pub const GRASS_PRIORITY_ROUTE_DIST_M: f32 = 25.0;
 /// Road-edge priority band (m) within which 100% of grass is retained before thinning far slopes.
 pub const GRASS_PRIORITY_ROAD_DIST_M: f32 = 15.0;
+/// Immediate roadside verge band (m) protected ahead of all other tiers when grass hits the cap.
+pub const GRASS_VERGE_PROTECT_ROAD_DIST_M: f32 = 6.0;
+/// Outer road distance (m) where Tier 0 verge priority smoothly tapers down to `non_verge_scale`.
+pub const GRASS_VERGE_RAMP_END_ROAD_DIST_M: f32 = 16.0;
+/// Maximum retention-scale advantage granted to the immediate roadside verge over Tier 0
+/// non-verge cells so `d_road > 6 m` meadows are never starved into visible clearing cliffs.
+const GRASS_VERGE_MAX_PRIORITY_RATIO: f64 = 1.5;
+
+fn verge_priority_blend_weight(road_dist_m: f32) -> f64 {
+    if road_dist_m <= GRASS_VERGE_PROTECT_ROAD_DIST_M {
+        1.0
+    } else if road_dist_m >= GRASS_VERGE_RAMP_END_ROAD_DIST_M || !road_dist_m.is_finite() {
+        0.0
+    } else {
+        let t = f64::from(
+            (road_dist_m - GRASS_VERGE_PROTECT_ROAD_DIST_M)
+                / (GRASS_VERGE_RAMP_END_ROAD_DIST_M - GRASS_VERGE_PROTECT_ROAD_DIST_M),
+        );
+        1.0 - t * t * (3.0 - 2.0 * t)
+    }
+}
+
+fn solve_tier0_capped_scales(
+    tier0_alloc: f64,
+    verge_expected: f64,
+    non_verge_expected: f64,
+) -> (f64, f64) {
+    let verge_scale = (tier0_alloc / verge_expected).clamp(0.0, 1.0);
+    let non_verge_scale =
+        ((tier0_alloc - verge_expected * verge_scale) / non_verge_expected).clamp(0.0, 1.0);
+    if verge_scale <= GRASS_VERGE_MAX_PRIORITY_RATIO * non_verge_scale {
+        return (verge_scale, non_verge_scale);
+    }
+    let denom = GRASS_VERGE_MAX_PRIORITY_RATIO * verge_expected + non_verge_expected;
+    let capped_non_verge = (tier0_alloc / denom).clamp(0.0, 1.0);
+    let capped_verge = (GRASS_VERGE_MAX_PRIORITY_RATIO * capped_non_verge).clamp(0.0, 1.0);
+    (capped_verge, capped_non_verge)
+}
 
 /// Distance-priority tier for grass budget allocation:
 /// - `0`: `route_dist_m <= 25 m` or `road_dist_m <= 15 m` (highest priority, retain 100% first)
@@ -4206,27 +4536,84 @@ fn build_coarse_route_index(route_ue_cm: &[[f64; 3]]) -> RouteBandIndex {
 }
 
 /// Bucket indices for [`cap_total_grass_instances_prioritized`]:
-/// `0..=2` match distance tiers `0..=2`, `3` = boosted non-fading Tier 3 (`80..380 m`),
-/// `4` = un-boosted `.PWS` / fading Tier 3 (`80..380 m`), `5` = beyond `380 m` (dropped first).
-const GRASS_CAP_BUCKETS: usize = 6;
+/// `0` = immediate roadside verge (`road_d <= 6.0 m`, protected ahead of all other tiers),
+/// `1` = remaining Tier 0 (`route_d <= 25 m` or `6.0 < road_d <= 15 m`),
+/// `2..=3` = Tiers `1..=2`, `4` = boosted non-fading Tier 3 (`80..380 m`),
+/// `5` = un-boosted `.PWS` / fading Tier 3 (`80..380 m`), `6` = beyond `380 m` (dropped first).
+const GRASS_CAP_BUCKETS: usize = 7;
 
 fn allocate_grass_cap_buckets(
     counts: [usize; GRASS_CAP_BUCKETS],
     max_total: usize,
+    prioritize_verge: bool,
 ) -> [usize; GRASS_CAP_BUCKETS] {
+    if !prioritize_verge {
+        let t0_total = counts[0].saturating_add(counts[1]);
+        let tier_counts = [
+            t0_total,
+            counts[2],
+            counts[3],
+            counts[4].saturating_add(counts[5]),
+        ];
+        let tier_caps = allocate_tier_caps(tier_counts, max_total);
+        let t0_cap = tier_caps[0];
+        let (keep_verge, keep_t0_rest) = if t0_total == 0 {
+            (0, 0)
+        } else if t0_cap >= t0_total {
+            (counts[0], counts[1])
+        } else {
+            let mut kv = ((counts[0] as u128 * t0_cap as u128) / t0_total as u128) as usize;
+            kv = kv.min(counts[0]).min(t0_cap);
+            let kr = t0_cap.saturating_sub(kv).min(counts[1]);
+            kv = t0_cap.saturating_sub(kr).min(counts[0]);
+            (kv, kr)
+        };
+        let keep_3a = counts[4].min(tier_caps[3]);
+        let keep_3b = counts[5].min(tier_caps[3] - keep_3a);
+        let used = keep_verge + keep_t0_rest + tier_caps[1] + tier_caps[2] + keep_3a + keep_3b;
+        let keep_beyond = counts[6].min(max_total.saturating_sub(used));
+        return [
+            keep_verge,
+            keep_t0_rest,
+            tier_caps[1],
+            tier_caps[2],
+            keep_3a,
+            keep_3b,
+            keep_beyond,
+        ];
+    }
+    let mut keep_verge = counts[0].min(max_total);
+    let remaining_cap = max_total.saturating_sub(keep_verge);
     let tier_counts = [
-        counts[0],
         counts[1],
         counts[2],
-        counts[3].saturating_add(counts[4]),
+        counts[3],
+        counts[4].saturating_add(counts[5]),
     ];
-    let tier_caps = allocate_tier_caps(tier_counts, max_total);
-    let keep_3a = counts[3].min(tier_caps[3]);
-    let keep_3b = counts[4].min(tier_caps[3] - keep_3a);
-    let used = tier_caps[0] + tier_caps[1] + tier_caps[2] + keep_3a + keep_3b;
-    let keep_beyond = counts[5].min(max_total.saturating_sub(used));
+    let tier_caps = allocate_tier_caps(tier_counts, remaining_cap);
+    let mut keep_t0_rest = tier_caps[0];
+    if counts[0] > 0 && counts[1] > 0 {
+        let v = counts[0] as f64;
+        let n = counts[1] as f64;
+        let r_verge = keep_verge as f64 / v;
+        let r_rest = keep_t0_rest as f64 / n;
+        if r_verge > GRASS_VERGE_MAX_PRIORITY_RATIO * r_rest {
+            let t0_budget = keep_verge + keep_t0_rest;
+            let (new_v, _) = solve_tier0_capped_scales(t0_budget as f64, v, n);
+            let mut next_verge = ((v * new_v).floor() as usize).min(counts[0]);
+            let next_rest = t0_budget.saturating_sub(next_verge).min(counts[1]);
+            next_verge = t0_budget.saturating_sub(next_rest).min(counts[0]);
+            keep_verge = next_verge;
+            keep_t0_rest = next_rest;
+        }
+    }
+    let keep_3a = counts[4].min(tier_caps[3]);
+    let keep_3b = counts[5].min(tier_caps[3] - keep_3a);
+    let used = keep_verge + keep_t0_rest + tier_caps[1] + tier_caps[2] + keep_3a + keep_3b;
+    let keep_beyond = counts[6].min(max_total.saturating_sub(used));
     [
-        tier_caps[0],
+        keep_verge,
+        keep_t0_rest,
         tier_caps[1],
         tier_caps[2],
         keep_3a,
@@ -4244,8 +4631,11 @@ fn classify_grass_cap_bucket(
 ) -> usize {
     let road_d = sample_road_clearance_for_ue_cm(inst.position_cm, shift_m, road_clearance)
         .unwrap_or(f32::INFINITY);
-    if road_d <= GRASS_PRIORITY_ROAD_DIST_M {
+    if road_d <= GRASS_VERGE_PROTECT_ROAD_DIST_M {
         return 0;
+    }
+    if road_d <= GRASS_PRIORITY_ROAD_DIST_M {
+        return 1;
     }
     let route_d = route_idx
         .nearest_dist_cm(
@@ -4255,32 +4645,54 @@ fn classify_grass_cap_bucket(
         .map_or(f32::INFINITY, |d| (d * 0.01) as f32);
     let tier = grass_priority_tier(route_d, road_d);
     if tier < 3 {
-        return tier;
+        return tier + 1;
     }
     let within_overlook = route_idx.buckets.is_empty()
         || coarse_route_idx.within(inst.position_cm, f64::from(SPLAT_GRASS_MAX_DIST_M) * 100.0);
     if !within_overlook {
-        5
+        6
     } else if is_tier3_non_fading_grass_species(&inst.species)
         && inst.scale >= TIER3_BOOSTED_MIN_SCALE
     {
-        3
-    } else {
         4
+    } else {
+        5
     }
 }
 
-/// Roadside-first distance-prioritized grass budget cap: retains weighted shares across
-/// `0–25 m` (or `<= 15 m` from any road), `25–50 m`, `50–80 m`, and `80–380 m` overlooks.
-/// Inside `80–380 m`, boosted non-fading overlook clumps take priority over tiny un-boosted
-/// `.PWS` grass; instances beyond `380 m` are dropped first when over budget. Non-grass
-/// instances are always preserved. Returns the number of dropped grass instances.
+/// Roadside-first distance-prioritized grass budget cap: protects immediate roadside verge grass
+/// (`road_d <= 6.0 m`) first, then retains weighted shares across remaining `0–25 m` (or
+/// `<= 15 m` from any road), `25–50 m`, `50–80 m`, and `80–380 m` overlooks. Inside `80–380 m`,
+/// boosted non-fading overlook clumps take priority over tiny un-boosted `.PWS` grass; instances
+/// beyond `380 m` are dropped first when over budget. Non-grass instances are always preserved.
+/// Returns the number of dropped grass instances.
 pub fn cap_total_grass_instances_prioritized(
     instances: &mut Vec<FoliageInstance>,
     max_total: usize,
     route_ue_cm: &[[f64; 3]],
     road_clearance: Option<&RoadClearanceField>,
     shift_m: [f32; 3],
+) -> usize {
+    cap_total_grass_instances_prioritized_with_verge(
+        instances,
+        max_total,
+        route_ue_cm,
+        road_clearance,
+        shift_m,
+        true,
+    )
+}
+
+/// Variant of [`cap_total_grass_instances_prioritized`] controlling whether the `1.5×` Tier-0
+/// roadside verge split (`road_d <= 6.0 m`) is active. When `prioritize_verge` is `false`, all
+/// Tier-0 cells share one uniform retention ratio so open meadows stay unbroken under budget caps.
+pub fn cap_total_grass_instances_prioritized_with_verge(
+    instances: &mut Vec<FoliageInstance>,
+    max_total: usize,
+    route_ue_cm: &[[f64; 3]],
+    road_clearance: Option<&RoadClearanceField>,
+    shift_m: [f32; 3],
+    prioritize_verge: bool,
 ) -> usize {
     let grass_total = instances.iter().filter(|i| i.is_grass_species()).count();
     if grass_total <= max_total {
@@ -4291,7 +4703,7 @@ pub fn cap_total_grass_instances_prioritized(
     }
     let route_idx = RouteBandIndex::new(route_ue_cm, 4_000.0);
     let coarse_route_idx = build_coarse_route_index(route_ue_cm);
-    let mut buckets = vec![4u8; instances.len()];
+    let mut buckets = vec![5u8; instances.len()];
     let mut counts = [0usize; GRASS_CAP_BUCKETS];
     for (idx, inst) in instances.iter().enumerate() {
         if !inst.is_grass_species() {
@@ -4302,7 +4714,7 @@ pub fn cap_total_grass_instances_prioritized(
         buckets[idx] = b as u8;
         counts[b] += 1;
     }
-    let caps = allocate_grass_cap_buckets(counts, max_total);
+    let caps = allocate_grass_cap_buckets(counts, max_total, prioritize_verge);
     let mut seen = [0u64; GRASS_CAP_BUCKETS];
     let mut dropped = 0usize;
     let mut cursor = 0usize;
@@ -4792,6 +5204,15 @@ fn splat_base_weight(
     bare_verge: BareVergeBoost,
 ) -> f32 {
     let mut base = def.weights[ci];
+    // Gently dial back dark clump/field tufts right on dry Mediterranean gravel verges while
+    // leaving Grass/Dry/Forest hillsides untouched.
+    if bare_verge == BareVergeBoost::DryMed
+        && class == GroundcoverClass::GravelGrass
+        && edge > 0.0
+        && matches!(def.id, "gc_clump" | "gc_field")
+    {
+        base *= (1.0 - 0.6 * edge).clamp(0.0, 1.0);
+    }
     // Only short grass species receive a vegetated-verge boost (never tall reed species). On dry
     // Mediterranean stages, immediate Bare gravel/dirt edges (<= 4 m) receive golden straw and
     // drygrass05 tufts; on TemperateRainforest (NZ), immediate Bare verges next to tarmac receive
@@ -4819,10 +5240,54 @@ fn splat_base_weight(
     base
 }
 
+#[inline]
+fn bare_verge_factor(
+    road_dist_m: f32,
+    cls: GroundcoverClass,
+    bare_verge: BareVergeBoost,
+) -> (f32, f32) {
+    if bare_verge == BareVergeBoost::None
+        || cls != GroundcoverClass::Bare
+        || !road_dist_m.is_finite()
+        || road_dist_m > BARE_VERGE_BOOST_DIST_M
+    {
+        return (1.0, 0.0);
+    }
+    let falloff = (1.0 - road_dist_m.max(0.0) / BARE_VERGE_BOOST_DIST_M).clamp(0.0, 1.0);
+    let boost = if bare_verge == BareVergeBoost::DryMed {
+        1.0 + (splat_grass_verge_boost(road_dist_m) - 1.0) * falloff
+    } else {
+        1.0
+    };
+    (boost, falloff)
+}
+
+fn cell_non_med_verge_suppress_m(
+    grid: &SplatGrassGrid<'_>,
+    gx: usize,
+    gy: usize,
+    road_dist_m: f32,
+    base_suppress_m: Option<f32>,
+) -> Option<f32> {
+    let cutoff = base_suppress_m?;
+    if !road_dist_m.is_finite() || road_dist_m >= cutoff {
+        return None;
+    }
+    let cx = grid.origin_m[0] + (gx as f32 + 0.5) * grid.cell_m;
+    let cy = grid.origin_m[1] + (gy as f32 + 0.5) * grid.cell_m;
+    let fallback_z = grid.heights_m[gy * grid.width + gx];
+    let ground_z = grid
+        .surface_sampler
+        .and_then(|s| s.sample_z_and_normal(cx, cy))
+        .map_or(fallback_z, |(z, _)| z);
+    is_at_gravel_shoulder_elevation(grid.road_clearance, cx, cy, ground_z).then_some(cutoff)
+}
+
 fn build_splat_factors(
     grid: &SplatGrassGrid<'_>,
     classes: &[GroundcoverClass],
     bare_verge: BareVergeBoost,
+    non_med_verge_suppress_m: Option<f32>,
 ) -> (Vec<f32>, Vec<f32>) {
     let cells = grid.width * grid.height;
     let mut factor = vec![0.0f32; cells];
@@ -4832,24 +5297,32 @@ fn build_splat_factors(
         if fade <= 0.0 {
             continue;
         }
+        let road_d = grid.road_dist_m[idx];
         let cls = classes[idx];
+        let suppress_edge = cell_non_med_verge_suppress_m(
+            grid,
+            idx % grid.width,
+            idx / grid.width,
+            road_d,
+            non_med_verge_suppress_m,
+        )
+        .is_some();
         let veg = class_gets_verge_boost(cls);
-        let boost = if veg {
-            splat_grass_verge_boost(grid.road_dist_m[idx])
+        let (boost, bare_edge) = if suppress_edge {
+            (1.0, 0.0)
+        } else if veg {
+            (splat_grass_verge_boost(road_d), 0.0)
         } else {
-            1.0
+            bare_verge_factor(road_d, cls, bare_verge)
         };
         factor[idx] = fade * boost * SPLAT_GRASS_DENSITY_SCALE;
-        if veg {
-            edge[idx] = (1.0 - grid.road_dist_m[idx] / 6.0).clamp(0.0, 1.0);
-        } else if bare_verge != BareVergeBoost::None
-            && cls == GroundcoverClass::Bare
-            && grid.road_dist_m[idx].is_finite()
-            && grid.road_dist_m[idx] <= BARE_VERGE_BOOST_DIST_M
-        {
-            edge[idx] =
-                (1.0 - grid.road_dist_m[idx].max(0.0) / BARE_VERGE_BOOST_DIST_M).clamp(0.0, 1.0);
-        }
+        edge[idx] = if suppress_edge {
+            0.0
+        } else if veg {
+            (1.0 - road_d / 6.0).clamp(0.0, 1.0)
+        } else {
+            bare_edge
+        };
     }
     (factor, edge)
 }
@@ -4866,6 +5339,14 @@ const CLIFF_RIM_PROBE_DIST_M: f32 = 1.0;
 /// Maximum terrain drop (m) allowed `CLIFF_RIM_PROBE_DIST_M` away from a candidate tuft root;
 /// rejects flat-topped retaining-wall crests and sheer cliff lips while preserving slopes `<= 45°`.
 const CLIFF_RIM_MAX_DROP_M: f32 = 1.0;
+/// Cardinal probe offset (m) for compact grass tufts (`radius_m <= 0.60 m`) on flat gravel lips
+/// (`normal_z >= 0.80`) when `gravel_verge_clearance` is enabled.
+const CLIFF_RIM_COMPACT_GRAVEL_PROBE_DIST_M: f32 = 0.55;
+/// Maximum terrain drop (m) allowed `CLIFF_RIM_COMPACT_GRAVEL_PROBE_DIST_M` away from a compact
+/// tuft root on a flat gravel lip.
+const CLIFF_RIM_COMPACT_GRAVEL_MAX_DROP_M: f32 = 0.65;
+const CLIFF_RIM_COMPACT_MAX_RADIUS_M: f32 = 0.60;
+const CLIFF_RIM_FLAT_MIN_NORMAL_Z: f32 = 0.80;
 /// Slope angle (deg) where groundcover normal alignment begins ramping smoothly up.
 const GROUNDCOVER_SLOPE_ALIGN_START_DEG: f32 = 12.0;
 /// Slope angle (deg) where groundcover normal alignment reaches full [`GROUNDCOVER_SLOPE_ALIGN_WEIGHT`].
@@ -5038,14 +5519,21 @@ fn sample_grid_height_bilinear(grid: &SplatGrassGrid<'_>, x_m: f32, y_m: f32) ->
     Some(top + (bot - top) * ty)
 }
 
-fn has_cliff_rim_drop(grid: &SplatGrassGrid<'_>, x_m: f32, y_m: f32, cand_z: f32) -> bool {
-    const OFFSETS: [[f32; 2]; 4] = [
-        [CLIFF_RIM_PROBE_DIST_M, 0.0],
-        [-CLIFF_RIM_PROBE_DIST_M, 0.0],
-        [0.0, CLIFF_RIM_PROBE_DIST_M],
-        [0.0, -CLIFF_RIM_PROBE_DIST_M],
+fn has_cliff_rim_drop_with_bounds(
+    grid: &SplatGrassGrid<'_>,
+    x_m: f32,
+    y_m: f32,
+    cand_z: f32,
+    probe_dist_m: f32,
+    max_drop_m: f32,
+) -> bool {
+    let offsets = [
+        [probe_dist_m, 0.0],
+        [-probe_dist_m, 0.0],
+        [0.0, probe_dist_m],
+        [0.0, -probe_dist_m],
     ];
-    for [ox, oy] in OFFSETS {
+    for [ox, oy] in offsets {
         let nx = x_m + ox;
         let ny = y_m + oy;
         let neighbor_z = grid
@@ -5053,12 +5541,23 @@ fn has_cliff_rim_drop(grid: &SplatGrassGrid<'_>, x_m: f32, y_m: f32, cand_z: f32
             .and_then(|s| s.sample_z(nx, ny))
             .or_else(|| sample_grid_height_bilinear(grid, nx, ny));
         if let Some(nz) = neighbor_z
-            && cand_z - nz > CLIFF_RIM_MAX_DROP_M
+            && cand_z - nz > max_drop_m
         {
             return true;
         }
     }
     false
+}
+
+fn has_cliff_rim_drop(grid: &SplatGrassGrid<'_>, x_m: f32, y_m: f32, cand_z: f32) -> bool {
+    has_cliff_rim_drop_with_bounds(
+        grid,
+        x_m,
+        y_m,
+        cand_z,
+        CLIFF_RIM_PROBE_DIST_M,
+        CLIFF_RIM_MAX_DROP_M,
+    )
 }
 
 fn splat_expected_by_tier(
@@ -5106,19 +5605,107 @@ fn splat_cell_slope_deg(
     dx.hypot(dy).atan().to_degrees()
 }
 
+/// Optional overrides for [`generate_splat_grass_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SplatGrassOptions {
+    /// Tighten grass-to-road clearance for Mediterranean unpaved gravel stages with zero curbs
+    /// and enable the `1.5×` smooth Tier-0 roadside verge split (`gr_ss3`).
+    /// Must remain `false` on tarmac stages (France, Italy, Spain) and non-Mediterranean stages.
+    pub gravel_verge_clearance: bool,
+    /// Widen bare-shoulder road clearance ([`non_med_gravel_road_clear_m`] + `0.75 * reach`:
+    /// `0.70 m` for Portugal, `1.05 m` for other non-Mediterranean gravel stages) and suppress
+    /// `verge_weight` / verge boost inside `clear_m + 0.50 m`. Ignored when
+    /// `gravel_verge_clearance` is `true`.
+    pub non_med_gravel_shoulder_clear: bool,
+}
+
+impl SplatGrassOptions {
+    /// Enable or disable tighter Mediterranean unpaved gravel verge clearance.
+    #[must_use]
+    pub const fn with_gravel_verge_clearance(mut self, enabled: bool) -> Self {
+        self.gravel_verge_clearance = enabled;
+        self
+    }
+
+    /// Enable or disable wider non-Mediterranean bare-gravel shoulder clearance.
+    #[must_use]
+    pub const fn with_non_med_gravel_shoulder_clear(mut self, enabled: bool) -> Self {
+        self.non_med_gravel_shoulder_clear = enabled;
+        self
+    }
+}
+
+struct Tier0VergeSplitInput<'a> {
+    roster: &'a [GroundcoverSpeciesDef],
+    grid: &'a SplatGrassGrid<'a>,
+    factor: &'a [f32],
+    edge: &'a [f32],
+    opts: SplatWeightOpts,
+    tier0_expected: f64,
+    tier0_scale: f32,
+    prioritize_verge: bool,
+}
+
+fn tier0_verge_split_scales(input: &Tier0VergeSplitInput<'_>) -> (f32, f32) {
+    let Tier0VergeSplitInput {
+        roster,
+        grid,
+        factor,
+        edge,
+        opts,
+        tier0_expected,
+        tier0_scale,
+        prioritize_verge,
+    } = *input;
+    if !prioritize_verge || tier0_scale >= 1.0 || tier0_expected <= 0.0 {
+        return (tier0_scale, tier0_scale);
+    }
+    let cell_area = grid.cell_m * grid.cell_m;
+    let mut verge_expected = 0.0f64;
+    let mut non_verge_expected = 0.0f64;
+    for idx in 0..grid.layer_classes.len() {
+        let Some(ci) = grid.layer_classes[idx].weight_index() else {
+            continue;
+        };
+        if factor[idx] <= 0.0 {
+            continue;
+        }
+        let tier = grass_priority_tier(grid.route_dist_m[idx], grid.road_dist_m[idx]);
+        if tier != 0 {
+            continue;
+        }
+        let class = grid.layer_classes[idx];
+        let w = verge_priority_blend_weight(grid.road_dist_m[idx]);
+        for def in roster {
+            let base = tier_species_weight(def, ci, class, edge[idx], 0, opts);
+            let cell_exp = f64::from(base.max(0.0) * factor[idx] * cell_area);
+            verge_expected += cell_exp * w;
+            non_verge_expected += cell_exp * (1.0 - w);
+        }
+    }
+    if verge_expected <= 0.0 || non_verge_expected <= 0.0 {
+        return (tier0_scale, tier0_scale);
+    }
+    let tier0_alloc = tier0_expected * f64::from(tier0_scale);
+    let (verge_scale, non_verge_scale) =
+        solve_tier0_capped_scales(tier0_alloc, verge_expected, non_verge_expected);
+    (verge_scale as f32, non_verge_scale as f32)
+}
+
 /// Public entry for dense splat-driven grass scatter (used by the pipeline + tests).
 pub fn generate_splat_grass(
     grid: &SplatGrassGrid<'_>,
     region: FoliageRegion,
     out: &mut Vec<FoliageInstance>,
 ) -> usize {
-    let roster = regional_groundcover_roster(region);
-    let width = grid.width;
-    let height = grid.height;
-    if width == 0 || height == 0 || roster.is_empty() {
-        return 0;
-    }
-    let opts = SplatWeightOpts {
+    generate_splat_grass_with_options(grid, region, SplatGrassOptions::default(), out)
+}
+
+fn splat_weight_opts_for_region(
+    region: FoliageRegion,
+    roster: &[GroundcoverSpeciesDef],
+) -> SplatWeightOpts {
+    SplatWeightOpts {
         roster_has_non_fading_tier3: roster
             .iter()
             .any(|d| is_tier3_non_fading_grass_species(d.id)),
@@ -5128,19 +5715,85 @@ pub fn generate_splat_grass(
             FoliageRegion::TemperateRainforest => BareVergeBoost::Rainforest,
             _ => BareVergeBoost::None,
         },
-    };
-    let (factor, edge) = build_splat_factors(grid, grid.layer_classes, opts.bare_verge);
+    }
+}
+
+fn splat_cell_tier_scale(
+    tier: usize,
+    road_dist_m: f32,
+    tier_scales: [f32; 4],
+    tier0_verge_scale: f32,
+    tier0_non_verge_scale: f32,
+) -> f32 {
+    if tier == 0 {
+        let w = verge_priority_blend_weight(road_dist_m) as f32;
+        tier0_non_verge_scale + (tier0_verge_scale - tier0_non_verge_scale) * w
+    } else {
+        tier_scales[tier]
+    }
+}
+
+fn resolve_splat_tier_scales(
+    roster: &[GroundcoverSpeciesDef],
+    grid: &SplatGrassGrid<'_>,
+    factor: &[f32],
+    edge: &[f32],
+    opts: SplatWeightOpts,
+    options: SplatGrassOptions,
+) -> ([f32; 4], f32, f32) {
     let cell_area = grid.cell_m * grid.cell_m;
-    let expected_tiers = splat_expected_by_tier(roster, grid, &factor, &edge, cell_area, opts);
+    let expected_tiers = splat_expected_by_tier(roster, grid, factor, edge, cell_area, opts);
     let expected: f64 = expected_tiers.iter().sum();
     let budget = grid.budget.max(1);
     let tier_scales = allocate_tier_budgets(expected_tiers, budget as f64 * 0.97);
+    let (tier0_verge_scale, tier0_non_verge_scale) =
+        tier0_verge_split_scales(&Tier0VergeSplitInput {
+            roster,
+            grid,
+            factor,
+            edge,
+            opts,
+            tier0_expected: expected_tiers[0],
+            tier0_scale: tier_scales[0],
+            prioritize_verge: options.gravel_verge_clearance,
+        });
     if tier_scales.iter().any(|&s| s < 1.0) {
         eprintln!(
             "[rust-exporter] dense splat grass priority cap: expected {expected:.0} -> tier scales [{:.3}, {:.3}, {:.3}, {:.3}]",
             tier_scales[0], tier_scales[1], tier_scales[2], tier_scales[3]
         );
     }
+    (tier_scales, tier0_verge_scale, tier0_non_verge_scale)
+}
+
+/// Public entry for dense splat-driven grass scatter with opt-in [`SplatGrassOptions`].
+pub fn generate_splat_grass_with_options(
+    grid: &SplatGrassGrid<'_>,
+    region: FoliageRegion,
+    options: SplatGrassOptions,
+    out: &mut Vec<FoliageInstance>,
+) -> usize {
+    let roster = regional_groundcover_roster(region);
+    let width = grid.width;
+    let height = grid.height;
+    if width == 0 || height == 0 || roster.is_empty() {
+        return 0;
+    }
+    let non_med_gravel_clear =
+        options.non_med_gravel_shoulder_clear && !options.gravel_verge_clearance;
+    let non_med_clear_m = non_med_gravel_clear.then_some(non_med_gravel_road_clear_m(region));
+    let non_med_verge_suppress_m =
+        non_med_gravel_clear.then_some(non_med_gravel_verge_suppress_m(region));
+    let opts = splat_weight_opts_for_region(region, roster);
+    let (factor, edge) = build_splat_factors(
+        grid,
+        grid.layer_classes,
+        opts.bare_verge,
+        non_med_verge_suppress_m,
+    );
+    let cell_area = grid.cell_m * grid.cell_m;
+    let (tier_scales, tier0_verge_scale, tier0_non_verge_scale) =
+        resolve_splat_tier_scales(roster, grid, &factor, &edge, opts, options);
     let prop_index = PropObstacleIndex::build(grid.prop_obstacles);
     let start_len = out.len();
     for gy in 0..height {
@@ -5154,7 +5807,13 @@ pub fn generate_splat_grass(
                 continue;
             }
             let tier = grass_priority_tier(grid.route_dist_m[idx], grid.road_dist_m[idx]);
-            let tier_scale = tier_scales[tier];
+            let tier_scale = splat_cell_tier_scale(
+                tier,
+                grid.road_dist_m[idx],
+                tier_scales,
+                tier0_verge_scale,
+                tier0_non_verge_scale,
+            );
             if tier_scale <= 0.0 {
                 continue;
             }
@@ -5191,6 +5850,8 @@ pub fn generate_splat_grass(
                             gy,
                             slope,
                             tier,
+                            gravel_verge_clearance: options.gravel_verge_clearance,
+                            non_med_gravel_road_clear_m: non_med_clear_m,
                         },
                         out,
                     );
@@ -5210,18 +5871,62 @@ struct SplatEmitCtx<'a> {
     gy: usize,
     slope: f32,
     tier: usize,
+    gravel_verge_clearance: bool,
+    non_med_gravel_road_clear_m: Option<f32>,
 }
 
-fn emit_splat_instance(ctx: &SplatEmitCtx<'_>, out: &mut Vec<FoliageInstance>) {
-    let def = ctx.def;
-    if ctx.slope > def.max_slope_deg {
-        return;
+fn clears_curb_slope_reach(
+    road_clearance: Option<&RoadClearanceField>,
+    pos_m: [f32; 3],
+    normal_z: f32,
+    full_radius_m: f32,
+    height_m: f32,
+    scale: f32,
+) -> bool {
+    let Some(field) = road_clearance else {
+        return true;
+    };
+    let d_curb = field.sample_curb_dist_3d_m(pos_m[0], pos_m[1], pos_m[2]);
+    if d_curb >= CURB_REACH_BAND_M {
+        return true;
     }
+    let slope_sin = (1.0 - normal_z * normal_z).max(0.0).sqrt();
+    let reach_m = full_radius_m * scale + height_m * scale * slope_sin;
+    d_curb >= reach_m * CURB_SLOPE_REACH_SCALE + CURB_SLOPE_REACH_PAD_M
+}
+
+fn jittered_grid_xy(
+    grid: &SplatGrassGrid<'_>,
+    gx: usize,
+    gy: usize,
+    seed: u32,
+    cross_cell: bool,
+) -> (f32, f32) {
+    let cell = grid.cell_m;
+    if cross_cell {
+        let max_x = grid.origin_m[0] + grid.width as f32 * cell;
+        let max_y = grid.origin_m[1] + grid.height as f32 * cell;
+        let jx = hash_unit(seed ^ 0xA1) * 1.90 - 0.45;
+        let jy = hash_unit(seed ^ 0xB2) * 1.90 - 0.45;
+        (
+            (grid.origin_m[0] + (gx as f32 + jx) * cell).clamp(grid.origin_m[0], max_x),
+            (grid.origin_m[1] + (gy as f32 + jy) * cell).clamp(grid.origin_m[1], max_y),
+        )
+    } else {
+        (
+            grid.origin_m[0] + (gx as f32 + hash_unit(seed ^ 0xA1)) * cell,
+            grid.origin_m[1] + (gy as f32 + hash_unit(seed ^ 0xB2)) * cell,
+        )
+    }
+}
+
+fn splat_instance_scale(ctx: &SplatEmitCtx<'_>) -> f32 {
+    let def = ctx.def;
     let scale_u = f64::from(hash_unit(ctx.seed ^ 0x51));
     let base_scale = (f64::from(def.scale[0])
         + f64::from(def.scale[1] - def.scale[0]) * scale_u.powf(1.3))
     .max(0.05) as f32;
-    let scale = if ctx.tier == 3 && is_far_overlook_grass_species(def.id) {
+    if ctx.tier == 3 && is_far_overlook_grass_species(def.id) {
         let route_d = ctx.grid.route_dist_m[ctx.gy * ctx.grid.width + ctx.gx];
         let dist_t = ((route_d - SPLAT_GRASS_TIER2_MAX_DIST_M)
             / (SPLAT_GRASS_MAX_DIST_M - SPLAT_GRASS_TIER2_MAX_DIST_M))
@@ -5238,25 +5943,24 @@ fn emit_splat_instance(ctx: &SplatEmitCtx<'_>, out: &mut Vec<FoliageInstance>) {
         (base_scale * boost).min(max_by_height)
     } else {
         base_scale
-    };
-    let cell = ctx.grid.cell_m;
-    let (x, y) = if ctx.grid.road_clearance.is_some_and(|f| f.has_road) {
-        // Cross-cell XY jitter breaks regular 1 m row banding on clipped steep slopes; exact
-        // 3D road clearance and cliff normal are re-sampled below at the final clamped root.
-        let max_x = ctx.grid.origin_m[0] + ctx.grid.width as f32 * cell;
-        let max_y = ctx.grid.origin_m[1] + ctx.grid.height as f32 * cell;
-        let jx = hash_unit(ctx.seed ^ 0xA1) * 1.90 - 0.45;
-        let jy = hash_unit(ctx.seed ^ 0xB2) * 1.90 - 0.45;
-        (
-            (ctx.grid.origin_m[0] + (ctx.gx as f32 + jx) * cell).clamp(ctx.grid.origin_m[0], max_x),
-            (ctx.grid.origin_m[1] + (ctx.gy as f32 + jy) * cell).clamp(ctx.grid.origin_m[1], max_y),
-        )
-    } else {
-        (
-            ctx.grid.origin_m[0] + (ctx.gx as f32 + hash_unit(ctx.seed ^ 0xA1)) * cell,
-            ctx.grid.origin_m[1] + (ctx.gy as f32 + hash_unit(ctx.seed ^ 0xB2)) * cell,
-        )
-    };
+    }
+}
+
+fn emit_splat_instance(ctx: &SplatEmitCtx<'_>, out: &mut Vec<FoliageInstance>) {
+    let def = ctx.def;
+    if ctx.slope > def.max_slope_deg {
+        return;
+    }
+    let scale = splat_instance_scale(ctx);
+    // Cross-cell XY jitter breaks regular 1 m row banding on clipped steep slopes; exact
+    // 3D road clearance and cliff normal are re-sampled below at the final clamped root.
+    let (x, y) = jittered_grid_xy(
+        ctx.grid,
+        ctx.gx,
+        ctx.gy,
+        ctx.seed,
+        ctx.grid.road_clearance.is_some_and(|f| f.has_road),
+    );
     let idx = ctx.gy * ctx.grid.width + ctx.gx;
     let fallback_z = ctx.grid.heights_m[idx];
     let (ground_z, surface_normal_z) = match ctx
@@ -5270,15 +5974,36 @@ fn emit_splat_instance(ctx: &SplatEmitCtx<'_>, out: &mut Vec<FoliageInstance>) {
     if surface_normal_z < GRASS_MIN_NORMAL_Z {
         return;
     }
-    if has_cliff_rim_drop(ctx.grid, x, y, ground_z) {
+    let (rim_probe_dist_m, rim_max_drop_m) = if ctx.gravel_verge_clearance
+        && def.radius_m <= CLIFF_RIM_COMPACT_MAX_RADIUS_M
+        && surface_normal_z >= CLIFF_RIM_FLAT_MIN_NORMAL_Z
+    {
+        (
+            CLIFF_RIM_COMPACT_GRAVEL_PROBE_DIST_M,
+            CLIFF_RIM_COMPACT_GRAVEL_MAX_DROP_M,
+        )
+    } else {
+        (CLIFF_RIM_PROBE_DIST_M, CLIFF_RIM_MAX_DROP_M)
+    };
+    if has_cliff_rim_drop_with_bounds(ctx.grid, x, y, ground_z, rim_probe_dist_m, rim_max_drop_m) {
         return;
     }
+    let (road_clear_m, footprint_share) = if ctx.gravel_verge_clearance {
+        (
+            SPLAT_GRASS_GRAVEL_ROAD_CLEAR_M,
+            gravel_footprint_share(def.radius_m),
+        )
+    } else if let Some(non_med_clear_m) = ctx
+        .non_med_gravel_road_clear_m
+        .filter(|_| is_at_gravel_shoulder_elevation(ctx.grid.road_clearance, x, y, ground_z))
+    {
+        (non_med_clear_m, SPLAT_GRASS_NON_MED_GRAVEL_FOOTPRINT_SHARE)
+    } else {
+        (SPLAT_GRASS_ROAD_CLEAR_M, SPLAT_GRASS_FOOTPRINT_SHARE)
+    };
     let (clearance, min_road_clear) = match ctx.grid.road_clearance {
-        Some(field) if field.has_road => (
-            field.sample_dist_3d_m(x, y, ground_z),
-            SPLAT_GRASS_ROAD_CLEAR_M,
-        ),
-        _ if ctx.grid.has_road_collision => (ctx.grid.road_dist_m[idx], SPLAT_GRASS_ROAD_CLEAR_M),
+        Some(field) if field.has_road => (field.sample_dist_3d_m(x, y, ground_z), road_clear_m),
+        _ if ctx.grid.has_road_collision => (ctx.grid.road_dist_m[idx], road_clear_m),
         _ => (
             ctx.grid.road_dist_m[idx],
             SPLAT_GRASS_FALLBACK_ROUTE_CLEAR_M,
@@ -5286,8 +6011,18 @@ fn emit_splat_instance(ctx: &SplatEmitCtx<'_>, out: &mut Vec<FoliageInstance>) {
     };
     // Stem-footprint fraction keeps 100% of roots outside the 0.5 m road/gap/lane mask while
     // letting outer grass blades feather up to the curb/shoulder instead of leaving a ~1 m collar.
-    let foot = SPLAT_GRASS_FOOTPRINT_SHARE * def.radius_m * scale;
+    let foot = footprint_share * def.radius_m * scale;
     if clearance < min_road_clear + foot {
+        return;
+    }
+    if !clears_curb_slope_reach(
+        ctx.grid.road_clearance,
+        [x, y, ground_z],
+        surface_normal_z,
+        def.radius_m,
+        def.height_m,
+        scale,
+    ) {
         return;
     }
     if ctx
@@ -5877,13 +6612,14 @@ fn extra_stone_density_mult(region: FoliageRegion) -> f32 {
 const ROCKY_VERGE_STONE_MULT: f32 = 1.0;
 const ROCKY_VERGE_ROCK_MULT: f32 = 1.0;
 
-fn splat_extra_density(
+fn splat_extra_density_with_verge(
     def: &GroundcoverSpeciesDef,
     cls: GroundcoverClass,
     flags: GroundcoverLayerFlags,
     route_dist_m: f32,
     road_dist_m: f32,
     stone_mult: f32,
+    non_med_verge_suppress_m: Option<f32>,
 ) -> f32 {
     if !route_dist_m.is_finite() || route_dist_m > SPLAT_EXTRAS_MAX_DIST_M {
         return 0.0;
@@ -5935,12 +6671,14 @@ fn splat_extra_density(
             (band + base) * stone_mult * rocky_mult
         }
         _ => {
+            let suppress_edge = non_med_verge_suppress_m
+                .is_some_and(|cutoff| road_dist_m.is_finite() && road_dist_m < cutoff);
             let fade = splat_grass_fade(route_dist_m);
             let mut density = if let Some(ci) = cls.weight_index()
                 && fade > 0.0
                 && def.weights[ci] > 0.0
             {
-                let verge = if road_dist_m.is_finite() {
+                let verge = if !suppress_edge && road_dist_m.is_finite() {
                     splat_grass_verge_boost(road_dist_m)
                 } else {
                     1.0
@@ -5949,7 +6687,11 @@ fn splat_extra_density(
             } else {
                 0.0
             };
-            if flags.is_bare_verge() && def.verge_mix_weight > 0.0 && road_dist_m.is_finite() {
+            if !suppress_edge
+                && flags.is_bare_verge()
+                && def.verge_mix_weight > 0.0
+                && road_dist_m.is_finite()
+            {
                 let edge = (1.0 - road_dist_m.max(0.0) / 6.0).clamp(0.0, 1.0);
                 density += def.verge_mix_weight * edge;
             }
@@ -6046,6 +6788,42 @@ struct ExtraEmitCtx<'a> {
     gx: usize,
     gy: usize,
     slope: f32,
+    non_med_gravel_road_clear_m: Option<f32>,
+}
+
+fn extra_road_clear_m(def: &GroundcoverSpeciesDef) -> f32 {
+    if def.kind == GroundcoverKind::Rock {
+        if def.id.starts_with("gc_stone") {
+            GROUNDCOVER_STONE_ROAD_CLEAR_M
+        } else {
+            GROUNDCOVER_ROCK_ROAD_CLEAR_M
+        }
+    } else if is_stone_or_pebble_groundcover(def.id) {
+        GROUNDCOVER_STONE_ROAD_CLEAR_M
+    } else {
+        GROUNDCOVER_ROAD_CLEAR_M
+    }
+}
+
+fn extra_clearance_params(
+    def: &GroundcoverSpeciesDef,
+    non_med_gravel_road_clear_m: Option<f32>,
+) -> (f32, f32) {
+    let road_clear_m = if let Some(non_med_clear_m) = non_med_gravel_road_clear_m
+        && def.kind == GroundcoverKind::Shrub
+    {
+        extra_road_clear_m(def).max(non_med_clear_m)
+    } else {
+        extra_road_clear_m(def)
+    };
+    let foot_share = if def.kind == GroundcoverKind::Rock {
+        GROUNDCOVER_ROCK_FOOTPRINT_SHARE
+    } else if non_med_gravel_road_clear_m.is_some() {
+        GROUNDCOVER_SHRUB_FOOTPRINT_SHARE.max(SPLAT_GRASS_NON_MED_GRAVEL_FOOTPRINT_SHARE)
+    } else {
+        GROUNDCOVER_SHRUB_FOOTPRINT_SHARE
+    };
+    (road_clear_m, foot_share)
 }
 
 fn emit_splat_extra_instance(ctx: &ExtraEmitCtx<'_>, out: &mut Vec<FoliageInstance>) {
@@ -6063,22 +6841,13 @@ fn emit_splat_extra_instance(ctx: &ExtraEmitCtx<'_>, out: &mut Vec<FoliageInstan
     let scale = (f64::from(def.scale[0])
         + f64::from(def.scale[1] - def.scale[0]) * scale_u.powf(1.3))
     .max(0.05) as f32;
-    let cell = ctx.grid.cell_m;
-    let (x, y) = if def.kind == GroundcoverKind::Shrub {
-        let max_x = ctx.grid.origin_m[0] + ctx.grid.width as f32 * cell;
-        let max_y = ctx.grid.origin_m[1] + ctx.grid.height as f32 * cell;
-        let jx = hash_unit(ctx.seed ^ 0xA1) * 1.90 - 0.45;
-        let jy = hash_unit(ctx.seed ^ 0xB2) * 1.90 - 0.45;
-        (
-            (ctx.grid.origin_m[0] + (ctx.gx as f32 + jx) * cell).clamp(ctx.grid.origin_m[0], max_x),
-            (ctx.grid.origin_m[1] + (ctx.gy as f32 + jy) * cell).clamp(ctx.grid.origin_m[1], max_y),
-        )
-    } else {
-        (
-            ctx.grid.origin_m[0] + (ctx.gx as f32 + hash_unit(ctx.seed ^ 0xA1)) * cell,
-            ctx.grid.origin_m[1] + (ctx.gy as f32 + hash_unit(ctx.seed ^ 0xB2)) * cell,
-        )
-    };
+    let (x, y) = jittered_grid_xy(
+        ctx.grid,
+        ctx.gx,
+        ctx.gy,
+        ctx.seed,
+        def.kind == GroundcoverKind::Shrub,
+    );
     let idx = ctx.gy * ctx.grid.width + ctx.gx;
     let fallback_z = ctx.grid.heights_m[idx];
     let (ground_z, ground_nrm_z) = ctx
@@ -6092,32 +6861,41 @@ fn emit_splat_extra_instance(ctx: &ExtraEmitCtx<'_>, out: &mut Vec<FoliageInstan
     if has_cliff_rim_drop(ctx.grid, x, y, ground_z) {
         return;
     }
-    let road_clear_m = if def.kind == GroundcoverKind::Rock {
-        if def.id.starts_with("gc_stone") {
-            GROUNDCOVER_STONE_ROAD_CLEAR_M
-        } else {
-            GROUNDCOVER_ROCK_ROAD_CLEAR_M
-        }
-    } else if is_stone_or_pebble_groundcover(def.id) {
-        GROUNDCOVER_STONE_ROAD_CLEAR_M
-    } else {
-        GROUNDCOVER_ROAD_CLEAR_M
-    };
+    let non_med_clear_m = ctx
+        .non_med_gravel_road_clear_m
+        .filter(|_| is_at_gravel_shoulder_elevation(ctx.grid.road_clearance, x, y, ground_z));
+    let (road_clear_m, foot_share) = extra_clearance_params(def, non_med_clear_m);
     let (clearance, min_road_clear) = match ctx.grid.road_clearance {
-        Some(field) if field.has_road => (field.sample_dist_3d_m(x, y, ground_z), road_clear_m),
+        Some(field) if field.has_road => {
+            let d = field.sample_dist_3d_m(x, y, ground_z);
+            let d = if is_stone {
+                d.min(field.sample_curb_dist_3d_m(x, y, ground_z))
+            } else {
+                d
+            };
+            (d, road_clear_m)
+        }
         _ if ctx.grid.has_road_collision => (ctx.grid.road_dist_m[idx], road_clear_m),
         _ => (
             ctx.grid.road_dist_m[idx],
             SPLAT_GRASS_FALLBACK_ROUTE_CLEAR_M,
         ),
     };
-    let foot_share = if def.kind == GroundcoverKind::Rock {
-        GROUNDCOVER_ROCK_FOOTPRINT_SHARE
-    } else {
-        GROUNDCOVER_SHRUB_FOOTPRINT_SHARE
-    };
-    let foot = foot_share * variant.radius_m * scale;
+    let reach_m = variant.radius_m.max(variant.max_horizontal_reach_m());
+    let foot = foot_share * reach_m * scale;
     if clearance < min_road_clear + foot {
+        return;
+    }
+    let normal_z = ground_nrm_z.unwrap_or_else(|| ctx.slope.to_radians().cos());
+    let variant_height_m = (variant.extent_cm[2] * 2.0 * 0.01) as f32;
+    if !clears_curb_slope_reach(
+        ctx.grid.road_clearance,
+        [x, y, ground_z],
+        normal_z,
+        reach_m,
+        variant_height_m,
+        scale,
+    ) {
         return;
     }
     if ctx.prop_index.blocks(x, y, ground_z, foot) {
@@ -6153,25 +6931,70 @@ pub fn generate_splat_groundcover_extras(
     region: FoliageRegion,
     out: &mut Vec<FoliageInstance>,
 ) -> usize {
+    generate_splat_groundcover_extras_with_options(grid, region, SplatGrassOptions::default(), out)
+}
+
+fn extra_expected_count(
+    grid: &SplatGrassGrid<'_>,
+    roster: &[GroundcoverSpeciesDef],
+    stone_mult: f32,
+    non_med_verge_suppress_m: Option<f32>,
+) -> f64 {
+    let cell_area = grid.cell_m * grid.cell_m;
+    let mut expected = 0.0f64;
+    for idx in 0..(grid.width * grid.height) {
+        let cls = grid.layer_classes[idx];
+        let flags = cell_layer_flags(grid, idx);
+        let rd = grid.route_dist_m[idx];
+        let dr = grid.road_dist_m[idx];
+        let cell_suppress_m = cell_non_med_verge_suppress_m(
+            grid,
+            idx % grid.width,
+            idx / grid.width,
+            dr,
+            non_med_verge_suppress_m,
+        );
+        for def in roster {
+            expected += f64::from(
+                splat_extra_density_with_verge(
+                    def,
+                    cls,
+                    flags,
+                    rd,
+                    dr,
+                    stone_mult,
+                    cell_suppress_m,
+                ) * cell_area,
+            );
+        }
+    }
+    expected
+}
+
+/// Variant of [`generate_splat_groundcover_extras`] accepting [`SplatGrassOptions`] so
+/// non-Mediterranean gravel stages widen shrub clearance ([`non_med_gravel_road_clear_m`] +
+/// `0.75 * reach`) and suppress near-edge bare-gravel verge spikes while keeping Mediterranean
+/// (`gr_ss3`) behavior unchanged.
+pub fn generate_splat_groundcover_extras_with_options(
+    grid: &SplatGrassGrid<'_>,
+    region: FoliageRegion,
+    options: SplatGrassOptions,
+    out: &mut Vec<FoliageInstance>,
+) -> usize {
     let roster = regional_groundcover_extras_roster(region);
     let width = grid.width;
     let height = grid.height;
     if width == 0 || height == 0 || roster.is_empty() {
         return 0;
     }
+    let non_med_gravel_clear =
+        options.non_med_gravel_shoulder_clear && !options.gravel_verge_clearance;
+    let non_med_clear_m = non_med_gravel_clear.then_some(non_med_gravel_road_clear_m(region));
+    let non_med_verge_suppress_m =
+        non_med_gravel_clear.then_some(non_med_gravel_verge_suppress_m(region));
     let cell_area = grid.cell_m * grid.cell_m;
     let stone_mult = extra_stone_density_mult(region);
-    let mut expected = 0.0f64;
-    for idx in 0..(width * height) {
-        let cls = grid.layer_classes[idx];
-        let flags = cell_layer_flags(grid, idx);
-        let rd = grid.route_dist_m[idx];
-        let dr = grid.road_dist_m[idx];
-        for def in roster {
-            expected +=
-                f64::from(splat_extra_density(def, cls, flags, rd, dr, stone_mult) * cell_area);
-        }
-    }
+    let expected = extra_expected_count(grid, roster, stone_mult, non_med_verge_suppress_m);
     let budget = SPLAT_GROUNDCOVER_EXTRAS_BUDGET.max(1);
     let budget_scale = if expected > budget as f64 * 0.97 {
         (budget as f64 * 0.97 / expected) as f32
@@ -6187,10 +7010,19 @@ pub fn generate_splat_groundcover_extras(
             let flags = cell_layer_flags(grid, idx);
             let rd = grid.route_dist_m[idx];
             let dr = grid.road_dist_m[idx];
+            let cell_suppress_m =
+                cell_non_med_verge_suppress_m(grid, gx, gy, dr, non_med_verge_suppress_m);
             let slope = splat_cell_slope_deg(grid.heights_m, width, height, gx, gy, grid.cell_m);
             for (si, def) in roster.iter().enumerate() {
-                let p = splat_extra_density(def, cls, flags, rd, dr, stone_mult)
-                    * cell_area
+                let p = splat_extra_density_with_verge(
+                    def,
+                    cls,
+                    flags,
+                    rd,
+                    dr,
+                    stone_mult,
+                    cell_suppress_m,
+                ) * cell_area
                     * budget_scale;
                 if p <= 0.0 {
                     continue;
@@ -6211,6 +7043,7 @@ pub fn generate_splat_groundcover_extras(
                             gx,
                             gy,
                             slope,
+                            non_med_gravel_road_clear_m: non_med_clear_m,
                         },
                         out,
                     );
@@ -7005,6 +7838,7 @@ mod tests {
             height: h,
             dist_m: vec![20.0f32; w * h],
             road_z_m: Vec::new(),
+            curb_dist_m: Vec::new(),
             has_road: true,
         };
         let mut far_grid = grass_grid(&route0, &road_far, &classes, &heights, w, h, true);
@@ -7066,6 +7900,7 @@ mod tests {
             height: fh,
             dist_m: dist,
             road_z_m: Vec::new(),
+            curb_dist_m: Vec::new(),
             has_road: true,
         };
         let mut grid = grass_grid(&route0, &road20, &classes, &heights, w, h, true);
@@ -7316,6 +8151,7 @@ mod tests {
             height: fh,
             dist_m,
             road_z_m: Vec::new(),
+            curb_dist_m: Vec::new(),
             has_road: true,
         };
         (route_dist, road_dist, heights, field)
@@ -7365,7 +8201,8 @@ mod tests {
             } else {
                 (GROUNDCOVER_ROAD_CLEAR_M, GROUNDCOVER_SHRUB_FOOTPRINT_SHARE)
             };
-            let min_clear = base_clear + share * variant.radius_m * inst.scale as f32;
+            let reach_m = variant.radius_m.max(variant.max_horizontal_reach_m());
+            let min_clear = base_clear + share * reach_m * inst.scale as f32;
             let sample = field.sample_dist_m(x_m, y_m);
             assert!(
                 sample >= min_clear - 1e-4,
@@ -7806,6 +8643,7 @@ mod tests {
             height: h,
             dist_m,
             road_z_m: Vec::new(),
+            curb_dist_m: Vec::new(),
             has_road: true,
         };
         let mut heights = HashMap::new();
@@ -8099,6 +8937,7 @@ mod tests {
             height: 20,
             dist_m: dist_narrow,
             road_z_m: Vec::new(),
+            curb_dist_m: Vec::new(),
             has_road: true,
         };
 
@@ -9360,6 +10199,7 @@ mod tests {
             height: fh,
             dist_m: vec![15.0; fw * fh],
             road_z_m: Vec::new(),
+            curb_dist_m: Vec::new(),
             has_road: false,
         };
         field.apply_wall_and_curb_exclusions(&wall_tris, &[]);
@@ -9415,6 +10255,7 @@ mod tests {
             height: fh,
             dist_m: vec![10.0; fw * fh],
             road_z_m: Vec::new(),
+            curb_dist_m: Vec::new(),
             has_road: false,
         };
         field.apply_wall_and_curb_exclusions(&[], &curb_tris);
@@ -10008,6 +10849,7 @@ mod tests {
             height: h,
             dist_m: vec![20.0f32; w * h],
             road_z_m: Vec::new(),
+            curb_dist_m: Vec::new(),
             has_road: true,
         };
         let mut near_grid = grass_grid(&route0, &road_near, &bare, &heights, w, h, true);
@@ -10032,8 +10874,8 @@ mod tests {
         let near_density = near_out.len() as f32 / area;
         let far_density = far_out.len() as f32 / area;
         assert!(
-            (1.2..=1.7).contains(&near_density),
-            "dry Med Bare verge at 0.5 m must boost golden grass to ~1.2-1.6/m², got {near_density:.3}"
+            (4.0..=4.6).contains(&near_density),
+            "dry Med Bare verge at 0.5 m must smoothly boost golden grass to ~4.3/m², got {near_density:.3}"
         );
         assert!(
             (0.18..=0.30).contains(&far_density),
@@ -10158,7 +11000,7 @@ mod tests {
 
     #[test]
     fn curb_margin_clears_overhanging_grass_and_vertical_wall_crest_survives() {
-        assert!((CURB_EXCLUSION_MARGIN_M - 0.72).abs() < 1e-5);
+        assert!((CURB_EXCLUSION_MARGIN_M - 0.38).abs() < 1e-5);
 
         // Vertical retaining wall along x = 8.0, y in [0, 16], rising z = 10 -> 14, plus a flat
         // top-cap triangle at z = 14.0 over x in [8.0, 8.6] and a road cell at z = 10.0.
@@ -10175,6 +11017,7 @@ mod tests {
             height: fh,
             dist_m: vec![10.0; fw * fh],
             road_z_m: vec![f32::NAN; fw * fh],
+            curb_dist_m: vec![f32::INFINITY; fw * fh],
             has_road: false,
         };
         // Pre-seed a road elevation right at the base of the wall (z = 10.0).
@@ -10216,6 +11059,7 @@ mod tests {
             height: h,
             dist_m: vec![20.0f32; w * h],
             road_z_m: Vec::new(),
+            curb_dist_m: Vec::new(),
             has_road: true,
         };
         let mut near_grid = grass_grid(&route0, &road_near, &bare, &heights, w, h, true);
@@ -10252,37 +11096,41 @@ mod tests {
         assert!(scarp_flags.is_scarp() && scarp_flags.allows_stones());
         assert!(rocky_flags.is_rocky() && rocky_flags.allows_stones());
         assert!(!plain_flags.is_scarp() && !plain_flags.is_rocky());
-        let plain_stone = splat_extra_density(
+        let plain_stone = splat_extra_density_with_verge(
             &GC_STONE_DEF,
             GroundcoverClass::Bare,
             plain_flags,
             5.0,
             2.0,
             1.0,
+            None,
         );
-        let scarp_stone = splat_extra_density(
+        let scarp_stone = splat_extra_density_with_verge(
             &GC_STONE_DEF,
             GroundcoverClass::Bare,
             scarp_flags,
             5.0,
             2.0,
             1.0,
+            None,
         );
-        let rocky_rock = splat_extra_density(
+        let rocky_rock = splat_extra_density_with_verge(
             &GC_ROCK_DEF,
             GroundcoverClass::Bare,
             rocky_flags,
             5.0,
             2.0,
             1.0,
+            None,
         );
-        let plain_rock = splat_extra_density(
+        let plain_rock = splat_extra_density_with_verge(
             &GC_ROCK_DEF,
             GroundcoverClass::Bare,
             plain_flags,
             5.0,
             2.0,
             1.0,
+            None,
         );
         assert!((scarp_stone / plain_stone - ROCKY_VERGE_STONE_MULT).abs() < 1e-5);
         assert!((rocky_rock / plain_rock - ROCKY_VERGE_ROCK_MULT).abs() < 1e-5);
@@ -10354,5 +11202,1147 @@ mod tests {
             0,
             "gc_stone and gc_rock must be rejected on steep surface_sampler walls (normal_z = 0.55)"
         );
+    }
+
+    #[test]
+    fn curb_exclusion_uses_diagonal_half_cell_and_curb_dist_band() {
+        let (fw, fh) = (32usize, 32usize);
+        let mut field = RoadClearanceField {
+            origin_m: [0.0, 0.0],
+            cell_m: 0.5,
+            width: fw,
+            height: fh,
+            dist_m: vec![10.0; fw * fh],
+            road_z_m: vec![f32::NAN; fw * fh],
+            curb_dist_m: vec![f32::INFINITY; fw * fh],
+            has_road: false,
+        };
+        // Straight curb ribbon along x in [3.5, 4.0], plus a corner triangle reaching (4.27, 4.27)
+        // so cell center (4.75, 4.75) sits at d = hypot(0.48, 0.48) = 0.6788 m: strictly between
+        // CURB_EXCLUSION_MARGIN_M + 0.5*cell (0.63 m) and + 0.5*cell*SQRT_2 (0.7336 m).
+        let curb_tris = [
+            ([3.5f32, 8.0, 10.0], [4.0, 8.0, 10.0], [4.0, 14.0, 10.0]),
+            ([3.5, 8.0, 10.0], [4.0, 14.0, 10.0], [3.5, 14.0, 10.0]),
+            ([3.27, 4.27, 10.0], [4.27, 3.27, 10.0], [4.27, 4.27, 10.0]),
+        ];
+        field.apply_wall_and_curb_exclusions(&[], &curb_tris);
+
+        let half_diag = 0.5 * 0.5 * std::f32::consts::SQRT_2;
+        // Raw .PWS curb exclusion (d_curb = 0.25 <= 0.7336 m) zeros dist_m.
+        assert_eq!(field.sample_dist_3d_m(4.25, 10.0, 10.0), 0.0);
+        // Diagonal corner cell center (4.75, 4.75) must also be cleared by half_cell * SQRT_2.
+        assert_eq!(field.sample_dist_3d_m(4.75, 4.75, 10.0), 0.0);
+        // Outside excl_cutoff (d_center = 0.75 m > 0.7336 m), dist_m is untouched
+        // while curb_dist_m records (d_center - half_cell_diag).
+        assert_eq!(field.sample_dist_3d_m(4.75, 10.0, 10.0), 10.0);
+        let cd_075 = field.sample_curb_dist_3d_m(4.75, 10.0, 10.0);
+        let expected_075 = 0.75 - half_diag;
+        assert!(
+            (cd_075 - expected_075).abs() < 1e-4,
+            "expected curb_dist_m={expected_075:.4}, got {cd_075:.4}"
+        );
+        // Outside excl_cutoff (d_center = 1.75 m), dist_m is untouched (no 1.20 m subtraction)
+        // while curb_dist_m records (d_center - half_cell_diag).
+        assert_eq!(field.sample_dist_3d_m(5.75, 10.0, 10.0), 10.0);
+        let cd_175 = field.sample_curb_dist_3d_m(5.75, 10.0, 10.0);
+        let expected_175 = 1.75 - half_diag;
+        assert!(
+            (cd_175 - expected_175).abs() < 1e-4,
+            "expected curb_dist_m={expected_175:.4}, got {cd_175:.4}"
+        );
+        // Points beyond the 3.5 m curb probe band return INFINITY from sample_curb_dist_3d_m.
+        assert!(field.sample_curb_dist_3d_m(8.25, 10.0, 10.0).is_infinite());
+        assert!(field.sample_dist_3d_m(8.25, 10.0, 10.0) >= 9.9);
+    }
+
+    #[test]
+    fn broom_creeper_max_horizontal_reach_clears_off_center_pivot() {
+        let broom5 = BROOM_VARIANTS[4];
+        assert_eq!(broom5.mesh_object, "SM_BroomCreeper05");
+        let reach = broom5.max_horizontal_reach_m();
+        assert!(
+            reach > 0.90 && reach > broom5.radius_m + 0.40,
+            "SM_BroomCreeper05 max_horizontal_reach_m must reflect off-center pivot (> 0.90 m), got {reach:.4}"
+        );
+        // Every BROOM_VARIANTS entry needs >= 0.555 m clearance at scale >= 0.8 once reach_m is used,
+        // so uniform 0.50 m road clearance must suppress all gc_broom spawns (old radius_m allowed them).
+        let (w, h) = (32usize, 32usize);
+        let route_dist = vec![5.0f32; w * h];
+        let road_dist = vec![1.0f32; w * h];
+        let classes = vec![GroundcoverClass::Bare; w * h];
+        let flags =
+            vec![GroundcoverLayerFlags::from_bits(GroundcoverLayerFlags::BARE_VERGE); w * h];
+        let heights = vec![10.0f32; w * h];
+        let field = RoadClearanceField {
+            origin_m: [0.0, 0.0],
+            cell_m: 1.0,
+            width: w,
+            height: h,
+            dist_m: vec![0.50f32; w * h],
+            road_z_m: Vec::new(),
+            curb_dist_m: Vec::new(),
+            has_road: true,
+        };
+        let mut grid = grass_grid(&route_dist, &road_dist, &classes, &heights, w, h, true);
+        grid.layer_flags = Some(&flags);
+        grid.road_clearance = Some(&field);
+        let mut out = Vec::new();
+        generate_splat_groundcover_extras(&grid, FoliageRegion::Mediterranean, &mut out);
+        assert!(
+            out.iter().all(|i| i.species != "gc_broom"),
+            "gc_broom must be rejected at 0.50 m clearance via max_horizontal_reach_m"
+        );
+    }
+
+    #[test]
+    fn dry_med_bare_verge_boost_is_monotone_and_continuous_at_boundary() {
+        let distances = [0.0f32, 0.5, 1.0, 2.0, 3.0, 3.99, BARE_VERGE_BOOST_DIST_M];
+        let boosts: Vec<f32> = distances
+            .iter()
+            .map(|&d| bare_verge_factor(d, GroundcoverClass::Bare, BareVergeBoost::DryMed).0)
+            .collect();
+        assert!((boosts[0] - 3.5).abs() < 1e-5);
+        for pair in boosts.windows(2) {
+            assert!(
+                pair[0] > pair[1],
+                "DryMed Bare boost must decrease strictly on [0, 4]: {boosts:?}"
+            );
+        }
+        let (at_bound, edge_at_bound) = bare_verge_factor(
+            BARE_VERGE_BOOST_DIST_M,
+            GroundcoverClass::Bare,
+            BareVergeBoost::DryMed,
+        );
+        let (past_bound, edge_past_bound) = bare_verge_factor(
+            BARE_VERGE_BOOST_DIST_M + 0.001,
+            GroundcoverClass::Bare,
+            BareVergeBoost::DryMed,
+        );
+        assert!((at_bound - 1.0).abs() < 1e-6);
+        assert_eq!(edge_at_bound, 0.0);
+        assert_eq!(past_bound, 1.0);
+        assert_eq!(edge_past_bound, 0.0);
+        assert_eq!(
+            bare_verge_factor(0.5, GroundcoverClass::Bare, BareVergeBoost::Rainforest).0,
+            1.0
+        );
+        assert_eq!(
+            bare_verge_factor(0.5, GroundcoverClass::Bare, BareVergeBoost::None),
+            (1.0, 0.0)
+        );
+        // Dark gc_field dials back on DryMed GravelGrass verges while Grass hillsides stay untouched.
+        let field = MED_GROUNDCOVER.iter().find(|d| d.id == "gc_field").unwrap();
+        let gg_verge = splat_base_weight(
+            field,
+            2,
+            GroundcoverClass::GravelGrass,
+            1.0,
+            BareVergeBoost::DryMed,
+        );
+        let gg_far = splat_base_weight(
+            field,
+            2,
+            GroundcoverClass::GravelGrass,
+            0.0,
+            BareVergeBoost::DryMed,
+        );
+        let grass_verge = splat_base_weight(
+            field,
+            0,
+            GroundcoverClass::Grass,
+            1.0,
+            BareVergeBoost::DryMed,
+        );
+        assert!(gg_verge < gg_far && (gg_verge - gg_far * 0.4).abs() < 1e-5);
+        assert!((grass_verge - field.weights[0]).abs() < 1e-5);
+    }
+
+    fn make_exact_curb_field(d_curb: f32) -> RoadClearanceField {
+        RoadClearanceField {
+            origin_m: [0.0, 0.0],
+            cell_m: 1.0,
+            width: 1,
+            height: 1,
+            dist_m: vec![10.0],
+            road_z_m: vec![10.0],
+            curb_dist_m: vec![d_curb],
+            has_road: true,
+        }
+    }
+
+    #[test]
+    fn it03_curb_slope_reach_rejects_culprits_and_keeps_compact_bank_tufts() {
+        let clump = MED_GROUNDCOVER.iter().find(|d| d.id == "gc_clump").unwrap();
+        let straw = MED_GROUNDCOVER.iter().find(|d| d.id == "gc_straw").unwrap();
+        let dry05 = MED_GROUNDCOVER
+            .iter()
+            .find(|d| d.id == "short_drygrass05")
+            .unwrap();
+        let tall = MED_GROUNDCOVER.iter().find(|d| d.id == "gc_tall").unwrap();
+        let field_gc = MED_GROUNDCOVER.iter().find(|d| d.id == "gc_field").unwrap();
+        let willow_var = GC_WILLOW_DEF.resolve_variant(0);
+        let willow_reach = willow_var.radius_m.max(willow_var.max_horizontal_reach_m());
+        let willow_h = (willow_var.extent_cm[2] * 2.0 * 0.01) as f32;
+        let broom5 = BROOM_VARIANTS[4];
+        let broom5_reach = broom5.radius_m.max(broom5.max_horizontal_reach_m());
+        let broom5_h = (broom5.extent_cm[2] * 2.0 * 0.01) as f32;
+        let nz = 0.88_f32;
+
+        // Exact-distance Probe 20B/22 outer-curb culprit checks at nz = 0.88.
+        let culprits = [
+            (
+                "short_drygrass05",
+                0.90,
+                dry05.radius_m,
+                dry05.height_m,
+                1.66,
+            ),
+            ("gc_willow", 0.99, willow_reach, willow_h, 1.64),
+            ("gc_straw", 0.88, straw.radius_m, straw.height_m, 1.77),
+            ("SM_BroomCreeper05", 0.82, broom5_reach, broom5_h, 1.02),
+        ];
+        for (name, d_curb, r, h, sc) in culprits {
+            let f = make_exact_curb_field(d_curb);
+            assert!(
+                !clears_curb_slope_reach(Some(&f), [0.5, 0.5, 10.0], nz, r, h, sc),
+                "{name} (sc={sc}) at d_curb={d_curb:.2} m must reject"
+            );
+        }
+        // Compact mid-bank grass survives across true outer-curb d_curb = 0.90..1.40 m.
+        for d_curb in [0.90_f32, 1.40] {
+            let bank_f = make_exact_curb_field(d_curb);
+            for (name, r, h, sc) in [
+                ("gc_clump", clump.radius_m, clump.height_m, 1.0),
+                ("gc_tall", tall.radius_m, tall.height_m, 1.0),
+                ("gc_field", field_gc.radius_m, field_gc.height_m, 1.0),
+            ] {
+                assert!(
+                    clears_curb_slope_reach(Some(&bank_f), [0.5, 0.5, 10.0], nz, r, h, sc),
+                    "compact {name} (sc={sc}) at d_curb={d_curb:.2} m must survive"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn it03_curb_end_to_end_keeps_compact_foreground_bank_grass() {
+        // Curb edge at x = 0.0 (ribbon x in [-0.5, 0.0], y in [0.0, 24.0], z = 10.0).
+        // Cell 0.5 m grid puts x = 0.48 inside cell 0.25 (zeroed by CURB_EXCLUSION_MARGIN_M = 0.38
+        // + half_cell_diag = 0.7336 m), x = 0.75 inside cell 0.75 (curb_dist_m = 0.3964 m), and
+        // x = 1.25 inside cell 1.25 (dist_m untouched, curb_dist_m = 0.8964 m).
+        let curb_tris = [
+            ([-0.5f32, 0.0, 10.0], [0.0, 0.0, 10.0], [0.0, 24.0, 10.0]),
+            ([-0.5, 0.0, 10.0], [0.0, 24.0, 10.0], [-0.5, 24.0, 10.0]),
+        ];
+        let (fw, fh) = (20usize, 48usize);
+        let mut field = RoadClearanceField {
+            origin_m: [-1.0, 0.0],
+            cell_m: 0.5,
+            width: fw,
+            height: fh,
+            dist_m: vec![10.0; fw * fh],
+            road_z_m: vec![f32::NAN; fw * fh],
+            curb_dist_m: vec![f32::INFINITY; fw * fh],
+            has_road: false,
+        };
+        field.apply_wall_and_curb_exclusions(&[], &curb_tris);
+        // Raw .PWS grass on the concrete gutter (d_curb = 0.48 m) stays rejected via dist_m == 0.0.
+        assert_eq!(field.sample_dist_3d_m(0.48, 12.0, 10.0), 0.0);
+
+        let nz = 0.88_f32;
+        let dz_dx = (1.0 - nz * nz).sqrt() / nz;
+        let (w, h) = (8usize, 24usize);
+        let route = vec![3.0f32; w * h];
+        let road = vec![2.5f32; w * h];
+        let classes = vec![GroundcoverClass::Grass; w * h];
+        let heights: Vec<f32> = (0..(w * h))
+            .map(|i| 10.0 - (i % w) as f32 * dz_dx)
+            .collect();
+        let (max_x, max_y) = (w as f32, h as f32);
+        let pos = [
+            [0.0, 0.0, 10.0],
+            [max_x, 0.0, 10.0 - max_x * dz_dx],
+            [max_x, max_y, 10.0 - max_x * dz_dx],
+            [0.0, max_y, 10.0],
+        ];
+        let sampler = TerrainSurfaceSampler::build(&pos, &[[0, 1, 2], [0, 2, 3]], &[0, 0]);
+        let mut grid = grass_grid(&route, &road, &classes, &heights, w, h, true);
+        grid.road_clearance = Some(&field);
+        grid.surface_sampler = Some(&sampler);
+        let mut grass = Vec::new();
+        generate_splat_grass(&grid, FoliageRegion::Mediterranean, &mut grass);
+        let mut extras = Vec::new();
+        generate_splat_groundcover_extras(&grid, FoliageRegion::Mediterranean, &mut extras);
+        assert!(
+            grass
+                .iter()
+                .filter(|i| i.species == "short_drygrass05")
+                .all(|i| i.position_cm[0] / 100.0 >= 1.50),
+            "no short_drygrass05 may survive inside cell 1.25 (d_curb = 0.8964 m) on nz=0.88 bank"
+        );
+        assert!(
+            extras
+                .iter()
+                .filter(|i| i.species == "gc_willow")
+                .all(|i| i.position_cm[0] / 100.0 >= 1.50),
+            "no gc_willow may survive inside cell 1.25 (d_curb = 0.8964 m) on nz=0.88 bank"
+        );
+        for sp in ["gc_clump", "gc_tall", "gc_field"] {
+            assert!(
+                grass.iter().any(|i| {
+                    let x = i.position_cm[0] / 100.0;
+                    i.species == sp && (1.00..=1.58).contains(&x)
+                }),
+                "compact {sp} must survive on the 1.00..1.58 m foreground mid-bank"
+            );
+        }
+    }
+
+    #[test]
+    fn gravel_verge_clearance_tiers_reject_wide_mats_and_keep_compact_straw() {
+        let (w, h) = (10usize, 32usize);
+        let route = vec![2.0f32; w * h];
+        let road = vec![1.0f32; w * h];
+        let classes = vec![GroundcoverClass::Grass; w * h];
+        let heights = vec![10.0f32; w * h];
+        let mk_field = |dist_val: f32| RoadClearanceField {
+            origin_m: [0.0, 0.0],
+            cell_m: 1.0,
+            width: w,
+            height: h,
+            dist_m: vec![dist_val; w * h],
+            road_z_m: vec![10.0; w * h],
+            curb_dist_m: vec![f32::INFINITY; w * h],
+            has_road: true,
+        };
+        let gravel_opts = SplatGrassOptions::default().with_gravel_verge_clearance(true);
+
+        // Wide gc_wild (r=2.72 m) and medium short_drygrass05 (r=1.027 m) must be rejected
+        // strictly across d_rd = 0.15..1.04 m, while compact gc_straw survives at d_rd = 0.55 m.
+        for d_rd in [0.15_f32, 0.55, 1.04] {
+            let field = mk_field(d_rd);
+            let mut grid = grass_grid(&route, &road, &classes, &heights, w, h, true);
+            grid.road_clearance = Some(&field);
+            let mut out = Vec::new();
+            generate_splat_grass_with_options(
+                &grid,
+                FoliageRegion::Mediterranean,
+                gravel_opts,
+                &mut out,
+            );
+            assert!(
+                out.iter().all(|i| i.species != "gc_wild"),
+                "gc_wild must be rejected on gravel at d_rd={d_rd:.2}"
+            );
+            assert!(
+                out.iter().all(|i| i.species != "short_drygrass05"),
+                "short_drygrass05 must be rejected on gravel at d_rd={d_rd:.2}"
+            );
+            if (d_rd - 0.55).abs() < 1e-4 {
+                assert!(
+                    out.iter()
+                        .any(|i| i.species == "gc_straw" && i.scale <= 1.25),
+                    "compact gc_straw must survive on gravel at d_rd=0.55 m"
+                );
+            }
+        }
+
+        // Verify build_road_clearance_field_with_margin uses 0.18 m vs default 0.30 m:
+        // road edge at x = 0.80 m leaves cell center x = 1.25 m at d = 0.45 m, which is masked
+        // under default tarmac safety margin (pad = 0.55 m) and open under gravel (pad = 0.43 m).
+        let road_prm = make_test_road_quad_prm(
+            "Road_Test.prm",
+            vec![
+                [-0.20, 0.0, 10.0],
+                [0.80, 0.0, 10.0],
+                [0.80, 10.0, 10.0],
+                [-0.20, 10.0, 10.0],
+            ],
+        );
+        let tarmac_field = build_road_clearance_field(
+            std::slice::from_ref(&road_prm),
+            &[],
+            Some(([0.0, 0.0], 6.0)),
+            |_, _| 10.0,
+        )
+        .unwrap();
+        let gravel_field = build_road_clearance_field_with_margin(
+            &[road_prm],
+            &[],
+            Some(([0.0, 0.0], 6.0)),
+            ROAD_GRAVEL_SAFETY_MARGIN_M,
+            |_, _| 10.0,
+        )
+        .unwrap();
+        assert_eq!(tarmac_field.sample_dist_m(1.25, 5.0), 0.0);
+        assert!(gravel_field.sample_dist_m(1.25, 5.0) > 0.0);
+    }
+
+    #[test]
+    fn gravel_verge_compact_flat_lip_uses_shorter_cliff_rim_probe() {
+        // Verify gr_04 flat lip bonus: compact gc_straw at 0.75 m from a sheer 3 m drop survives
+        // under gravel_verge_clearance (0.55 m probe), while default tarmac (1.0 m probe) rejects.
+        let pos = [
+            [0.0f32, 0.0, 520.0],
+            [8.0, 0.0, 520.0],
+            [8.0, 16.0, 520.0],
+            [0.0, 16.0, 520.0],
+            [8.0, 0.0, 517.0],
+            [16.0, 0.0, 517.0],
+            [16.0, 16.0, 517.0],
+            [8.0, 16.0, 517.0],
+        ];
+        let tris = [[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+        let sampler = TerrainSurfaceSampler::build(&pos, &tris, &[0, 0, 0, 0]);
+        let (rw, rh) = (16usize, 16usize);
+        let rim_route = vec![2.0f32; rw * rh];
+        let rim_road = vec![1.0f32; rw * rh];
+        let rim_classes = vec![GroundcoverClass::Grass; rw * rh];
+        let rim_heights = vec![520.0f32; rw * rh];
+        let mut rim_grid = grass_grid(
+            &rim_route,
+            &rim_road,
+            &rim_classes,
+            &rim_heights,
+            rw,
+            rh,
+            true,
+        );
+        rim_grid.surface_sampler = Some(&sampler);
+        let mut rim_default = Vec::new();
+        let mut rim_gravel = Vec::new();
+        generate_splat_grass(&rim_grid, FoliageRegion::Mediterranean, &mut rim_default);
+        generate_splat_grass_with_options(
+            &rim_grid,
+            FoliageRegion::Mediterranean,
+            SplatGrassOptions::default().with_gravel_verge_clearance(true),
+            &mut rim_gravel,
+        );
+        let on_lip = |v: &[FoliageInstance]| {
+            v.iter()
+                .filter(|i| {
+                    let x = i.position_cm[0] / 100.0;
+                    i.species == "gc_straw" && (7.05..=7.40).contains(&x)
+                })
+                .count()
+        };
+        assert_eq!(on_lip(&rim_default), 0);
+        assert!(
+            on_lip(&rim_gravel) > 0,
+            "compact gc_straw must survive on flat gravel lip 0.60..0.95 m back from drop"
+        );
+    }
+
+    #[test]
+    fn grass_cap_protects_6m_verge_ahead_of_distant_hillsides() {
+        let route_ue_cm: Vec<[f64; 3]> =
+            (0..=40).map(|i| [f64::from(i) * 500.0, 0.0, 0.0]).collect();
+        let mk = |x_cm: f64, y_cm: f64| FoliageInstance {
+            species: "gc_straw".to_string(),
+            mesh_index: 0,
+            position_cm: [x_cm, y_cm, 0.0],
+            yaw_deg: 0.0,
+            scale: 1.5,
+        };
+        let mut instances = Vec::new();
+        // 30 immediate verge tufts (road_d = 3.0 m <= 6.0 m) exceed 38% of cap=50 (19).
+        for i in 0..30 {
+            instances.push(mk(f64::from(i) * 200.0, 300.0));
+        }
+        // 30 hillside tufts (y = 40 m, road_d = INFINITY).
+        for i in 0..30 {
+            instances.push(mk(f64::from(i) * 200.0, 4_000.0));
+        }
+        let mut dist = vec![f32::INFINITY; 20 * 20];
+        // UE y = 300 cm -> WRCG y = -3.0 m; fill rows covering WRCG y in [-6, 0].
+        for d in dist.iter_mut().take(20) {
+            *d = 3.0;
+        }
+        let field = RoadClearanceField {
+            origin_m: [0.0, -6.0],
+            cell_m: 6.0,
+            width: 20,
+            height: 20,
+            dist_m: dist,
+            road_z_m: Vec::new(),
+            curb_dist_m: Vec::new(),
+            has_road: true,
+        };
+        let dropped = cap_total_grass_instances_prioritized(
+            &mut instances,
+            50,
+            &route_ue_cm,
+            Some(&field),
+            [0.0; 3],
+        );
+        assert_eq!(dropped, 10);
+        let kept_verge = instances
+            .iter()
+            .filter(|i| i.position_cm[1] < 1_000.0)
+            .count();
+        let kept_hill = instances
+            .iter()
+            .filter(|i| i.position_cm[1] >= 1_000.0)
+            .count();
+        assert_eq!(kept_verge, 30, "100% of road_d <= 6.0 m verge must survive");
+        assert_eq!(kept_hill, 20, "thinning must come from distant hillsides");
+    }
+
+    #[test]
+    fn tier0_verge_split_caps_ratio_and_ramps_smoothly_across_6_to_16m() {
+        // Simulate ee_ss2 hitting MAX_TOTAL_GRASS_INSTANCES = 650k where roadside verge cells
+        // (road_d <= 6 m) would otherwise starve Tier 0 meadows (road_d > 6 m) by 3.4x-9.3x.
+        let (w, h) = (32usize, 1usize);
+        let route_dist = vec![8.0f32; w];
+        let road_dist: Vec<f32> = (0..w).map(|i| 2.0 + i as f32 * 0.5).collect(); // 2.0..17.5 m
+        let classes = vec![GroundcoverClass::Grass; w * h];
+        let heights = vec![10.0f32; w * h];
+        let grid = grass_grid(&route_dist, &road_dist, &classes, &heights, w, h, true);
+        let roster = regional_groundcover_roster(FoliageRegion::CentralEurope);
+        let opts = splat_weight_opts_for_region(FoliageRegion::CentralEurope, roster);
+        let (factor, edge) = build_splat_factors(&grid, grid.layer_classes, opts.bare_verge, None);
+        let cell_area = grid.cell_m * grid.cell_m;
+        let expected_tiers = splat_expected_by_tier(roster, &grid, &factor, &edge, cell_area, opts);
+        let tier_scales = [0.40_f32, 0.25, 0.20, 0.15];
+        let (verge_scale, non_verge_scale) = tier0_verge_split_scales(&Tier0VergeSplitInput {
+            roster,
+            grid: &grid,
+            factor: &factor,
+            edge: &edge,
+            opts,
+            tier0_expected: expected_tiers[0],
+            tier0_scale: tier_scales[0],
+            prioritize_verge: true,
+        });
+        assert!(
+            non_verge_scale >= verge_scale / 1.51,
+            "non_verge_scale ({non_verge_scale:.4}) must stay >= verge_scale / 1.51 ({:.4})",
+            verge_scale / 1.51
+        );
+        assert!(verge_scale >= non_verge_scale);
+
+        // Verify exact budget conservation across the smoothstep ramp.
+        let mut weighted_sum = 0.0f64;
+        for idx in 0..w {
+            let ci = grid.layer_classes[idx].weight_index().unwrap();
+            let s =
+                splat_cell_tier_scale(0, road_dist[idx], tier_scales, verge_scale, non_verge_scale);
+            for def in roster {
+                let base =
+                    tier_species_weight(def, ci, grid.layer_classes[idx], edge[idx], 0, opts);
+                weighted_sum += f64::from(base.max(0.0) * factor[idx] * cell_area * s);
+            }
+        }
+        let target = expected_tiers[0] * f64::from(tier_scales[0]);
+        assert!(
+            (weighted_sum - target).abs() / target < 1e-4,
+            "smooth ramp must preserve Tier 0 budget: got {weighted_sum:.2} vs target {target:.2}"
+        );
+
+        // Verify smooth monotonic taper from 6.0 m to 16.0 m with no cliff at 6.0 m.
+        let s_at = |d: f32| splat_cell_tier_scale(0, d, tier_scales, verge_scale, non_verge_scale);
+        let mut prev = s_at(6.0);
+        assert!((prev - verge_scale).abs() < 1e-6);
+        assert!((s_at(16.0) - non_verge_scale).abs() < 1e-6);
+        assert!((s_at(11.0) - f32::midpoint(verge_scale, non_verge_scale)).abs() < 1e-5);
+        for step in 1..=10 {
+            let cur = s_at(6.0 + step as f32);
+            assert!(
+                cur <= prev + 1e-6,
+                "scale must be monotonically non-increasing across 6..16 m"
+            );
+            prev = cur;
+        }
+        assert!(
+            (s_at(5.9) - s_at(6.1)).abs() < 0.01,
+            "no cliff permitted across d=6.0 m: {:.4} vs {:.4}",
+            s_at(5.9),
+            s_at(6.1)
+        );
+
+        // Verify post-scatter bucket cap also bounds verge survival ratio <= 1.5x vs bucket 1.
+        let counts = [400_000, 300_000, 200_000, 150_000, 100_000, 0, 0];
+        let caps = allocate_grass_cap_buckets(counts, MAX_TOTAL_GRASS_INSTANCES, true);
+        let r0 = caps[0] as f64 / counts[0] as f64;
+        let r1 = caps[1] as f64 / counts[1] as f64;
+        assert!(
+            r1 >= r0 / 1.51,
+            "bucket cap must not starve Tier 0 non-verge: r0={r0:.4}, r1={r1:.4}"
+        );
+        assert_eq!(caps.iter().sum::<usize>(), MAX_TOTAL_GRASS_INSTANCES);
+
+        // Non-Mediterranean (prioritize_verge = false): Tier 0 stays 100% uniform.
+        let (u_verge, u_non_verge) = tier0_verge_split_scales(&Tier0VergeSplitInput {
+            roster,
+            grid: &grid,
+            factor: &factor,
+            edge: &edge,
+            opts,
+            tier0_expected: expected_tiers[0],
+            tier0_scale: tier_scales[0],
+            prioritize_verge: false,
+        });
+        assert!((u_verge - tier_scales[0]).abs() < 1e-6);
+        assert!((u_non_verge - tier_scales[0]).abs() < 1e-6);
+
+        let u_caps = allocate_grass_cap_buckets(counts, MAX_TOTAL_GRASS_INSTANCES, false);
+        let ur0 = u_caps[0] as f64 / counts[0] as f64;
+        let ur1 = u_caps[1] as f64 / counts[1] as f64;
+        assert!(
+            (ur0 - ur1).abs() < 1e-5,
+            "uniform Tier 0 cap must give identical retention to verge and meadow: ur0={ur0:.6}, ur1={ur1:.6}"
+        );
+        assert_eq!(u_caps.iter().sum::<usize>(), MAX_TOTAL_GRASS_INSTANCES);
+    }
+
+    #[test]
+    fn cap_grass_prioritized_without_verge_keeps_tier0_uniform() {
+        let route_ue_cm: Vec<[f64; 3]> =
+            (0..=40).map(|i| [f64::from(i) * 500.0, 0.0, 0.0]).collect();
+        let mk = |x_cm: f64, y_cm: f64| FoliageInstance {
+            species: "short_wildgrass02".to_string(),
+            mesh_index: 0,
+            position_cm: [x_cm, y_cm, 0.0],
+            yaw_deg: 0.0,
+            scale: 1.0,
+        };
+        let mut instances = Vec::new();
+        // 40 verge tufts (road_d = 3 m <= 6 m) and 40 meadow tufts (road_d = 10 m, route_d = 10 m).
+        for i in 0..40 {
+            instances.push(mk(f64::from(i) * 200.0, 300.0));
+            instances.push(mk(f64::from(i) * 200.0, 1_000.0));
+        }
+        let mut dist = vec![f32::INFINITY; 20 * 20];
+        for d in dist.iter_mut().take(20) {
+            *d = 3.0;
+        }
+        for d in dist.iter_mut().skip(20).take(20) {
+            *d = 10.0;
+        }
+        let field = RoadClearanceField {
+            origin_m: [0.0, -6.0],
+            cell_m: 6.0,
+            width: 20,
+            height: 20,
+            dist_m: dist,
+            road_z_m: Vec::new(),
+            curb_dist_m: Vec::new(),
+            has_road: true,
+        };
+        let dropped = cap_total_grass_instances_prioritized_with_verge(
+            &mut instances,
+            40,
+            &route_ue_cm,
+            Some(&field),
+            [0.0; 3],
+            false,
+        );
+        assert_eq!(dropped, 40);
+        let kept_verge = instances
+            .iter()
+            .filter(|i| i.position_cm[1] < 500.0)
+            .count();
+        let kept_meadow = instances
+            .iter()
+            .filter(|i| i.position_cm[1] >= 500.0)
+            .count();
+        assert_eq!(kept_verge, 20);
+        assert_eq!(kept_meadow, 20);
+    }
+
+    fn uniform_road_field(w: usize, h: usize, dist_val: f32) -> RoadClearanceField {
+        RoadClearanceField {
+            origin_m: [0.0, 0.0],
+            cell_m: 1.0,
+            width: w,
+            height: h,
+            dist_m: vec![dist_val; w * h],
+            road_z_m: vec![10.0; w * h],
+            curb_dist_m: vec![f32::INFINITY; w * h],
+            has_road: true,
+        }
+    }
+
+    #[test]
+    fn section1_extra_road_tris_shrink_road_clearance_and_reject_overhang_clumps() {
+        let narrow_prm = make_test_road_quad_prm(
+            "Road_Narrow.prm",
+            vec![
+                [0.0, 0.0, 10.0],
+                [2.0, 0.0, 10.0],
+                [2.0, 12.0, 10.0],
+                [0.0, 12.0, 10.0],
+            ],
+        );
+        // Baked Section 1 visual road ribbon overhangs 2.0 m past the PRM edge (x in [0, 4]).
+        let section1_tris: Vec<WorldTri> = vec![
+            ([0.0, 0.0, 10.0], [4.0, 0.0, 10.0], [4.0, 12.0, 10.0]),
+            ([0.0, 0.0, 10.0], [4.0, 12.0, 10.0], [0.0, 12.0, 10.0]),
+            // Degenerate zero-area and non-finite tris must be ignored cleanly.
+            ([1.0, 1.0, 10.0], [2.0, 1.0, 10.0], [3.0, 1.0, 10.0]),
+            ([f32::NAN, 0.0, 10.0], [4.0, 0.0, 10.0], [4.0, 4.0, 10.0]),
+        ];
+        let prm_only = build_road_clearance_field_with_extra_roads(
+            std::slice::from_ref(&narrow_prm),
+            &[],
+            &[],
+            Some(([0.0, 0.0], 12.0)),
+            ROAD_SAFETY_MARGIN_M,
+            |_, _| 10.0,
+        )
+        .unwrap();
+        let with_s1 = build_road_clearance_field_with_extra_roads(
+            &[narrow_prm],
+            &section1_tris,
+            &[],
+            Some(([0.0, 0.0], 12.0)),
+            ROAD_SAFETY_MARGIN_M,
+            |_, _| 10.0,
+        )
+        .unwrap();
+        // Extra tris alone with terrain_window = None must derive bounds and mark has_road = true.
+        let s1_only = build_road_clearance_field_with_extra_roads(
+            &[],
+            &section1_tris,
+            &[],
+            None,
+            ROAD_SAFETY_MARGIN_M,
+            |_, _| 10.0,
+        )
+        .unwrap();
+        assert!(s1_only.has_road);
+        assert_eq!(s1_only.sample_dist_3d_m(3.5, 6.0, 10.0), 0.0);
+
+        // Overhang point at d_s1 = 0.45 m (2.45 m from PRM edge): PRM-only keeps it open,
+        // baked Section 1 masks it to 0.0 m and rejects ee_06-style clumps.
+        assert!(prm_only.sample_dist_3d_m(4.45, 6.0, 10.0) >= 1.9);
+        assert_eq!(with_s1.sample_dist_3d_m(4.45, 6.0, 10.0), 0.0);
+        assert!(with_s1.sample_dist_3d_m(4.95, 6.0, 10.0) <= 0.55);
+
+        let (w, h) = (12usize, 12usize);
+        let route = vec![2.0f32; w * h];
+        let road = vec![2.0f32; w * h];
+        let classes = vec![GroundcoverClass::Grass; w * h];
+        let heights = vec![10.0f32; w * h];
+        let opts = SplatGrassOptions::default().with_non_med_gravel_shoulder_clear(true);
+        let mut prm_grid = grass_grid(&route, &road, &classes, &heights, w, h, true);
+        prm_grid.road_clearance = Some(&prm_only);
+        let mut s1_grid = grass_grid(&route, &road, &classes, &heights, w, h, true);
+        s1_grid.road_clearance = Some(&with_s1);
+        let (mut prm_grass, mut s1_grass) = (Vec::new(), Vec::new());
+        generate_splat_grass_with_options(
+            &prm_grid,
+            FoliageRegion::CentralEurope,
+            opts,
+            &mut prm_grass,
+        );
+        generate_splat_grass_with_options(
+            &s1_grid,
+            FoliageRegion::CentralEurope,
+            opts,
+            &mut s1_grass,
+        );
+        let in_overhang_band = |inst: &FoliageInstance| {
+            let wx = inst.position_cm[0] / 100.0;
+            let wy = -inst.position_cm[1] / 100.0;
+            (4.0..=5.0).contains(&wx) && (2.0..=10.0).contains(&wy)
+        };
+        assert!(
+            prm_grass.iter().any(in_overhang_band),
+            "PRM-only field should still allow grass in the Section 1 overhang zone"
+        );
+        assert!(
+            s1_grass.iter().all(|inst| !in_overhang_band(inst)),
+            "Section 1 rasterization must clear ee_06-style grass across d_s1=0..1.0 m"
+        );
+    }
+
+    #[test]
+    fn non_med_gravel_shoulder_clearance_clears_grass_and_shrubs_and_keeps_portugal_lush() {
+        let (w, h) = (16usize, 32usize);
+        let route = vec![2.0f32; w * h];
+        let road = vec![1.0f32; w * h];
+        let classes = vec![GroundcoverClass::Grass; w * h];
+        let flags =
+            vec![GroundcoverLayerFlags::from_bits(GroundcoverLayerFlags::BARE_VERGE); w * h];
+        let heights = vec![10.0f32; w * h];
+        let non_med_opts = SplatGrassOptions::default().with_non_med_gravel_shoulder_clear(true);
+
+        // Estonia/CentralEurope bare-gravel shoulder & ditch zone:
+        // - Splat grass (smallest short_greengrass03 min clear = 1.05 + 0.75*0.600*0.7 = 1.365 m)
+        //   must be 100% cleared through d_rd = 1.30 m.
+        // - Shrubs (gc_willow min clear = 1.05 + 0.75*0.611*1.0 = 1.508 m) must be 100% cleared
+        //   through d_rd = 1.45 m.
+        for d_rd in [0.00_f32, 0.19, 0.35, 0.70, 0.97, 1.30, 1.45] {
+            let field = uniform_road_field(w, h, d_rd);
+            let mut grid = grass_grid(&route, &road, &classes, &heights, w, h, true);
+            grid.layer_flags = Some(&flags);
+            grid.road_clearance = Some(&field);
+            let (mut grass, mut extras) = (Vec::new(), Vec::new());
+            generate_splat_grass_with_options(
+                &grid,
+                FoliageRegion::CentralEurope,
+                non_med_opts,
+                &mut grass,
+            );
+            generate_splat_groundcover_extras_with_options(
+                &grid,
+                FoliageRegion::CentralEurope,
+                non_med_opts,
+                &mut extras,
+            );
+            if d_rd <= 1.30 {
+                assert!(
+                    grass.is_empty(),
+                    "non-Med gravel must clear all splat grass at d_rd={d_rd:.2}, got {}",
+                    grass.len()
+                );
+            }
+            assert!(
+                extras
+                    .iter()
+                    .all(|i| !matches!(i.species.as_str(), "gc_willow" | "gc_broom")),
+                "non-Med gravel must clear gc_willow/gc_broom at d_rd={d_rd:.2}"
+            );
+        }
+
+        // Portugal retains its 0.70 m clearance so lush roadside grass & bushes survive at 1.30 m.
+        let pt_field = uniform_road_field(w, h, 1.30);
+        let mut pt_grid = grass_grid(&route, &road, &classes, &heights, w, h, true);
+        pt_grid.layer_flags = Some(&flags);
+        pt_grid.road_clearance = Some(&pt_field);
+        let (mut pt_grass, mut pt_extras) = (Vec::new(), Vec::new());
+        generate_splat_grass_with_options(
+            &pt_grid,
+            FoliageRegion::Portugal,
+            non_med_opts,
+            &mut pt_grass,
+        );
+        generate_splat_groundcover_extras_with_options(
+            &pt_grid,
+            FoliageRegion::Portugal,
+            non_med_opts,
+            &mut pt_extras,
+        );
+        assert!(
+            !pt_grass.is_empty(),
+            "Portugal must preserve roadside grass at d_rd=1.30 m (0.70 m clear)"
+        );
+        assert!(
+            pt_extras.iter().any(|i| i.species == "gc_willow"),
+            "Portugal must preserve roadside gc_willow at d_rd=1.30 m (0.70 m clear)"
+        );
+
+        // Open meadow (d_road = 2.5 m) stays lush for Estonia/CentralEurope.
+        let meadow_field = uniform_road_field(w, h, 2.5);
+        let mut meadow_grid = grass_grid(&route, &road, &classes, &heights, w, h, true);
+        meadow_grid.layer_flags = Some(&flags);
+        meadow_grid.road_clearance = Some(&meadow_field);
+        let (mut meadow_grass, mut meadow_extras) = (Vec::new(), Vec::new());
+        generate_splat_grass_with_options(
+            &meadow_grid,
+            FoliageRegion::CentralEurope,
+            non_med_opts,
+            &mut meadow_grass,
+        );
+        generate_splat_groundcover_extras_with_options(
+            &meadow_grid,
+            FoliageRegion::CentralEurope,
+            non_med_opts,
+            &mut meadow_extras,
+        );
+        assert!(meadow_grass.len() > 100);
+        assert!(
+            meadow_extras
+                .iter()
+                .any(|i| matches!(i.species.as_str(), "gc_willow" | "gc_broom"))
+        );
+    }
+
+    #[test]
+    fn non_med_gravel_verge_boost_suppressed_below_cutoff() {
+        let (w, h) = (16usize, 32usize);
+        let route = vec![2.0f32; w * h];
+        let road = vec![1.0f32; w * h];
+        let classes = vec![GroundcoverClass::Grass; w * h];
+        let flags =
+            vec![GroundcoverLayerFlags::from_bits(GroundcoverLayerFlags::BARE_VERGE); w * h];
+        let heights = vec![10.0f32; w * h];
+        let ce_suppress = Some(non_med_gravel_verge_suppress_m(
+            FoliageRegion::CentralEurope,
+        ));
+        let pt_suppress = Some(non_med_gravel_verge_suppress_m(FoliageRegion::Portugal));
+        let ditch_road = vec![1.40f32; w * h];
+        let ditch_grid = grass_grid(&route, &ditch_road, &classes, &heights, w, h, true);
+        let (sup_factor, sup_edge) = build_splat_factors(
+            &ditch_grid,
+            ditch_grid.layer_classes,
+            BareVergeBoost::None,
+            ce_suppress,
+        );
+        assert!(sup_edge.iter().all(|&e| e == 0.0));
+        assert!((sup_factor[0] - SPLAT_GRASS_DENSITY_SCALE).abs() < 1e-5);
+        let (pt_factor, pt_edge) = build_splat_factors(
+            &ditch_grid,
+            ditch_grid.layer_classes,
+            BareVergeBoost::None,
+            pt_suppress,
+        );
+        assert!(pt_edge[0] > 0.0);
+        assert!(pt_factor[0] > SPLAT_GRASS_DENSITY_SCALE);
+
+        let unsuppressed_willow = splat_extra_density_with_verge(
+            &GC_WILLOW_DEF,
+            GroundcoverClass::Bare,
+            flags[0],
+            2.0,
+            1.40,
+            1.0,
+            pt_suppress,
+        );
+        let suppressed_willow = splat_extra_density_with_verge(
+            &GC_WILLOW_DEF,
+            GroundcoverClass::Bare,
+            flags[0],
+            2.0,
+            1.40,
+            1.0,
+            ce_suppress,
+        );
+        assert!(
+            (suppressed_willow - GC_WILLOW_DEF.weights[4]).abs() < 1e-6,
+            "verge boost and verge_mix_weight must be suppressed below 1.55 m for CentralEurope: got {suppressed_willow}"
+        );
+        assert!(unsuppressed_willow > suppressed_willow);
+        let _ = road;
+    }
+
+    #[test]
+    fn gravel_verge_clearance_overrides_non_med_shoulder_flag_for_gr_ss3() {
+        let (w, h) = (16usize, 32usize);
+        let route = vec![2.0f32; w * h];
+        let road = vec![1.0f32; w * h];
+        let classes = vec![GroundcoverClass::Grass; w * h];
+        let heights = vec![10.0f32; w * h];
+        let gr_field = uniform_road_field(w, h, 0.55);
+        let mut gr_grid = grass_grid(&route, &road, &classes, &heights, w, h, true);
+        gr_grid.road_clearance = Some(&gr_field);
+        let mut gr_out = Vec::new();
+        generate_splat_grass_with_options(
+            &gr_grid,
+            FoliageRegion::Mediterranean,
+            SplatGrassOptions::default()
+                .with_gravel_verge_clearance(true)
+                .with_non_med_gravel_shoulder_clear(true),
+            &mut gr_out,
+        );
+        assert!(
+            gr_out
+                .iter()
+                .any(|i| i.species == "gc_straw" && i.scale <= 1.25),
+            "gravel_verge_clearance must preserve gr_ss3 compact gc_straw at d_rd=0.55 m"
+        );
+    }
+
+    #[test]
+    fn banner_obstacle_blocks_splat_grass_and_groundcover_extras() {
+        let (w, h) = (16usize, 16usize);
+        let route = vec![5.0f32; w * h];
+        let road = vec![5.0f32; w * h];
+        let classes = vec![GroundcoverClass::Grass; w * h];
+        let flags =
+            vec![GroundcoverLayerFlags::from_bits(GroundcoverLayerFlags::BARE_VERGE); w * h];
+        let heights = vec![10.0f32; w * h];
+        // Thin visit-estonia / FANATEC banner centered at (8, 8) with width 4 m, thickness 0.1 m,
+        // expanded by 0.55 m XY pad (as pipeline.rs does for banner/sign props).
+        let banner_obb = PropObstacleObb {
+            center_xy_m: [8.0, 8.0],
+            axis_x_xy: [1.0, 0.0],
+            axis_y_xy: [0.0, 1.0],
+            half_extents_m: [2.0 + 0.55, 0.05 + 0.55],
+            min_z_m: 10.0,
+            max_z_m: 11.2,
+            is_building: false,
+        };
+        let obs = [banner_obb];
+        let mut grid = grass_grid(&route, &road, &classes, &heights, w, h, true);
+        grid.layer_flags = Some(&flags);
+        grid.prop_obstacles = &obs;
+        let mut grass = Vec::new();
+        let mut extras = Vec::new();
+        generate_splat_grass(&grid, FoliageRegion::CentralEurope, &mut grass);
+        generate_splat_groundcover_extras(&grid, FoliageRegion::CentralEurope, &mut extras);
+        assert_ne!(grass, []);
+        assert!(
+            extras
+                .iter()
+                .any(|i| matches!(i.species.as_str(), "gc_broom" | "gc_willow"))
+        );
+        for inst in grass.iter().chain(
+            extras
+                .iter()
+                .filter(|i| matches!(i.species.as_str(), "gc_broom" | "gc_willow")),
+        ) {
+            let wx = inst.position_cm[0] / 100.0;
+            let wy = -inst.position_cm[1] / 100.0;
+            let inside_pad = (wx - 8.0).abs() <= 2.55 && (wy - 8.0).abs() <= 0.60;
+            assert!(
+                !inside_pad,
+                "{} spawned inside banner 0.55 m pad at ({wx:.2}, {wy:.2})",
+                inst.species
+            );
+        }
+    }
+
+    #[test]
+    fn gravel_shoulder_elevation_gate_edge_cases() {
+        let (w, h) = (16usize, 32usize);
+        let field = uniform_road_field(w, h, 1.20);
+        let mut nan_field = field.clone();
+        nan_field.road_z_m.fill(f32::NAN);
+
+        assert_eq!(field.sample_road_z_m(1.5, 1.5), Some(10.0));
+        assert_eq!(field.sample_road_z_m(-1.0, 1.5), None);
+        assert_eq!(nan_field.sample_road_z_m(1.5, 1.5), None);
+        assert!(is_at_gravel_shoulder_elevation(None, 1.5, 1.5, 12.0));
+        assert!(is_at_gravel_shoulder_elevation(
+            Some(&nan_field),
+            1.5,
+            1.5,
+            12.0
+        ));
+        assert!(is_at_gravel_shoulder_elevation(
+            Some(&field),
+            1.5,
+            1.5,
+            f32::NAN
+        ));
+        assert!(is_at_gravel_shoulder_elevation(
+            Some(&field),
+            1.5,
+            1.5,
+            10.25
+        ));
+        let mut zero_field = field.clone();
+        zero_field.road_z_m.fill(0.0);
+        // Check exact `<` threshold at road_z = 0.0 to avoid `10.0_f32 + 0.58_f32` rounding down 1 ULP.
+        assert!(is_at_gravel_shoulder_elevation(
+            Some(&zero_field),
+            1.5,
+            1.5,
+            NON_MED_GRAVEL_SHOULDER_MAX_DZ_M.next_down()
+        ));
+        assert!(!is_at_gravel_shoulder_elevation(
+            Some(&zero_field),
+            1.5,
+            1.5,
+            NON_MED_GRAVEL_SHOULDER_MAX_DZ_M
+        ));
+        assert!(!is_at_gravel_shoulder_elevation(
+            Some(&field),
+            1.5,
+            1.5,
+            10.80
+        ));
+    }
+
+    #[test]
+    fn non_med_gravel_shoulder_clearance_is_elevation_gated_for_banks() {
+        let (w, h) = (16usize, 32usize);
+        let route = vec![2.0f32; w * h];
+        let road = vec![1.20f32; w * h];
+        let classes = vec![GroundcoverClass::Grass; w * h];
+        let flags =
+            vec![GroundcoverLayerFlags::from_bits(GroundcoverLayerFlags::BARE_VERGE); w * h];
+        let field = uniform_road_field(w, h, 1.20);
+        let non_med_opts = SplatGrassOptions::default().with_non_med_gravel_shoulder_clear(true);
+        let ce_suppress = Some(non_med_gravel_verge_suppress_m(
+            FoliageRegion::CentralEurope,
+        ));
+
+        // Low bare-gravel shoulder/ditch (dz = +0.25 m < 0.58 m): culled + verge suppressed.
+        let low_heights = vec![10.25f32; w * h];
+        let mut low_grid = grass_grid(&route, &road, &classes, &low_heights, w, h, true);
+        low_grid.layer_flags = Some(&flags);
+        low_grid.road_clearance = Some(&field);
+        let (low_factor, low_edge) = build_splat_factors(
+            &low_grid,
+            low_grid.layer_classes,
+            BareVergeBoost::None,
+            ce_suppress,
+        );
+        assert!(low_edge.iter().all(|&e| e == 0.0));
+        assert!((low_factor[0] - SPLAT_GRASS_DENSITY_SCALE).abs() < 1e-5);
+        let (mut low_grass, mut low_extras) = (Vec::new(), Vec::new());
+        generate_splat_grass_with_options(
+            &low_grid,
+            FoliageRegion::CentralEurope,
+            non_med_opts,
+            &mut low_grass,
+        );
+        generate_splat_groundcover_extras_with_options(
+            &low_grid,
+            FoliageRegion::CentralEurope,
+            non_med_opts,
+            &mut low_extras,
+        );
+        assert!(
+            low_grass.is_empty(),
+            "shoulder grass at dz=+0.25 m must remain culled, got {}",
+            low_grass.len()
+        );
+        assert!(
+            low_extras
+                .iter()
+                .all(|i| !matches!(i.species.as_str(), "gc_willow" | "gc_broom")),
+            "shoulder shrubs at dz=+0.25 m must remain culled"
+        );
+
+        // Elevated cut-bank (dz = +0.80 m >= 0.58 m, like ee_03): preserved with full verge boost.
+        let bank_heights = vec![10.80f32; w * h];
+        let mut bank_grid = grass_grid(&route, &road, &classes, &bank_heights, w, h, true);
+        bank_grid.layer_flags = Some(&flags);
+        bank_grid.road_clearance = Some(&field);
+        let (bank_factor, bank_edge) = build_splat_factors(
+            &bank_grid,
+            bank_grid.layer_classes,
+            BareVergeBoost::None,
+            ce_suppress,
+        );
+        assert!(bank_edge[0] > 0.0);
+        assert!(bank_factor[0] > SPLAT_GRASS_DENSITY_SCALE);
+        let (mut bank_grass, mut base_grass) = (Vec::new(), Vec::new());
+        let (mut bank_extras, mut base_extras) = (Vec::new(), Vec::new());
+        generate_splat_grass_with_options(
+            &bank_grid,
+            FoliageRegion::CentralEurope,
+            non_med_opts,
+            &mut bank_grass,
+        );
+        generate_splat_grass_with_options(
+            &bank_grid,
+            FoliageRegion::CentralEurope,
+            SplatGrassOptions::default(),
+            &mut base_grass,
+        );
+        generate_splat_groundcover_extras_with_options(
+            &bank_grid,
+            FoliageRegion::CentralEurope,
+            non_med_opts,
+            &mut bank_extras,
+        );
+        generate_splat_groundcover_extras_with_options(
+            &bank_grid,
+            FoliageRegion::CentralEurope,
+            SplatGrassOptions::default(),
+            &mut base_extras,
+        );
+        assert!(!bank_grass.is_empty(), "ee_03 bank grass must survive");
+        assert!(
+            bank_extras.iter().any(|i| i.species == "gc_willow"),
+            "ee_03 bank shrubs must survive"
+        );
+        assert_eq!(bank_grass.len(), base_grass.len());
+        assert_eq!(bank_extras.len(), base_extras.len());
     }
 }

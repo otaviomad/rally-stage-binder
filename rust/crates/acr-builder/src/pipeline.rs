@@ -68,16 +68,18 @@ use crate::foliage_07::{
     FarForestRequest, FoliageInstance, FoliageRegion, GRASS_PRIORITY_ROAD_DIST_M,
     GRASS_PRIORITY_ROUTE_DIST_M, GroundcoverClass, GroundcoverLayerFlags,
     GroundcoverRockColliderBatch, GroupedColliderContext, MAX_TOTAL_GRASS_INSTANCES,
-    RoadClearanceField, SPLAT_GRASS_BUDGET, SPLAT_GRASS_CELL_M, SPLAT_GRASS_MAX_DIST_M,
-    SplatGrassGrid, StageFoliagePlan, TREE_TRUNK_MAX_ROAD_DIST_M, TREE_TRUNK_MAX_ROUTE_DIST_CM,
-    TerrainLayerGrid, TreeTrunkCapsuleBatch, build_road_clearance_field, cap_total_grass_instances,
-    cap_total_grass_instances_prioritized, extract_grouped_groundcover_rock_colliders,
+    ROAD_GRAVEL_SAFETY_MARGIN_M, ROAD_SAFETY_MARGIN_M, RoadClearanceField, SPLAT_GRASS_BUDGET,
+    SPLAT_GRASS_CELL_M, SPLAT_GRASS_MAX_DIST_M, SplatGrassGrid, SplatGrassOptions,
+    StageFoliagePlan, TREE_TRUNK_MAX_ROAD_DIST_M, TREE_TRUNK_MAX_ROUTE_DIST_CM, TerrainLayerGrid,
+    TreeTrunkCapsuleBatch, build_road_clearance_field_with_extra_roads, cap_total_grass_instances,
+    cap_total_grass_instances_prioritized_with_verge, extract_grouped_groundcover_rock_colliders,
     extract_grouped_tree_trunk_capsules, foliage_instance_matrix_on_slope,
-    generate_far_forest_instances_with_obstacles, generate_splat_grass,
-    generate_splat_groundcover_extras, is_grass_groundcover_species, is_groundcover_extra_species,
-    is_shrub_or_herbaceous_species, partition_stage_foliage, regional_groundcover_by_hash,
-    regional_groundcover_def, regional_groundcover_roster, regional_rvt_assets, regional_tree_mesh,
-    route_distance_grid, stock_tree_crown_radius_m, stock_tree_height_scale_factor,
+    generate_far_forest_instances_with_obstacles, generate_splat_grass_with_options,
+    generate_splat_groundcover_extras_with_options, is_grass_groundcover_species,
+    is_groundcover_extra_species, is_shrub_or_herbaceous_species, partition_stage_foliage,
+    regional_groundcover_by_hash, regional_groundcover_def, regional_groundcover_roster,
+    regional_rvt_assets, regional_tree_mesh, route_distance_grid, stock_tree_crown_radius_m,
+    stock_tree_height_scale_factor, uses_non_med_gravel_shoulder_clearance,
 };
 use crate::hism::{HismBuiltData, HismClusterBuilder, MeshBounds};
 use crate::pacenotes::emit_stage_pacenotes_datatable_for_route;
@@ -91,13 +93,14 @@ use crate::pipeline_pkg::{
     IrTextureCookInput, NativeFloraCookInput, PrmIrCookInput, PwsGrassPlacement,
     StageTerrainSurfaceTextures, TerrainCollisionCorridor, VegetationZFilter,
     add_ir_collision_to_baked_builder, collect_curb_footprint_tris,
-    collect_extracted_terrain_collision_with_layers, collect_river_footprint_tris,
-    collect_roadside_cliff_aabbs, collect_static_curb_footprint_tris,
-    collect_static_tunnel_portal_tris, collect_wall_footprint_tris, compute_route_shift,
-    compute_stage_pws_terrain_mean_linear_rgb, cook_extracted_terrain_pass, cook_ir_prm_meshes,
-    cook_ir_textures_from_pkg, cook_native_flora_meshes, cook_stage_ui_textures,
-    emit_baked_dm_gi_packages, extract_foliage_from_ir_props, extract_vegetation_from_pws,
-    filter_ir_to_active_stage_corridor, find_stage_inventory_entry, point_to_segment_dist_sq_2d,
+    collect_extracted_terrain_collision_with_layers, collect_inclined_wall_obbs,
+    collect_river_footprint_tris, collect_roadside_cliff_aabbs, collect_static_curb_footprint_tris,
+    collect_static_tunnel_portal_tris, collect_static_wall_footprint_tris,
+    collect_wall_footprint_tris, compute_route_shift, compute_stage_pws_terrain_mean_linear_rgb,
+    cook_extracted_terrain_pass, cook_ir_prm_meshes, cook_ir_textures_from_pkg,
+    cook_native_flora_meshes, cook_stage_ui_textures, emit_baked_dm_gi_packages,
+    extract_foliage_from_ir_props, extract_vegetation_from_pws, filter_ir_to_active_stage_corridor,
+    find_stage_inventory_entry, is_native_dryplant_species, point_to_segment_dist_sq_2d,
     resolve_prm_road_physmat, resolve_stage_config_or_direct,
 };
 use crate::prop_cook::{
@@ -1768,6 +1771,7 @@ fn collect_dm_canopy_primitives(
         let lower = group.species.to_ascii_lowercase();
         if is_grass_hism_species(&group.species)
             || is_groundcover_extra_species(&group.species)
+            || is_native_dryplant_species(&group.species)
             || is_non_woody_canopy_token(&lower)
         {
             continue;
@@ -2837,6 +2841,7 @@ fn cook_prm_meshes_direct_or_legacy(
             road_simple_v_scale: surface_textures.road_simple_v_scale,
             road_simple_slots: &surface_textures.road_simple_slots,
             raw_terrain: terrain_pass.extracted_terrain.as_ref(),
+            gravel_section1_tris: &terrain_pass.gravel_section1_road_tris,
             terrain_sampler,
             fallback_mat_pkg: road_mat_pkg,
             fallback_mat_obj: road_mat_obj,
@@ -2898,6 +2903,8 @@ struct TerrainDirectPassResult {
     extracted_terrain: Option<ExtractedTerrain>,
     collision_terrain_positions: Option<Vec<[f32; 3]>>,
     shoulder_conformer: Option<RoadShoulderConformer>,
+    section1_road_tris: Vec<WorldTri>,
+    gravel_section1_road_tris: Vec<WorldTri>,
     raw_surface_sampler: Option<TerrainSurfaceSampler>,
     surface_sampler: Option<TerrainSurfaceSampler>,
     surface_textures: StageTerrainSurfaceTextures,
@@ -2921,6 +2928,8 @@ impl TerrainDirectPassResult {
             extracted_terrain: None,
             collision_terrain_positions: None,
             shoulder_conformer: None,
+            section1_road_tris: Vec::new(),
+            gravel_section1_road_tris: Vec::new(),
             raw_surface_sampler: None,
             surface_sampler: None,
             surface_textures: StageTerrainSurfaceTextures::default(),
@@ -2980,6 +2989,10 @@ fn cook_terrain_direct_or_legacy(
             .stage_ir
             .map(collect_static_curb_footprint_tris)
             .unwrap_or_default();
+        let static_wall_tris = input
+            .stage_ir
+            .map(collect_static_wall_footprint_tris)
+            .unwrap_or_default();
         let static_tunnel_portal_tris = input
             .stage_ir
             .map(collect_static_tunnel_portal_tris)
@@ -2991,6 +3004,7 @@ fn cook_terrain_direct_or_legacy(
             prm_assets,
             cliff_footprints: &cliff_footprints,
             static_curb_tris: &static_curb_tris,
+            static_wall_tris: &static_wall_tris,
             static_tunnel_portal_tris: &static_tunnel_portal_tris,
             terrain_layers,
             terrain_tiling: input.stage_ir.map_or(4.0, |ir| ir.terrain_tiling),
@@ -3025,6 +3039,8 @@ fn cook_terrain_direct_or_legacy(
             extracted_terrain: Some(et),
             collision_terrain_positions,
             shoulder_conformer: cooked.shoulder_conformer,
+            section1_road_tris: cooked.section1_road_tris,
+            gravel_section1_road_tris: cooked.gravel_section1_road_tris,
             raw_surface_sampler: cooked.raw_surface_sampler,
             surface_sampler: cooked.surface_sampler,
             surface_textures: cooked.surface_textures,
@@ -3350,7 +3366,10 @@ fn species_crown_clearance_params(
     foliage_region: FoliageRegion,
     native_flora_meshes: &HashMap<String, CookedNativeFloraMesh>,
 ) -> Option<(f32, bool)> {
-    if is_grass_hism_species(species) || is_groundcover_extra_species(species) {
+    if is_grass_hism_species(species)
+        || is_groundcover_extra_species(species)
+        || is_native_dryplant_species(species)
+    {
         return None;
     }
     if let Some(cooked) = native_flora_meshes.get(species) {
@@ -3447,9 +3466,20 @@ fn extract_foliage_colliders(
         road_clearance,
         native_flora_heights_cm: &native_flora_heights_cm,
     };
-    let tree_trunk_capsules = extract_grouped_tree_trunk_capsules(grouped, &collider_ctx);
+    let filtered_grouped;
+    let collider_grouped = if grouped.keys().any(|(sp, _)| is_native_dryplant_species(sp)) {
+        filtered_grouped = grouped
+            .iter()
+            .filter(|((sp, _), _)| !is_native_dryplant_species(sp))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<BTreeMap<_, _>>();
+        &filtered_grouped
+    } else {
+        grouped
+    };
+    let tree_trunk_capsules = extract_grouped_tree_trunk_capsules(collider_grouped, &collider_ctx);
     let groundcover_rock_colliders =
-        extract_grouped_groundcover_rock_colliders(grouped, &collider_ctx);
+        extract_grouped_groundcover_rock_colliders(collider_grouped, &collider_ctx);
     let trunk_count: usize = tree_trunk_capsules.iter().map(|b| b.capsules.len()).sum();
     let rock_count: usize = groundcover_rock_colliders
         .iter()
@@ -3573,6 +3603,7 @@ fn cap_grass_protecting_near_route(
     route_ue_cm: &[[f64; 3]],
     road_clearance: Option<&RoadClearanceField>,
     shift_m: [f32; 3],
+    prioritize_verge: bool,
 ) -> usize {
     let grass_total = instances.iter().filter(|i| i.is_grass_species()).count();
     if grass_total <= max_total {
@@ -3613,12 +3644,13 @@ fn cap_grass_protecting_near_route(
         far_grass.len() + cap_total_grass_instances(&mut kept, max_total)
     } else {
         let far_budget = max_total - near_count;
-        let far_dropped = cap_total_grass_instances_prioritized(
+        let far_dropped = cap_total_grass_instances_prioritized_with_verge(
             &mut far_grass,
             far_budget,
             route_ue_cm,
             road_clearance,
             shift_m,
+            prioritize_verge,
         );
         kept.extend(far_grass);
         far_dropped
@@ -3668,12 +3700,15 @@ fn cull_and_cap_stage_foliage(
         &mut collected.grouped,
         &mut collected.foliage_instances,
     );
+    let prioritize_verge =
+        !input.stage_cfg.is_snow() && foliage_region == FoliageRegion::Mediterranean && !is_tarmac;
     let grass_dropped = cap_grass_protecting_near_route(
         &mut collected.foliage_instances,
         MAX_TOTAL_GRASS_INSTANCES,
         route_ue_cm,
         collected.road_clearance.as_ref(),
         input.shift_m,
+        prioritize_verge,
     );
     if grass_dropped > 0 {
         eprintln!(
@@ -3702,17 +3737,21 @@ fn cook_foliage_and_hism_pass(
             ]
         })
         .collect();
+    let is_gravel = !input.stage_cfg.is_snow()
+        && infer_stage_is_gravel_surface(input.stage_ir, &input.stage_cfg.wrcg_level);
     let cfg = HismClusterBuildInput {
         wrcg_stage_dir: input.wrcg_stage_dir,
         stage_ir: input.stage_ir,
         extracted_terrain: terrain_pass.extracted_terrain.as_ref(),
         h2_grid: terrain_pass.h2_grid.as_ref(),
         surface_sampler: terrain_pass.surface_sampler.as_ref(),
+        section1_road_tris: &terrain_pass.section1_road_tris,
         prop_obstacles,
         route: input.route,
         shift_m: input.shift_m,
         emit_groundcover: input.stage_cfg.ground_cover.unwrap_or(true),
         foliage_region,
+        is_gravel,
     };
     let mut collected = input.pool.install(|| collect_stage_foliage_groups(&cfg))?;
     let active_flora_uris: BTreeMap<String, String> =
@@ -6351,6 +6390,7 @@ struct DenseGrassInput<'a> {
     prop_obstacles: &'a [PropObstacleObb],
     foliage_region: FoliageRegion,
     road_clearance: Option<&'a RoadClearanceField>,
+    is_gravel: bool,
 }
 
 fn sample_h2_grid_m(h2: &(Vec<f32>, usize, usize), x_m: f32, y_m: f32) -> f32 {
@@ -6475,6 +6515,100 @@ fn prepare_splat_grass_grid(input: &DenseGrassInput<'_>) -> Option<SplatGrassPre
     })
 }
 
+const SIGN_BANNER_GRASS_PAD_M: f64 = 0.55;
+const SIGN_BANNER_MIN_SPAN_M: f64 = 0.25;
+
+fn is_banner_or_sign_prop_token(node_name: &str, psi_path: &str) -> bool {
+    const SUBSTRING_MATCHES: &[&str] = &[
+        "BANNER",
+        "BANNERS",
+        "FANATEC",
+        "SPONSOR",
+        "BILLBOARD",
+        "SIGNBOARD",
+        "SIGNAGE",
+        "ADBOARD",
+        "POSTER",
+        "PANNEAU",
+    ];
+    const EXACT_TOKENS: &[&str] = &["SIGN", "SIGNS", "PANEL", "PANELS", "BOARD", "BOARDS", "AD"];
+    let hay = format!("{node_name} {psi_path}").to_ascii_uppercase();
+    if SUBSTRING_MATCHES.iter().any(|sub| hay.contains(sub)) {
+        return true;
+    }
+    hay.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| EXACT_TOKENS.contains(&tok))
+}
+
+/// Augment `base_obstacles` with XY-padded OBBs for ground-level banner/sign/ad props (including
+/// breakables such as `EE_BANNER_VISITESTONIA` and `FANATEC`) so splat grass, `gc_broom`, and
+/// `gc_willow` never stab through trackside signage.
+fn append_banner_sign_grass_obstacles(
+    stage_ir: Option<&StageSourceIr>,
+    base_obstacles: &[PropObstacleObb],
+) -> Vec<PropObstacleObb> {
+    let mut out = base_obstacles.to_vec();
+    let Some(ir) = stage_ir else {
+        return out;
+    };
+    for inst in &ir.prop_instances {
+        if is_excluded_unanimated_or_floating_prop(&inst.node_name, &inst.psi_path, None)
+            || !is_banner_or_sign_prop_token(&inst.node_name, &inst.psi_path)
+        {
+            continue;
+        }
+        let Some(asset) = ir.prop_catalog.get(&inst.psi_path) else {
+            continue;
+        };
+        let lmin = asset.mesh_bbox_min;
+        let lmax = asset.mesh_bbox_max;
+        if !lmin.is_finite()
+            || !lmax.is_finite()
+            || lmax.x < lmin.x
+            || lmax.y < lmin.y
+            || lmax.z < lmin.z
+        {
+            continue;
+        }
+        let lc = (lmin + lmax) * 0.5;
+        let lh = (lmax - lmin) * 0.5;
+        let wc = inst.world_transform.transform_point3(lc);
+        let ax = inst.world_transform.transform_vector3(Vec3::X);
+        let ay = inst.world_transform.transform_vector3(Vec3::Y);
+        let az = inst.world_transform.transform_vector3(Vec3::Z);
+        let ux_raw = glam::Vec2::new(ax.x, ax.y);
+        let ux = if ux_raw.length_squared() > 1e-8 {
+            ux_raw.normalize()
+        } else {
+            glam::Vec2::X
+        };
+        let uy = glam::Vec2::new(-ux.y, ux.x);
+        let ax_xy = glam::Vec2::new(ax.x, ax.y);
+        let ay_xy = glam::Vec2::new(ay.x, ay.y);
+        let az_xy = glam::Vec2::new(az.x, az.y);
+        let hx = f64::from(
+            ax_xy.dot(ux).abs() * lh.x + ay_xy.dot(ux).abs() * lh.y + az_xy.dot(ux).abs() * lh.z,
+        );
+        let hy = f64::from(
+            ax_xy.dot(uy).abs() * lh.x + ay_xy.dot(uy).abs() * lh.y + az_xy.dot(uy).abs() * lh.z,
+        );
+        if (2.0 * hx).max(2.0 * hy) < SIGN_BANNER_MIN_SPAN_M {
+            continue;
+        }
+        let hz = f64::from(ax.z.abs() * lh.x + ay.z.abs() * lh.y + az.z.abs() * lh.z);
+        out.push(PropObstacleObb {
+            center_xy_m: [f64::from(wc.x), f64::from(wc.y)],
+            axis_x_xy: [f64::from(ux.x), f64::from(ux.y)],
+            axis_y_xy: [f64::from(uy.x), f64::from(uy.y)],
+            half_extents_m: [hx + SIGN_BANNER_GRASS_PAD_M, hy + SIGN_BANNER_GRASS_PAD_M],
+            min_z_m: f64::from(wc.z) - hz,
+            max_z_m: f64::from(wc.z) + hz,
+            is_building: false,
+        });
+    }
+    out
+}
+
 fn generate_dense_splat_grass_and_extras(
     input: &DenseGrassInput<'_>,
     grass_out: &mut Vec<FoliageInstance>,
@@ -6500,8 +6634,21 @@ fn generate_dense_splat_grass_and_extras(
         shift_m: input.shift_m,
         budget: SPLAT_GRASS_BUDGET,
     };
-    let grass = generate_splat_grass(&grid, input.foliage_region, grass_out);
-    let extras = generate_splat_groundcover_extras(&grid, input.foliage_region, extras_out);
+    let med_gravel = input.is_gravel && input.foliage_region == FoliageRegion::Mediterranean;
+    let non_med_gravel = input.is_gravel
+        && !med_gravel
+        && uses_non_med_gravel_shoulder_clearance(input.foliage_region);
+    let grass_opts = SplatGrassOptions::default()
+        .with_gravel_verge_clearance(med_gravel)
+        .with_non_med_gravel_shoulder_clear(non_med_gravel);
+    let grass =
+        generate_splat_grass_with_options(&grid, input.foliage_region, grass_opts, grass_out);
+    let extras = generate_splat_groundcover_extras_with_options(
+        &grid,
+        input.foliage_region,
+        grass_opts,
+        extras_out,
+    );
     (grass, extras)
 }
 
@@ -6603,11 +6750,13 @@ struct HismClusterBuildInput<'a> {
     extracted_terrain: Option<&'a ExtractedTerrain>,
     h2_grid: Option<&'a (Vec<f32>, usize, usize)>,
     surface_sampler: Option<&'a TerrainSurfaceSampler>,
+    section1_road_tris: &'a [WorldTri],
     prop_obstacles: &'a [PropObstacleObb],
     route: &'a [RoutePoint],
     shift_m: [f32; 3],
     emit_groundcover: bool,
     foliage_region: FoliageRegion,
+    is_gravel: bool,
 }
 
 fn add_dense_grass_and_far_forest(
@@ -6620,6 +6769,8 @@ fn add_dense_grass_and_far_forest(
         let terrain_layers = cfg
             .stage_ir
             .map_or(&[][..], |ir| ir.terrain_layers.as_slice());
+        let foliage_obstacles =
+            append_banner_sign_grass_obstacles(cfg.stage_ir, cfg.prop_obstacles);
         let mut extras = Vec::new();
         let (generated, extra_count) = generate_dense_splat_grass_and_extras(
             &DenseGrassInput {
@@ -6629,9 +6780,10 @@ fn add_dense_grass_and_far_forest(
                 route: cfg.route,
                 shift_m: cfg.shift_m,
                 surface_sampler: cfg.surface_sampler,
-                prop_obstacles: cfg.prop_obstacles,
+                prop_obstacles: &foliage_obstacles,
                 foliage_region: cfg.foliage_region,
                 road_clearance,
+                is_gravel: cfg.is_gravel,
             },
             foliage_instances,
             &mut extras,
@@ -6761,8 +6913,9 @@ fn build_stage_road_clearance(cfg: &HismClusterBuildInput<'_>) -> Option<RoadCle
                 )
             })
     };
-    let mut field = build_road_clearance_field(
+    let mut field = build_road_clearance_field_with_extra_roads(
         &ir.prm_assets,
+        cfg.section1_road_tris,
         cfg.route,
         cfg.extracted_terrain.map(|et| {
             (
@@ -6770,6 +6923,11 @@ fn build_stage_road_clearance(cfg: &HismClusterBuildInput<'_>) -> Option<RoadCle
                 et.mesh_window_m[2],
             )
         }),
+        if cfg.is_gravel && cfg.foliage_region == FoliageRegion::Mediterranean {
+            ROAD_GRAVEL_SAFETY_MARGIN_M
+        } else {
+            ROAD_SAFETY_MARGIN_M
+        },
         sample_ground_z,
     )?;
     let wall_tris = collect_wall_footprint_tris(&ir.prm_assets);
@@ -6811,6 +6969,10 @@ fn collect_stage_foliage_groups(cfg: &HismClusterBuildInput<'_>) -> Result<Colle
             let terrain_layers = cfg
                 .stage_ir
                 .map_or(&[][..], |ir| ir.terrain_layers.as_slice());
+            let inclined_wall_obbs = cfg
+                .stage_ir
+                .map(collect_inclined_wall_obbs)
+                .unwrap_or_default();
             let pws_uris = extract_vegetation_from_pws(
                 et,
                 veg_types,
@@ -6822,7 +6984,9 @@ fn collect_stage_foliage_groups(cfg: &HismClusterBuildInput<'_>) -> Result<Colle
                     road_clearance: road_clearance.as_ref(),
                     vegetation_asset_uris: veg_asset_uris,
                     prop_obstacles: cfg.prop_obstacles,
+                    inclined_wall_obbs: &inclined_wall_obbs,
                     terrain_layers,
+                    is_gravel: cfg.is_gravel,
                 },
                 &mut grouped,
                 &mut foliage_instances,
@@ -8642,6 +8806,7 @@ mod tests {
             nrm: [[0.0, 0.0, 1.0]; 3],
             uv0: [[0.0, 1248.5], [0.13, 1248.5], [0.13, 1249.25]],
             outer_weight: [1.0, 0.0, 0.0],
+            edge_u: [0.5; 3],
             material_slot: 0,
         }];
         let sec1 = vec![crate::road_bake::Section1RoadTri {
@@ -8653,6 +8818,7 @@ mod tests {
             nrm: [[0.0, 0.0, 1.0]; 3],
             uv0: [[0.13, 1248.5], [0.87, 1248.5], [0.87, 1249.25]],
             outer_weight: [0.0; 3],
+            edge_u: [0.5; 3],
             material_slot: 0,
         }];
         let mat_t = StaticMeshMaterialRef {
@@ -8836,6 +9002,7 @@ mod tests {
                 nrm: [[0.0, 0.0, 1.0]; 3],
                 uv0: [[0.0, 10.0], [1.0, 10.0], [1.0, 12.0]],
                 outer_weight: [0.0; 3],
+                edge_u: [0.5; 3],
                 material_slot: 0,
             },
             crate::road_bake::Section1RoadTri {
@@ -8847,6 +9014,7 @@ mod tests {
                 nrm: [[0.0, 0.0, 1.0]; 3],
                 uv0: [[0.0, 20.0], [1.0, 24.0], [0.0, 24.0]],
                 outer_weight: [0.0; 3],
+                edge_u: [0.5; 3],
                 material_slot: 1,
             },
             // Out-of-range slot index must fall back cleanly to slot 0.
@@ -8859,6 +9027,7 @@ mod tests {
                 nrm: [[0.0, 0.0, 1.0]; 3],
                 uv0: [[0.0, 30.0], [1.0, 30.0], [1.0, 32.0]],
                 outer_weight: [0.0; 3],
+                edge_u: [0.5; 3],
                 material_slot: 9,
             },
         ];
@@ -8979,6 +9148,7 @@ mod tests {
             nrm: [[0.0, 0.0, 1.0]; 3],
             uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             outer_weight: [0.0; 3],
+            edge_u: [0.5; 3],
             material_slot: 0,
         }];
         append_road_tris_to_lod(
@@ -9018,6 +9188,7 @@ mod tests {
             // +u along +X_UE, +v along +Y_UE (WRCG -Y), opposite planar WRCG UV0 handedness.
             uv0: [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0]],
             outer_weight: [0.0; 3],
+            edge_u: [0.5; 3],
             material_slot: 0,
         });
         let sm = build_two_section_terrain_tile_static_mesh(&TwoSectionTerrainMeshInput {
@@ -10022,6 +10193,7 @@ mod tests {
                 d
             },
             road_z_m: vec![0.0; 400],
+            curb_dist_m: Vec::new(),
             has_road: true,
         };
         let filter = RouteCrownClearanceFilter::from_route_ue_cm(&route_ue_cm, &[])
@@ -10353,7 +10525,7 @@ mod tests {
 
         let mut capped = instances.clone();
         let dropped =
-            cap_grass_protecting_near_route(&mut capped, 400, &route_ue_cm, None, [0.0; 3]);
+            cap_grass_protecting_near_route(&mut capped, 400, &route_ue_cm, None, [0.0; 3], false);
         assert_eq!(dropped, 600);
         let near_kept = capped
             .iter()
@@ -10373,7 +10545,7 @@ mod tests {
 
         let mut tight = instances;
         let tight_dropped =
-            cap_grass_protecting_near_route(&mut tight, 100, &route_ue_cm, None, [0.0; 3]);
+            cap_grass_protecting_near_route(&mut tight, 100, &route_ue_cm, None, [0.0; 3], false);
         assert_eq!(tight_dropped, 900);
         let tight_near = tight
             .iter()
@@ -10385,5 +10557,160 @@ mod tests {
             .count();
         assert_eq!(tight_near, 100);
         assert_eq!(tight_far, 0);
+    }
+
+    fn test_prop_asset(
+        psi_path: &str,
+        bbox_min: Vec3,
+        bbox_max: Vec3,
+    ) -> wrcg_formats::stage_extract::ExtractedPropAsset {
+        wrcg_formats::stage_extract::ExtractedPropAsset {
+            psi_path: psi_path.to_string(),
+            p3d_path: String::new(),
+            psi_bindings: BTreeMap::new(),
+            psi_bindings_by_slot: BTreeMap::new(),
+            materials_by_node: BTreeMap::new(),
+            materials_by_pma: BTreeMap::new(),
+            mesh_bbox_min: bbox_min,
+            mesh_bbox_max: bbox_max,
+            mesh_count: 1,
+            phys_shapes: Vec::new(),
+        }
+    }
+
+    fn test_placed_prop(
+        node_id: u32,
+        node_name: &str,
+        psi_path: &str,
+        pos: Vec3,
+    ) -> wrcg_formats::stage_extract::PlacedPropInstance {
+        wrcg_formats::stage_extract::PlacedPropInstance {
+            node_id,
+            node_name: node_name.to_string(),
+            psi_path: psi_path.to_string(),
+            p3d_path: None,
+            world_transform: glam::Mat4::from_translation(pos),
+            materials: Vec::new(),
+            simple_colliders: Vec::new(),
+            has_triangle_mesh_collider: false,
+            max_visible_distance: None,
+            is_static_baked: false,
+            custom_color: None,
+            is_water: false,
+        }
+    }
+
+    fn test_stage_ir_with_props(
+        prop_catalog: BTreeMap<String, wrcg_formats::stage_extract::ExtractedPropAsset>,
+        prop_instances: Vec<wrcg_formats::stage_extract::PlacedPropInstance>,
+    ) -> StageSourceIr {
+        StageSourceIr {
+            level: "EE_SS2".to_string(),
+            plm_path: String::new(),
+            plm_version: 0,
+            plm_node_count: 0,
+            bounds_min: Vec3::ZERO,
+            bounds_max: Vec3::ZERO,
+            route_info: wrcg_formats::stage_extract::RouteWindowInfo {
+                spline_name: String::new(),
+                closed: false,
+                control_point_count: 0,
+                start_s_m: 0.0,
+                end_s_m: 0.0,
+                total_length_m: 0.0,
+                start_marker: None,
+                end_marker: None,
+            },
+            route_centerline: Vec::new(),
+            prm_assets: Vec::new(),
+            prop_catalog,
+            prop_instances,
+            decals: Vec::new(),
+            terrain_layers: Vec::new(),
+            terrain_tiling: 6.0,
+            vegetation_types: Vec::new(),
+            vegetation_asset_uris: BTreeMap::new(),
+            lights: Vec::new(),
+            pacenotes: Vec::new(),
+            occluders: Vec::new(),
+            cloth_fences: Vec::new(),
+            wrcg_spectators: Vec::new(),
+            prop_physics: BTreeMap::new(),
+            water_planes: Vec::new(),
+            textures_by_role: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn banner_sign_grass_obstacles_pad_xy_preserve_z_and_avoid_road_false_positives() {
+        assert!(is_banner_or_sign_prop_token(
+            "WrcgBreakable_00012_EE_BANNER_VISITESTONIA",
+            "WIN32/GRAPH/PROPS/EE_BANNER_VISITESTONIA.PSI"
+        ));
+        assert!(is_banner_or_sign_prop_token(
+            "SM_CMN_BANNER_FANATEC",
+            "DATA:/GRAPH/PROPS/SM_CMN_BANNER_FANATEC.PSI"
+        ));
+        assert!(is_banner_or_sign_prop_token(
+            "Prop_01",
+            "WIN32/GRAPH/PROPS/EE_AD_01.PSI"
+        ));
+        assert!(is_banner_or_sign_prop_token(
+            "ROAD_SIGN_01",
+            "WIN32/GRAPH/PROPS/SIGN_PANEL.PSI"
+        ));
+        assert!(!is_banner_or_sign_prop_token(
+            "ROAD_BARRIER_01",
+            "WIN32/GRAPH/PROPS/ROAD_BARRIER.PSI"
+        ));
+        assert!(!is_banner_or_sign_prop_token(
+            "SHADOW_PLANE",
+            "WIN32/GRAPH/PROPS/DESIGN_WALL.PSI"
+        ));
+
+        let banner_psi = "WIN32/GRAPH/PROPS/EE_BANNER_VISITESTONIA.PSI";
+        let non_sign_psi = "WIN32/GRAPH/PROPS/ROAD_BARRIER.PSI";
+        let mut prop_catalog = BTreeMap::new();
+        prop_catalog.insert(
+            banner_psi.to_string(),
+            test_prop_asset(
+                banner_psi,
+                Vec3::new(-2.0, -0.05, 0.0),
+                Vec3::new(2.0, 0.05, 1.1),
+            ),
+        );
+        prop_catalog.insert(
+            non_sign_psi.to_string(),
+            test_prop_asset(
+                non_sign_psi,
+                Vec3::new(-1.0, -0.2, 0.0),
+                Vec3::new(1.0, 0.2, 1.0),
+            ),
+        );
+        let ir = test_stage_ir_with_props(
+            prop_catalog,
+            vec![
+                test_placed_prop(
+                    1,
+                    "WrcgBreakable_00001_EE_BANNER_VISITESTONIA",
+                    banner_psi,
+                    Vec3::new(10.0, 20.0, 5.0),
+                ),
+                test_placed_prop(
+                    2,
+                    "ROAD_BARRIER_01",
+                    non_sign_psi,
+                    Vec3::new(30.0, 20.0, 5.0),
+                ),
+            ],
+        );
+        let obs = append_banner_sign_grass_obstacles(Some(&ir), &[]);
+        assert_eq!(obs.len(), 1, "only the banner/sign prop must be appended");
+        let b = obs[0];
+        assert!(!b.is_building);
+        assert!((b.half_extents_m[0] - (2.0 + SIGN_BANNER_GRASS_PAD_M)).abs() < 1e-6);
+        assert!((b.half_extents_m[1] - (0.05 + SIGN_BANNER_GRASS_PAD_M)).abs() < 1e-6);
+        assert!((b.min_z_m - 5.0).abs() < 1e-6);
+        assert!((b.max_z_m - 6.1).abs() < 1e-6);
     }
 }

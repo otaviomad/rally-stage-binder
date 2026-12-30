@@ -1585,9 +1585,26 @@ pub(crate) fn merged_alpha_diffuse_key(diff_uri: &str, alpha_uri: &str) -> Strin
 pub struct CookedTextureLookup {
     by_vpath: HashMap<String, (String, String)>,
     by_stem: HashMap<String, (String, String)>,
+    ambiguous_stems: HashSet<String>,
 }
 
 impl CookedTextureLookup {
+    fn insert_stem(&mut self, stem: String, pair: (String, String)) {
+        if self.ambiguous_stems.contains(&stem) {
+            return;
+        }
+        match self.by_stem.get(&stem) {
+            None => {
+                self.by_stem.insert(stem, pair);
+            }
+            Some(existing) if existing == &pair => {}
+            Some(_) => {
+                self.by_stem.remove(&stem);
+                self.ambiguous_stems.insert(stem);
+            }
+        }
+    }
+
     /// Register one cooked texture into the lookup index.
     pub fn insert(&mut self, source_vpath: Option<&str>, package_path: &str, object_name: &str) {
         let pair = (package_path.to_string(), object_name.to_string());
@@ -1599,9 +1616,10 @@ impl CookedTextureLookup {
                 && !vp.contains(SUBSURFACE_KEY_SUFFIX)
                 && let Some(stem) = Path::new(vp).file_stem().and_then(|s| s.to_str())
             {
-                self.by_stem
-                    .entry(sanitize_ue_asset_token(stem).to_ascii_uppercase())
-                    .or_insert_with(|| pair.clone());
+                self.insert_stem(
+                    sanitize_ue_asset_token(stem).to_ascii_uppercase(),
+                    pair.clone(),
+                );
             }
         }
         if source_vpath.is_some_and(|vp| vp.contains(SUBSURFACE_KEY_SUFFIX)) {
@@ -1613,7 +1631,7 @@ impl CookedTextureLookup {
             .unwrap_or(&obj_up)
             .strip_suffix("_L")
             .unwrap_or_else(|| obj_up.strip_prefix("T_").unwrap_or(&obj_up));
-        self.by_stem.entry(stripped.to_string()).or_insert(pair);
+        self.insert_stem(stripped.to_string(), pair);
     }
 
     /// Resolve a WRCG virtual `.PTX` path (exact path first, falling back to normalized stem)
@@ -4124,6 +4142,7 @@ fn gather_clearance_candidates<'a>(
 /// their authored WRCG vertical continuity rather than receiving independent per-actor
 /// `shoulder_prop_dz_m` shifts.
 const CONTINUOUS_LINEAR_CHAIN_TOKENS: &[&str] = &[
+    "HIGHWAY",
     "SMALLHIGHWAY",
     "GUARDRAIL",
     "WALL",
@@ -4159,7 +4178,12 @@ fn compute_prop_shoulder_dz_m(
         return 0.0;
     }
     let ground_z = w_origin.z + local_min_z_m.max(0.0) * (scale_z.abs() as f32);
-    sc.shoulder_prop_dz_m(w_origin.x, w_origin.y, ground_z)
+    let dz = sc.shoulder_prop_dz_m(w_origin.x, w_origin.y, ground_z);
+    if is_snowbank_prop(node_name, psi_path) {
+        dz.min(0.0)
+    } else {
+        dz
+    }
 }
 
 /// Minimum hovering gap above conformed terrain before ground-level fences/posts snap down.
@@ -4264,6 +4288,69 @@ fn compute_fence_post_ground_snap_dz_m(
     }
 }
 
+const SNOWBLOCK_SKIRT_MIN_HOVER_M: f32 = 0.01;
+const SNOWBLOCK_SKIRT_EMBED_M: f32 = 0.02;
+const SNOWBLOCK_SKIRT_MAX_SINK_M: f32 = 0.22;
+
+fn is_snowblock_prop(node_name: &str, psi_path: &str) -> bool {
+    let hay = format!("{node_name} {psi_path}").to_ascii_uppercase();
+    hay.contains("SNOWBLOCK")
+}
+
+/// Sink tilted `SNOWBLOCK_*` boulders whose uphill bottom perimeter skirt hovers above the
+/// snow verge, sampling all 8 perimeter points (4 corners + 4 edge midpoints at `local_min_z`).
+/// Downward sink only (`<= 0.0`, capped at `-0.22 m`), skipping linear `SNOW_EMBARKMENT` banks.
+fn compute_snowblock_skirt_ground_snap_dz_m(
+    surface_sampler: Option<&TerrainSurfaceSampler>,
+    node_name: &str,
+    psi_path: &str,
+    local_min_m: [f32; 3],
+    local_max_m: [f32; 3],
+    world_transform: Mat4,
+) -> f32 {
+    let Some(sampler) = surface_sampler else {
+        return 0.0;
+    };
+    if !is_snowblock_prop(node_name, psi_path) {
+        return 0.0;
+    }
+    let x0 = local_min_m[0];
+    let x1 = local_max_m[0];
+    let xm = f32::midpoint(x0, x1);
+    let y0 = local_min_m[1];
+    let y1 = local_max_m[1];
+    let ym = f32::midpoint(y0, y1);
+    let z = local_min_m[2];
+    let perimeter = [
+        [x0, y0, z],
+        [x1, y0, z],
+        [x1, y1, z],
+        [x0, y1, z],
+        [xm, y0, z],
+        [x1, ym, z],
+        [xm, y1, z],
+        [x0, ym, z],
+    ];
+    let mut max_hover_m = f32::NEG_INFINITY;
+    for pt in perimeter {
+        let wp = world_transform.transform_point3(Vec3::from_array(pt));
+        if !wp.is_finite() {
+            continue;
+        }
+        if let Some(terrain_z) = sampler.sample_z(wp.x, wp.y) {
+            let hover = wp.z - terrain_z;
+            if hover.is_finite() {
+                max_hover_m = max_hover_m.max(hover);
+            }
+        }
+    }
+    if max_hover_m > SNOWBLOCK_SKIRT_MIN_HOVER_M {
+        -(max_hover_m + SNOWBLOCK_SKIRT_EMBED_M).min(SNOWBLOCK_SKIRT_MAX_SINK_M)
+    } else {
+        0.0
+    }
+}
+
 fn compute_prop_placement_dz_m(
     input: &PropCookInput<'_>,
     inst: &wrcg_formats::stage_extract::PlacedPropInstance,
@@ -4296,7 +4383,15 @@ fn compute_prop_placement_dz_m(
         local_max_m,
         shifted_world_transform,
     );
-    shoulder_dz_m + snap_dz_m + curb_bias_m
+    let snowblock_dz_m = compute_snowblock_skirt_ground_snap_dz_m(
+        input.surface_sampler,
+        &inst.node_name,
+        &inst.psi_path,
+        local_min_m,
+        local_max_m,
+        shifted_world_transform,
+    );
+    shoulder_dz_m + snap_dz_m + snowblock_dz_m + curb_bias_m
 }
 
 fn collect_prepared_prop_placements<'a>(
@@ -7161,6 +7256,88 @@ mod tests {
     }
 
     #[test]
+    fn cooked_texture_lookup_marks_colliding_bark_stems_ambiguous() {
+        let mut lookup = CookedTextureLookup::default();
+        lookup.insert(
+            Some("TREE/CRYPTOMERIAJAPONICA/TEXTURES/BARK_DIFF.PTX"),
+            "/Game/Env/Textures/T_CRYPTOMERIA_BARK_DIFF",
+            "T_CRYPTOMERIA_BARK_DIFF",
+        );
+        lookup.insert(
+            Some("TREE/GINKO/TEXTURES/BARK_DIFF.PTX"),
+            "/Game/Env/Textures/T_GINKO_BARK_DIFF",
+            "T_GINKO_BARK_DIFF",
+        );
+        lookup.insert(
+            Some("TREE/PINE/TEXTURES/BARK_DIFF.PTX"),
+            "/Game/Env/Textures/T_PINE_BARK_DIFF",
+            "T_PINE_BARK_DIFF",
+        );
+
+        assert_eq!(
+            lookup.resolve("DATA:/TREE/CRYPTOMERIAJAPONICA/TEXTURES/BARK_DIFF.PTX"),
+            Some((
+                "/Game/Env/Textures/T_CRYPTOMERIA_BARK_DIFF",
+                "T_CRYPTOMERIA_BARK_DIFF"
+            ))
+        );
+        assert_eq!(
+            lookup.resolve("DATA:/TREE/GINKO/TEXTURES/BARK_DIFF.PTX"),
+            Some(("/Game/Env/Textures/T_GINKO_BARK_DIFF", "T_GINKO_BARK_DIFF"))
+        );
+        assert_eq!(
+            lookup.resolve("DATA:/TREE/PINE/TEXTURES/BARK_DIFF.PTX"),
+            Some(("/Game/Env/Textures/T_PINE_BARK_DIFF", "T_PINE_BARK_DIFF"))
+        );
+        assert_eq!(
+            lookup.resolve("DATA:/TREE/UNKNOWN/TEXTURES/BARK_DIFF.PTX"),
+            None
+        );
+    }
+
+    #[test]
+    fn snowbank_props_clamp_upward_shoulder_lift_while_allowing_seating() {
+        // Road slab at z = 1.5 m spanning x = 0..20, y = -2..2.
+        let road_tris = vec![
+            ([0.0, -2.0, 1.5], [20.0, -2.0, 1.5], [20.0, 2.0, 1.5]),
+            ([0.0, -2.0, 1.5], [20.0, 2.0, 1.5], [0.0, 2.0, 1.5]),
+        ];
+        let conformer = RoadShoulderConformer::build(&road_tris);
+        // Low origin below road edge (d = 0.5 m inside the 1.0 m prop upward lift band) produces
+        // positive (upward) shoulder dz.
+        let low_origin = Vec3::new(10.0, 2.5, 1.25);
+        assert!(
+            conformer.shoulder_prop_dz_m(low_origin.x, low_origin.y, low_origin.z) > 0.05,
+            "test setup requires positive shoulder dz for low snowbank origin"
+        );
+        for (node, psi) in [
+            ("SNOW_EMBARKMENT_05", "DATA:/PROPS/SNOW_EMBARKMENT_05.PSI"),
+            ("SNOWBLOCK_05", "DATA:/PROPS/SNOWBLOCK_05.PSI"),
+        ] {
+            let dz_up =
+                compute_prop_shoulder_dz_m(Some(&conformer), node, psi, 0.0, 1.0, low_origin);
+            assert_eq!(dz_up, 0.0, "{node} must never lift upward off snow roadbed");
+        }
+        // High origin above road edge produces negative (downward) shoulder dz, still allowed.
+        let high_origin = Vec3::new(10.0, 3.0, 1.75);
+        assert!(
+            conformer.shoulder_prop_dz_m(high_origin.x, high_origin.y, high_origin.z) < -0.05,
+            "test setup requires negative shoulder dz for high snowbank origin"
+        );
+        for (node, psi) in [
+            ("SNOW_EMBARKMENT_05", "DATA:/PROPS/SNOW_EMBARKMENT_05.PSI"),
+            ("SNOWBLOCK_05", "DATA:/PROPS/SNOWBLOCK_05.PSI"),
+        ] {
+            let dz_down =
+                compute_prop_shoulder_dz_m(Some(&conformer), node, psi, 0.0, 1.0, high_origin);
+            assert!(
+                dz_down < -0.05,
+                "{node} must preserve downward seating, got {dz_down}"
+            );
+        }
+    }
+
+    #[test]
     fn prop_and_decal_static_meshes_emit_multi_section_ue5_cw_winding() {
         let sec_a = P3dRenderSection {
             node_name: "WallBody".into(),
@@ -8223,6 +8400,93 @@ mod tests {
     }
 
     #[test]
+    fn snowblock_skirt_snap_seats_tilted_hovering_edge_and_skips_embankments() {
+        // Flat snow verge at z = 284.88 m.
+        let terrain_z = 284.88_f32;
+        let positions = vec![
+            [0.0, 0.0, terrain_z],
+            [20.0, 0.0, terrain_z],
+            [20.0, 20.0, terrain_z],
+            [0.0, 20.0, terrain_z],
+        ];
+        let triangles = vec![[0, 1, 2], [0, 2, 3]];
+        let layers = vec![0u8, 0u8];
+        let sampler = TerrainSurfaceSampler::build(&positions, &triangles, &layers);
+
+        // se_03 SNOWBLOCK_05 analog: tilted -8.84 deg / -4.48 deg with local_min_z = -0.0744 m,
+        // origin buried ~-0.18 m below terrain while the uphill perimeter corner hovers +0.14 m.
+        let lmin = [-1.4, -0.8, -0.0744];
+        let lmax = [1.4, 0.8, 0.95];
+        let rot = Quat::from_rotation_x((-8.84_f32).to_radians())
+            * Quat::from_rotation_y((-4.48_f32).to_radians());
+        let local_high_corner = [lmax[0], lmin[1], lmin[2]];
+        let corner_rel_z = rot.mul_vec3(Vec3::from_array(local_high_corner)).z;
+        let origin_z = terrain_z + 0.14 - corner_rel_z;
+        assert!(
+            origin_z < terrain_z,
+            "test setup origin must lie below terrain"
+        );
+        let tilted_tf = Mat4::from_rotation_translation(rot, Vec3::new(10.0, 10.0, origin_z));
+        let dz_tilted = compute_snowblock_skirt_ground_snap_dz_m(
+            Some(&sampler),
+            "WrcgProp_00905_SNOWBLOCK_05",
+            "DATA:/PROPS/SNOWBLOCK_05.PSI",
+            lmin,
+            lmax,
+            tilted_tf,
+        );
+        assert!(
+            (dz_tilted - (-0.16)).abs() < 1e-3,
+            "tilted SNOWBLOCK_05 must sink ~-0.16 m, got {dz_tilted}"
+        );
+
+        // Flat grounded SNOWBLOCK stays untouched (0.0).
+        let flat_tf = Mat4::from_translation(Vec3::new(10.0, 10.0, terrain_z - lmin[2]));
+        assert_eq!(
+            compute_snowblock_skirt_ground_snap_dz_m(
+                Some(&sampler),
+                "WrcgProp_00906_SNOWBLOCK_04",
+                "DATA:/PROPS/SNOWBLOCK_04.PSI",
+                lmin,
+                lmax,
+                flat_tf,
+            ),
+            0.0
+        );
+
+        // Linear SNOW_EMBARKMENT banks must stay untouched (0.0) even if hovering.
+        assert_eq!(
+            compute_snowblock_skirt_ground_snap_dz_m(
+                Some(&sampler),
+                "WrcgProp_00907_SNOW_EMBARKMENT_05",
+                "DATA:/PROPS/SNOW_EMBARKMENT_05.PSI",
+                lmin,
+                lmax,
+                tilted_tf,
+            ),
+            0.0
+        );
+
+        // Extreme +0.35 m hover clamps safely to -0.22 m.
+        let extreme_tf = Mat4::from_rotation_translation(
+            rot,
+            Vec3::new(10.0, 10.0, terrain_z + 0.35 - corner_rel_z),
+        );
+        assert!(
+            (compute_snowblock_skirt_ground_snap_dz_m(
+                Some(&sampler),
+                "SNOWBLOCK_05",
+                "DATA:/PROPS/SNOWBLOCK_05.PSI",
+                lmin,
+                lmax,
+                extreme_tf,
+            ) - (-0.22))
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
     fn continuous_linear_props_skip_shoulder_conformer_while_standalone_conform() {
         for (node, psi) in [
             ("SMALLHIGHWAY_MID_05599", "DATA:/PROPS/SMALLHIGHWAY_MID.PSI"),
@@ -8306,6 +8570,55 @@ mod tests {
         assert!(
             dz_boulder < -0.05,
             "standalone ROCK_BOULDER_01 must conform toward road edge, got {dz_boulder}"
+        );
+    }
+
+    #[test]
+    fn highway_guardrail_variants_are_continuous_linear_props() {
+        for (node, psi) in [
+            (
+                "Middle",
+                "WIN32/GRAPH/RAILCLONE/HIGHWAY/HIGHWAY_ALSACE_MIDDLE.PSI",
+            ),
+            (
+                "End",
+                "WIN32/GRAPH/RAILCLONE/HIGHWAY/HIGHWAY_ALSACE_END.PSI",
+            ),
+            ("HIGHWAY_RUST_01", "DATA:/PROPS/HIGHWAY_RUST.PSI"),
+            (
+                "HIGHWAY_WOOD_ALSACE_MIDDLE_01",
+                "WIN32/GRAPH/RAILCLONE/HIGHWAY/HIGHWAY_WOOD_ALSACE_MIDDLE.PSI",
+            ),
+            ("HIGHWAY_REDARROW_01", "DATA:/PROPS/HIGHWAY_REDARROW.PSI"),
+            ("HIGHWAY_01", "WIN32/GRAPH/RAILCLONE/HIGHWAY/HIGHWAY.PSI"),
+        ] {
+            assert!(
+                is_continuous_linear_prop(node, psi),
+                "{node} ({psi}) must skip per-actor shoulder conformance"
+            );
+        }
+
+        let road_tris = vec![
+            ([0.0, -2.0, 1.0], [20.0, -2.0, 1.0], [20.0, 2.0, 1.0]),
+            ([0.0, -2.0, 1.0], [20.0, 2.0, 1.0], [0.0, 2.0, 1.0]),
+        ];
+        let conformer = RoadShoulderConformer::build(&road_tris);
+        let origin = Vec3::new(10.0, 3.0, 1.25);
+        assert!(
+            conformer.shoulder_prop_dz_m(origin.x, origin.y, origin.z) < -0.05,
+            "test setup requires non-zero shoulder dz at y=3.0 m"
+        );
+        let dz_highway = compute_prop_shoulder_dz_m(
+            Some(&conformer),
+            "Middle",
+            "WIN32/GRAPH/RAILCLONE/HIGHWAY/HIGHWAY_ALSACE_MIDDLE.PSI",
+            0.0,
+            1.0,
+            origin,
+        );
+        assert_eq!(
+            dz_highway, 0.0,
+            "HIGHWAY_ALSACE_MIDDLE must preserve authored Z"
         );
     }
 
