@@ -2421,6 +2421,11 @@ pub const WALL_EXCLUSION_MAX_DZ_M: f32 = 4.0;
 /// Allowance below a steep retaining wall's crest (m) so authored `.PWS` shrubs/foliage perched
 /// at or above `wall_tri_max_z - 0.30 m` survive while vertical masonry faces stay cleared.
 pub const WALL_CREST_ALLOWANCE_M: f32 = 0.30;
+/// Minimum vertical clearance preserved above and below a pre-existing road elevation (m) when
+/// a steep retaining wall shares a cell with road terrain, so neither recessed roadbed terrain
+/// nor crowned/sloped road surface ever falls out of the `±ROAD_CLEARANCE_MAX_DZ_M` exclusion
+/// window (`|crest_rz - pre_road_z| <= 2.5 m`).
+const WALL_CREST_ROAD_Z_GUARD_M: f32 = 1.5;
 /// Steep wall normal cutoff (`|n.z| < 0.55`, steeper than ~57°) distinguishing vertical or
 /// steeply battered masonry walls from gentler 45° embankments (`|n.z| = 0.707`).
 const WALL_STEEP_MAX_ABS_NZ: f32 = 0.55;
@@ -2603,10 +2608,11 @@ impl RoadClearanceField {
         if self.road_z_m.len() < cells {
             self.road_z_m.resize(cells, f32::NAN);
         }
+        let max_road_z_shift = ROAD_CLEARANCE_MAX_DZ_M - WALL_CREST_ROAD_Z_GUARD_M;
         for (idx, (pre_road_z, crest_max_z)) in steep_cells {
             self.dist_m[idx] = 0.0;
             let crest_rz = crest_max_z - WALL_CREST_ALLOWANCE_M - ROAD_CLEARANCE_MAX_DZ_M - 1e-3;
-            if !pre_road_z.is_finite() || (pre_road_z - crest_rz).abs() <= ROAD_CLEARANCE_MAX_DZ_M {
+            if !pre_road_z.is_finite() || (pre_road_z - crest_rz).abs() <= max_road_z_shift {
                 self.road_z_m[idx] = crest_rz;
             }
         }
@@ -11033,6 +11039,91 @@ mod tests {
         // Shrub perched at or above wall_crest_z - 0.30 m (13.70 m) survives.
         assert!(field.sample_dist_3d_m(8.1, 8.0, 13.75).is_infinite());
         assert!(field.sample_dist_3d_m(8.1, 8.0, 14.0).is_infinite());
+    }
+
+    #[test]
+    fn tall_retaining_wall_keeps_recessed_roadbed_excluded_while_normal_crest_survives() {
+        let road_z = -15.255_f32;
+        let recessed_z = -15.336_f32; // 8.1 cm below road (jp_07 gc_wild[1188] case)
+        let (fw, fh) = (40usize, 32usize);
+        let mk_field = || {
+            let mut f = RoadClearanceField {
+                origin_m: [-10.0, 0.0],
+                cell_m: 0.5,
+                width: fw,
+                height: fh,
+                dist_m: vec![10.0; fw * fh],
+                road_z_m: vec![f32::NAN; fw * fh],
+                curb_dist_m: vec![f32::INFINITY; fw * fh],
+                has_road: false,
+            };
+            let idx = f.cell_index(0.1, 8.0).unwrap();
+            f.dist_m[idx] = 0.0;
+            f.road_z_m[idx] = road_z;
+            (f, idx)
+        };
+
+        // 8.25 m tall wall beside the road: crest_rz would rise +3.95 m above road_z and push
+        // recessed_z outside ±4.0 m, so road_z_m must stay locked at road_z.
+        let tall_wall = [
+            (
+                [0.0f32, 0.0, road_z],
+                [0.0, 16.0, road_z],
+                [0.0, 16.0, -7.0],
+            ),
+            ([0.0, 0.0, road_z], [0.0, 16.0, -7.0], [0.0, 0.0, -7.0]),
+        ];
+        let (mut tall_field, tall_idx) = mk_field();
+        tall_field.apply_wall_and_curb_exclusions(&tall_wall, &[]);
+        assert!((tall_field.road_z_m[tall_idx] - road_z).abs() < 1e-4);
+        assert_eq!(tall_field.sample_dist_3d_m(0.1, 8.0, road_z), 0.0);
+        assert_eq!(tall_field.sample_dist_3d_m(0.1, 8.0, recessed_z), 0.0);
+        assert_eq!(tall_field.sample_dist_3d_m(0.1, 8.0, road_z - 1.45), 0.0);
+
+        // Normal 5.0 m wall beside the road: crest_rz is +0.70 m above road_z (<= +2.5 m), so both
+        // recessed roadbed exclusion and crest foliage survival hold.
+        let normal_wall = [
+            (
+                [0.0f32, 0.0, road_z],
+                [0.0, 16.0, road_z],
+                [0.0, 16.0, -10.255],
+            ),
+            (
+                [0.0, 0.0, road_z],
+                [0.0, 16.0, -10.255],
+                [0.0, 0.0, -10.255],
+            ),
+        ];
+        let (mut normal_field, _) = mk_field();
+        normal_field.apply_wall_and_curb_exclusions(&normal_wall, &[]);
+        assert_eq!(normal_field.sample_dist_3d_m(0.1, 8.0, recessed_z), 0.0);
+        assert_eq!(normal_field.sample_dist_3d_m(0.1, 8.0, -10.65), 0.0);
+        assert!(
+            normal_field
+                .sample_dist_3d_m(0.1, 8.0, -10.50)
+                .is_infinite()
+        );
+
+        // Low/battered-toe wall segment beside road (jp_07 JP_WALL_07 case): crest_rz would drop
+        // -3.97 m below pre_road_z and push +0.15 m road crown above ±4.0 m, so road_z_m must stay
+        // locked at pre_road_z.
+        let low_wall = [
+            (
+                [0.0f32, 0.0, road_z - 0.6],
+                [0.0, 16.0, road_z - 0.6],
+                [0.0, 16.0, road_z + 0.33],
+            ),
+            (
+                [0.0, 0.0, road_z - 0.6],
+                [0.0, 16.0, road_z + 0.33],
+                [0.0, 0.0, road_z + 0.33],
+            ),
+        ];
+        let (mut low_field, low_idx) = mk_field();
+        low_field.apply_wall_and_curb_exclusions(&low_wall, &[]);
+        assert!((low_field.road_z_m[low_idx] - road_z).abs() < 1e-4);
+        assert_eq!(low_field.sample_dist_3d_m(0.1, 8.0, road_z + 0.15), 0.0);
+        assert_eq!(low_field.sample_dist_3d_m(0.1, 8.0, recessed_z), 0.0);
     }
 
     #[test]

@@ -199,11 +199,14 @@ const CONFORM_RIVER_TAPER_START_M: f32 = 0.15;
 const CONFORM_RIVER_CEILING_M: f32 = 0.45;
 
 // Collision-only terrain recess under ground `.PRM` road slabs for Kunos DM `BakedData`.
-// Visual terrain tiles remain flush (`0.0 cm`) with road Z.
 const ROAD_COL_RECESS_M: f32 = 0.03;
 const ROAD_COL_BLEND_M: f32 = 0.60;
 const ROAD_COL_MIN_CLEARANCE_M: f32 = 0.025;
 const ROAD_COL_RELAX_PASSES: usize = 8;
+// Visual `Section 0` recess beneath kept `Section 1` road slabs (clears +0.36 cm straddling
+// shoulder poke-through on es_02/es_08 while staying well below the 3.0 cm collision recess).
+const VISUAL_SEC0_RECESS_M: f32 = 0.018;
+const VISUAL_SEC0_MIN_CLEARANCE_M: f32 = 0.015;
 
 fn quant_xyz_2cm(p: [f32; 3]) -> (i64, i64, i32) {
     (
@@ -3132,7 +3135,7 @@ impl RoadShoulderConformer {
     }
 
     /// Return the recessed height (WRCG meters) strictly beneath indexed road triangles (used to
-    /// tuck fine `0.5 m` visual Section 0 vertices `-3.0 cm` beneath kept Section 1 slabs).
+    /// tuck fine `0.5 m` visual Section 0 vertices `-1.0 cm` beneath kept Section 1 slabs).
     /// Outside the trimmed Section 1 footprint, returns `visual_z` unchanged (`0.0 cm` flush).
     #[must_use]
     pub fn eval_recessed_height(&self, x: f32, y: f32, visual_z: f32) -> f32 {
@@ -3188,7 +3191,7 @@ impl RoadShoulderConformer {
     /// Evaluate the recess height and eligibility `[0, 1]` at `(x, y)` relative to `visual_z`.
     /// When `blend_outside` is true (`BakedData` collision), smoothly blends `-3.0 cm -> 0.0 cm`
     /// over `0.60 m` outside the road border. When false (visual `Section 0` under kept
-    /// `Section 1`), stays strictly `0.0 cm` flush outside the trimmed `Section 1` footprint.
+    /// `Section 1`), recesses `-1.0 cm` inside and stays strictly `0.0 cm` flush outside.
     fn eval_recess_base(&self, x: f32, y: f32, visual_z: f32, blend_outside: bool) -> (f32, f32) {
         let cx = (x / CONFORM_GRID_CELL_M).floor() as i32;
         let cy = (y / CONFORM_GRID_CELL_M).floor() as i32;
@@ -3196,6 +3199,11 @@ impl RoadShoulderConformer {
             return (visual_z, 0.0);
         };
 
+        let recess_m = if blend_outside {
+            ROAD_COL_RECESS_M
+        } else {
+            VISUAL_SEC0_RECESS_M
+        };
         let mut inside_z: Option<f32> = None;
         let mut best_edge_d2 = ROAD_COL_BLEND_M * ROAD_COL_BLEND_M;
         for &ti in tri_indices {
@@ -3216,7 +3224,7 @@ impl RoadShoulderConformer {
         }
 
         if let Some(z_road) = inside_z {
-            (visual_z.min(z_road) - ROAD_COL_RECESS_M, 1.0)
+            (visual_z.min(z_road) - recess_m, 1.0)
         } else if blend_outside && best_edge_d2 < ROAD_COL_BLEND_M * ROAD_COL_BLEND_M {
             let t = (1.0 - best_edge_d2.sqrt() / ROAD_COL_BLEND_M).clamp(0.0, 1.0);
             let w = t * t * (3.0 - 2.0 * t);
@@ -3230,6 +3238,7 @@ impl RoadShoulderConformer {
         &self,
         positions: &[[f32; 3]],
         tri: [u32; 3],
+        min_clearance_m: f32,
         seen: &mut Vec<usize>,
         out: &mut Vec<ClearanceConstraint>,
     ) {
@@ -3290,7 +3299,7 @@ impl RoadShoulderConformer {
                 {
                     continue;
                 }
-                let max_z = z_r - ROAD_COL_MIN_CLEARANCE_M;
+                let max_z = z_r - min_clearance_m;
                 if z_t > max_z + 1e-5 {
                     out.push(ClearanceConstraint {
                         v: [i0, i1, i2],
@@ -3322,13 +3331,24 @@ impl RoadShoulderConformer {
                 *e = w;
             });
 
+        let min_clearance_m = if blend_outside {
+            ROAD_COL_MIN_CLEARANCE_M
+        } else {
+            VISUAL_SEC0_MIN_CLEARANCE_M
+        };
         let constraints: Vec<ClearanceConstraint> = triangles
             .par_iter()
             .zip(tri_layers.par_iter())
             .filter(|&(_, &layer)| (layer & 0x80) == 0)
             .map_init(Vec::new, |seen, (&tri, _)| {
                 let mut local = Vec::new();
-                self.collect_tri_clearance_constraints(&out, tri, seen, &mut local);
+                self.collect_tri_clearance_constraints(
+                    &out,
+                    tri,
+                    min_clearance_m,
+                    seen,
+                    &mut local,
+                );
                 local
             })
             .reduce(Vec::new, |mut acc, mut part| {
@@ -3359,9 +3379,9 @@ impl RoadShoulderConformer {
 
     /// Build a visual `Section 0` copy of `visual_positions_m` against kept `Section 1` triangles.
     ///
-    /// Strictly recesses vertices *inside* the trimmed `Section 1` footprint (`-3.0 cm` plus
-    /// clearance relaxation restricted to inside-road vertices) while keeping every vertex outside
-    /// `Section 1` exactly `0.0 cm` flush (zero `-3.0 cm` outer lip along asphalt/dirt borders).
+    /// Strictly recesses vertices *inside* the trimmed `Section 1` footprint (`-1.0 cm` plus
+    /// `-0.8 cm` clearance relaxation restricted to inside-road vertices) while keeping every
+    /// vertex outside `Section 1` exactly `0.0 cm` flush (zero outer lip or deep V-trough).
     #[must_use]
     pub fn build_visual_section0_terrain_positions(
         &self,
@@ -5229,7 +5249,13 @@ fn relax_adaptive_tile_clearance(
     let mut seen = Vec::new();
     let mut constraints = Vec::new();
     for &ct in &compact_tris {
-        s1c.collect_tri_clearance_constraints(&compact_pos, ct, &mut seen, &mut constraints);
+        s1c.collect_tri_clearance_constraints(
+            &compact_pos,
+            ct,
+            VISUAL_SEC0_MIN_CLEARANCE_M,
+            &mut seen,
+            &mut constraints,
+        );
     }
     if constraints.is_empty() {
         return;
@@ -7110,9 +7136,9 @@ mod tests {
 
     #[test]
     fn eval_recessed_height_keeps_outer_section0_flush_outside_section1() {
-        // Reproduces de_02 / ke_02 / ke_09: visual Section 0 outside trimmed Section 1 must stay
-        // 0.0 cm flush (no -3.0 cm dip or +4.5 cm outer lip), while interior still recesses -3.0 cm
-        // and BakedData collision still blends outside over 0.60 m.
+        // Reproduces de_02 / ke_02 / ke_09 / es_02: visual Section 0 outside trimmed Section 1
+        // stays 0.0 cm flush, interior recesses -1.8 cm (min clearance -1.5 cm), while BakedData
+        // collision still recesses -3.0 cm (min clearance -2.5 cm) and blends outside over 0.60 m.
         let section1 = [
             ([2.0f32, 0.0, 10.0], [8.0, 0.0, 10.0], [8.0, 6.0, 10.0]),
             ([2.0, 0.0, 10.0], [8.0, 6.0, 10.0], [2.0, 6.0, 10.0]),
@@ -7120,7 +7146,7 @@ mod tests {
         let s1c = RoadShoulderConformer::build(&section1);
         assert!((s1c.eval_recessed_height(1.99, 3.0, 10.0) - 10.0).abs() < 1e-6);
         assert!((s1c.eval_recessed_height(1.70, 3.0, 10.0) - 10.0).abs() < 1e-6);
-        assert!((s1c.eval_recessed_height(5.0, 3.0, 10.0) - 9.97).abs() < 1e-4);
+        assert!((s1c.eval_recessed_height(5.0, 3.0, 10.0) - 9.982).abs() < 1e-4);
 
         let (pos, tris, layers) = build_2m_grid(5, 3, 0.0, 0.0, |_, _| 10.0);
         let vis = s1c.build_visual_section0_terrain_positions(&pos, &tris, &layers);
@@ -7133,7 +7159,11 @@ mod tests {
                     vis[idx][2]
                 );
             } else if p[0] > 2.0 && p[0] < 8.0 {
-                assert!(vis[idx][2] <= 9.975, "got {}", vis[idx][2]);
+                assert!(
+                    (vis[idx][2] - 9.982).abs() < 1e-4,
+                    "visual Sec 0 interior expected -1.8 cm (9.982), got {}",
+                    vis[idx][2]
+                );
                 assert!(col[idx][2] <= 9.975, "got {}", col[idx][2]);
             }
         }
@@ -7144,6 +7174,45 @@ mod tests {
             col_probe[0][2] < 9.99 && col_probe[0][2] > 9.98,
             "collision blend band must stay active, got {}",
             col_probe[0][2]
+        );
+    }
+
+    #[test]
+    fn visual_sec0_recess_clears_shoulder_poke_and_keeps_collision_3cm() {
+        // Reproduces de_02 / es_02: a 0.32 m narrow Section 1 strip crossing a 0.50 m visual cell
+        // drops by 1.8 cm under the road edge (vs 3.0 cm collision), keeping the straddling cell
+        // dip strictly < 1.0 cm while collision stays -3.0 cm / -2.5 cm.
+        let narrow_s1 = [
+            ([0.0f32, 0.0, 10.0], [0.32, 0.0, 10.0], [0.32, 4.0, 10.0]),
+            ([0.0, 0.0, 10.0], [0.32, 4.0, 10.0], [0.0, 4.0, 10.0]),
+        ];
+        let s1c = RoadShoulderConformer::build(&narrow_s1);
+        let pos = vec![
+            [0.25f32, 2.0, 10.0], // inside narrow s1
+            [0.75, 2.0, 10.0],    // 0.43 m outside s1 (straddling 0.5 m cell)
+            [0.25, 3.0, 10.0],
+        ];
+        let tris = [[0, 1, 2]];
+        let layers = [0u8];
+        let vis = s1c.build_visual_section0_terrain_positions(&pos, &tris, &layers);
+        let col = s1c.build_collision_terrain_positions(&pos, &tris, &layers);
+        let vis_dip_at_mid = 10.0 - f32::midpoint(vis[0][2], vis[1][2]);
+        assert!(
+            (vis[0][2] - (10.0 - VISUAL_SEC0_RECESS_M)).abs() < 1e-4
+                && (vis[1][2] - 10.0).abs() < 1e-6,
+            "visual endpoints expected (9.982, 10.0), got ({}, {})",
+            vis[0][2],
+            vis[1][2]
+        );
+        assert!(
+            vis_dip_at_mid < 0.010,
+            "expected straddling visual shoulder dip < 1.0 cm, got {vis_dip_at_mid:.4} m"
+        );
+        assert!(
+            (col[0][2] - 9.97).abs() < 1e-4 && col[1][2] < 9.999,
+            "collision must remain at 3.0 cm recess with blend band, got ({}, {})",
+            col[0][2],
+            col[1][2]
         );
     }
 
@@ -7628,8 +7697,8 @@ mod tests {
             base_z[7 * TILE_BASE_VERTS + 16],
         );
         assert!(
-            s1c.eval_recessed_height(32.0, 13.0, expected_bilin_z) < expected_bilin_z - 0.025,
-            "test precondition: interior Section 1 must recess > 2.5 cm if applied twice"
+            s1c.eval_recessed_height(32.0, 13.0, expected_bilin_z) < expected_bilin_z - 0.008,
+            "test precondition: interior Section 1 must recess > 0.8 cm if applied twice"
         );
         let expected_some_z = s1c.eval_recessed_height(31.5, 13.0, 10.0);
         assert!(expected_some_z < 10.0);
@@ -7735,8 +7804,8 @@ mod tests {
                     conformed[i][2]
                 );
                 assert!(
-                    (vis[i][2] - 9.97).abs() < 1e-4,
-                    "visual Sec 0 road-level vertex at {p:?} must recess -3 cm, got {}",
+                    (vis[i][2] - (10.0 - VISUAL_SEC0_RECESS_M)).abs() < 1e-4,
+                    "visual Sec 0 road-level vertex at {p:?} must recess -1.8 cm, got {}",
                     vis[i][2]
                 );
                 assert!(
@@ -9327,7 +9396,7 @@ mod tests {
                 if v[0].abs() < 1e-4 && (22.0..=26.0).contains(&v[1]) {
                     saw_border_road = true;
                     assert!(
-                        (v[2] - (road_z_0 - ROAD_COL_RECESS_M)).abs() < 1e-4,
+                        (v[2] - (road_z_0 - VISUAL_SEC0_RECESS_M)).abs() < 1e-4,
                         "tile-border vertex must stay locked at base_z, got {}",
                         v[2]
                     );

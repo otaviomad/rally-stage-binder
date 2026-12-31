@@ -1,22 +1,26 @@
 ---
 import Icon from './Icon.astro';
 const views = [
-  {id:'start', name:'Start', description:'the road past the yellow ADAC barriers at the start'},
-  {id:'junction', name:'Junction', description:'the turn marked with red and white chevrons'},
+  { id: 'kenya', name: 'Kenya', stage: 'Ngema', flag: 'kenya', description: 'rocky gravel bend and red-earth embankment, Ngema' },
+  { id: 'mexico', name: 'Mexico', stage: 'Media Luna', flag: 'mexico', description: 'village stucco walls and dusty gravel road, Media Luna' },
+  { id: 'sweden', name: 'Sweden', stage: 'Sävar', flag: 'sweden', description: 'snow-drifted frozen lake and pine forest, Sävar' },
+  { id: 'japan', name: 'Japan', stage: 'Okazaki', flag: 'japan', description: 'autumn forest tarmac descent and stone wall, Okazaki' },
 ];
 const sources = [
-  {id:'legacy', name:'Legacy', label:'Sando'},
-  {id:'binder', name:'Rally Stage Binder', label:'ACR'},
-  {id:'wrcg', name:'WRC Generations', label:'Native'},
+  { id: 'legacy', name: 'Sando', label: 'Legacy' },
+  { id: 'binder', name: 'Rally Stage Binder', label: 'ACR' },
+  { id: 'wrcg', name: 'WRC Generations', label: 'Original' },
 ];
 ---
 <section class="wrap" id="compare" aria-labelledby="compare-title">
   <div class="section-bar">
     <h2 id="compare-title"><Icon name="compare" />Stage comparison</h2>
-    <div class="locations" role="group" aria-label="Camera location">
-      <span class="stage"><i></i>Arena Panzerplatte</span>
+    <div class="locations" role="group" aria-label="Stage location">
+      <span class="stage"><i class={`flag ${views[0].flag}`} aria-hidden="true"></i><span class="stage-name">{views[0].stage}</span></span>
       <div class="switch">
-        {views.map(({name}, i) => <button aria-pressed={i===0}>{name}</button>)}
+        {views.map(({name, stage, flag}, i) => (
+          <button aria-pressed={i===0} data-name={name} data-stage={stage} data-flag={flag}>{name}</button>
+        ))}
       </div>
     </div>
   </div>
@@ -25,17 +29,17 @@ const sources = [
       <button class:list={['source', id]} aria-label={`Enlarge ${name} (${label})`}>
         <span class="bar">{name} <small>{label}</small></span>
         {views.map(view => (
-          <img width="1380" height="920" hidden={view!==views[0]} fetchpriority={view===views[0]?'auto':'low'}
-            src={`./shots/${view.id}-${id}.webp`} alt={`${name}: ${view.description}, Arena Panzerplatte`} />
+          <img width="1600" height="900" hidden={view!==views[0]} fetchpriority={view===views[0]?'auto':'low'}
+            src={`./shots/cmp-${view.id}-${id}.webp`} alt={`${name}: ${view.description}`} />
         ))}
         <span class="expand"><Icon name="expand" /></span>
       </button>
     ))}
   </div>
-  <p>Same stage, different camera angles. Select a photo to take a closer look.</p>
-  <dialog aria-label="Compare photos of Arena Panzerplatte">
+  <p>Same spot, same camera. Click any photo to zoom in and flip between versions.</p>
+  <dialog aria-label={`Compare photos of ${views[0].name} — ${views[0].stage}`}>
     <div class="viewer">
-      <div class="viewer-head"><span>Arena Panzerplatte</span><button aria-label="Close photo"><Icon name="close" /></button></div>
+      <div class="viewer-head"><span class="viewer-title">{views[0].name} — {views[0].stage}</span><button aria-label="Close photo"><Icon name="close" /></button></div>
       <div class="photo" aria-live="polite"></div>
       <div class="switch" role="group" aria-label="Choose a version">
         {sources.map(({name}) => <button>{name}</button>)}
@@ -48,12 +52,20 @@ const sources = [
   const sources = [...document.querySelectorAll<HTMLButtonElement>('.source')];
   const tabs = dialog.querySelectorAll<HTMLButtonElement>('.switch button');
   const locations = document.querySelectorAll<HTMLButtonElement>('.locations button');
+  const stageFlag = document.querySelector<HTMLElement>('.stage i')!;
+  const stageName = document.querySelector<HTMLElement>('.stage-name')!;
+  const viewerTitle = dialog.querySelector<HTMLElement>('.viewer-title')!;
   let location = 0;
   let selected = 1;
   locations.forEach((button, i) => button.addEventListener('click', () => {
     location = i;
     locations.forEach((b, j) => b.setAttribute('aria-pressed',String(i===j)));
     sources.forEach(source => source.querySelectorAll('img').forEach((photo, j) => photo.hidden = i!==j));
+    const title = `${button.dataset.name} — ${button.dataset.stage}`;
+    stageFlag.className = `flag ${button.dataset.flag}`;
+    stageName.textContent = button.dataset.stage ?? '';
+    viewerTitle.textContent = title;
+    dialog.setAttribute('aria-label', `Compare photos of ${title}`);
   }));
   function showSource(index: number) {
     selected = (index + sources.length) % sources.length;
@@ -87,7 +99,11 @@ const sources = [
   .section-bar { margin-bottom:25px; gap:18px; flex-wrap:wrap }
   .locations { gap:20px }
   .stage { gap:10px; font:14px var(--mono); text-transform:uppercase }
-  .stage i { width:24px; height:16px; background:linear-gradient(black 33.3%,#d43626 33.3% 66.6%,#f4bd18 66.6%) }
+  .stage i { width:24px; height:16px; flex:none }
+  .kenya { background:radial-gradient(ellipse 2.5px 4.5px at 50% 50%,#922529 58%,white 63% 78%,transparent 83%),linear-gradient(#111 0 30%,white 30% 34%,#bb0000 34% 66%,white 66% 70%,#006600 70% 100%) }
+  .mexico { background:radial-gradient(circle,#9c7537 1.6px,transparent 2px),linear-gradient(90deg,#159862 33.3%,white 33.3% 66.6%,#da3930 66.6%) }
+  .sweden { background:linear-gradient(transparent 38%,#fecc00 38% 62%,transparent 62%),linear-gradient(90deg,transparent 28%,#fecc00 28% 43%,transparent 43%),#006aa7 }
+  .japan { background:radial-gradient(circle,#c43126 4.2px,white 4.6px); box-shadow:inset 0 0 0 1px light-dark(rgba(24,26,28,.22),transparent) }
   .switch { border:var(--rule) }
   .switch button { padding:9px 16px; text-transform:uppercase; font:18px/1.1 var(--display); letter-spacing:.015em; flex:1; white-space:nowrap; align-self:stretch }
   .switch button+button { border-left:var(--rule) }
@@ -101,7 +117,7 @@ const sources = [
   .bar { padding:11px 16px; text-transform:uppercase; font:22px/1 var(--display); border-bottom:var(--rule) }
   .bar small { font:12px var(--mono); letter-spacing:.06em }
   .binder .bar { color:var(--ink); background:var(--yellow) }
-  .source img { width:100%; object-fit:cover; aspect-ratio:1.45 }
+  .source img { width:100%; object-fit:cover; aspect-ratio:16 / 10 }
   .source img[hidden] { display:none }
   .expand { position:absolute; right:10px; bottom:10px; background:var(--ink); color:var(--paper); padding:6px }
   .expand svg { width:19px;height:19px }
@@ -112,7 +128,7 @@ const sources = [
   .viewer-head { background:var(--ink); color:var(--paper); font:20px var(--display); text-transform:uppercase; padding-left:16px }
   .viewer-head button { width:44px; height:44px }
   .viewer-head button:hover { color:var(--yellow) }
-  .photo :global(img) { width:100%; height:auto; aspect-ratio:1.5; max-height:calc(95dvh - 106px); object-fit:contain; background:var(--ink) }
+  .photo :global(img) { width:100%; height:auto; aspect-ratio:16 / 9; max-height:calc(95dvh - 106px); object-fit:contain; background:var(--ink) }
   dialog .switch { border:0 }
   dialog .switch button { padding:14px 4px }
   dialog .switch button[aria-pressed=true] { color:var(--ink); background:var(--yellow) }
@@ -122,24 +138,25 @@ const sources = [
     .locations { gap:14px }
     .stage { font-size:12px }
     .stage i { width:19px; height:13px }
-    .source img { aspect-ratio:1.1 }
+    .source img { aspect-ratio:1.35 }
     .switch button { padding-inline:11px }
   }
   @media(max-width:810px) {
     .locations { width:100%; justify-content:space-between }
     .bar { flex-direction:column; gap:5px; align-items:start }
     .bar small { font-size:11px }
-    .source img { aspect-ratio:.86 }
+    .source img { aspect-ratio:1.15 }
     .expand { padding:4px; bottom:6px; right:6px }
   }
   @media(max-width:560px) {
     .stage { font-size:11px; gap:6px }
-    .locations { gap:5px }
-    .switch button { font-size:16px; padding:10px 8px }
+    .locations { flex-wrap:wrap; gap:10px }
+    .locations .switch { width:100% }
+    .switch button { font-size:15px; padding:10px 6px }
     .triptych { grid-template-columns:1fr }
     .bar { flex-direction:row; align-items:center; padding-inline:12px; font-size:20px }
     .source+.source { border-left:0; border-top:var(--rule) }
-    .source img { aspect-ratio:2.2 }
+    .source img { aspect-ratio:16 / 9 }
     dialog .switch button { padding:10px 3px; white-space:normal }
   }
 </style>

@@ -1870,6 +1870,45 @@ type MaterialDedupKey = (
     String,
 );
 
+/// Surface-matched decal shading regime applied to cloned `M_MasterDecals` MICs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DecalSurfaceShading {
+    #[default]
+    DryTarmac,
+    DryGravelOrSnow,
+    Wet,
+}
+
+impl DecalSurfaceShading {
+    #[must_use]
+    const fn from_stage_flags(is_wet: bool, is_gravel_or_dirt: bool, is_snow: bool) -> Self {
+        if is_wet {
+            Self::Wet
+        } else if is_gravel_or_dirt || is_snow {
+            Self::DryGravelOrSnow
+        } else {
+            Self::DryTarmac
+        }
+    }
+
+    #[must_use]
+    const fn scalar_overrides(self) -> (Option<f32>, Option<f32>, Option<f32>) {
+        match self {
+            Self::DryTarmac => (
+                Some(DRY_TARMAC_DECAL_SPECULAR),
+                Some(DRY_TARMAC_DECAL_ROUGHNESS_MIN),
+                Some(DRY_TARMAC_DECAL_ROUGHNESS_MAX),
+            ),
+            Self::DryGravelOrSnow => (
+                Some(DRY_GRAVEL_DECAL_SPECULAR),
+                Some(DRY_GRAVEL_DECAL_ROUGHNESS_MIN),
+                Some(DRY_GRAVEL_DECAL_ROUGHNESS_MAX),
+            ),
+            Self::Wet => (None, None, None),
+        }
+    }
+}
+
 /// Deduplicating cache for cloned official ACR 0.7 `MaterialInstanceConstant`s under a target
 /// content directory (e.g. `Materials/Road` or `Props/Materials`).
 pub(crate) struct PbrMaterialCache<'a> {
@@ -1878,6 +1917,8 @@ pub(crate) struct PbrMaterialCache<'a> {
     ue_base: String,
     default_matte_orm: Option<(String, String)>,
     default_foliage_normal_roughness: Option<(String, String)>,
+    default_flat_normal: Option<(String, String)>,
+    decal_shading: DecalSurfaceShading,
     cache: HashMap<MaterialDedupKey, (String, String)>,
     used_names: HashSet<String>,
     cloned_count: usize,
@@ -1892,6 +1933,8 @@ impl<'a> PbrMaterialCache<'a> {
             ue_base,
             default_matte_orm: None,
             default_foliage_normal_roughness: None,
+            default_flat_normal: None,
+            decal_shading: DecalSurfaceShading::DryTarmac,
             cache: HashMap::new(),
             used_names: HashSet::new(),
             cloned_count: 0,
@@ -1916,6 +1959,27 @@ impl<'a> PbrMaterialCache<'a> {
         normal_roughness: Option<(String, String)>,
     ) -> Self {
         self.default_foliage_normal_roughness = normal_roughness;
+        self
+    }
+
+    /// Configure the stage-wide flat tangent normal (`T_<Stage>FlatNormal`, `[128, 128, 255]`,
+    /// `PF_BC5`) bound onto `DonorArchetype::Decal` MICs when no WRCG decal normal map is
+    /// authored, preventing leakage of `T_AlsaceTrimAsphaltTransitionDecal_N` (`23.3°` relief).
+    #[must_use]
+    pub(crate) fn with_default_flat_normal(
+        mut self,
+        flat_normal: Option<(String, String)>,
+    ) -> Self {
+        self.default_flat_normal = flat_normal;
+        self
+    }
+
+    /// Configure surface-matched decal shading: dry tarmac (`0.18`, `[0.84, 0.98]`) and dry
+    /// gravel/snow (`0.08`, `[0.88, 1.05]`) suppress grazing sun glare while matching the
+    /// underlying `RoadSimple` surface; wet stages preserve donor/wet gloss.
+    #[must_use]
+    pub(crate) fn with_decal_surface_shading(mut self, shading: DecalSurfaceShading) -> Self {
+        self.decal_shading = shading;
         self
     }
 
@@ -1951,16 +2015,30 @@ impl<'a> PbrMaterialCache<'a> {
                 .map(|(p, o)| (p.to_string(), o.to_string()))
                 .or_else(|| self.default_matte_orm.clone())
         };
+        let is_decal = spec.archetype == DonorArchetype::Decal;
         let effective_nrm: Option<(String, String)> = if is_speed_tree {
             self.default_foliage_normal_roughness.clone()
         } else if skip_orm {
             None
         } else {
-            spec.normal.map(|(p, o)| (p.to_string(), o.to_string()))
+            spec.normal
+                .map(|(p, o)| (p.to_string(), o.to_string()))
+                .or_else(|| {
+                    if is_decal {
+                        self.default_flat_normal.clone()
+                    } else {
+                        None
+                    }
+                })
         };
-        // Puddles/wet decals use the official matte `MI_AsphaltPuddleIrregular_00` baseline
-        // (donor `M_MasterDecals` default `RoughnessMax = 1.0`); dynamic weather wetness drives
-        // gloss when raining instead of forcing mirror-gloss puddles on dry stages.
+        // Surface-matched dry decal shading clamps `M_MasterDecals`'s default `Specular = 0.50`
+        // so forward sun never glares off flat rubber, patches, or dry puddles while keeping
+        // dry tarmac decals matched to `RoadSimple` (`0.22`, `0.88..0.92`) instead of dead-flat.
+        let (decal_specular, decal_r_min, decal_r_max) = if is_decal {
+            self.decal_shading.scalar_overrides()
+        } else {
+            (None, None, None)
+        };
         let tint = spec.tint_rgba.unwrap_or([1.0, 1.0, 1.0, 1.0]);
         let key: MaterialDedupKey = (
             spec.archetype,
@@ -2002,6 +2080,9 @@ impl<'a> PbrMaterialCache<'a> {
             emissive_color: spec.emissive_color,
             tint_rgba: Some(tint),
             uv_tiling: spec.uv_tiling,
+            specular: decal_specular,
+            decal_roughness_min: decal_r_min,
+            decal_roughness_max: decal_r_max,
             ..Default::default()
         };
         let out_uasset = self.out_dir.join(format!("{obj_name}.uasset"));
@@ -2472,10 +2553,15 @@ pub(crate) struct PropCookInput<'a> {
     pub tex_lookup: &'a CookedTextureLookup,
     pub default_matte_orm: Option<&'a (String, String)>,
     pub default_foliage_normal_roughness: Option<&'a (String, String)>,
+    pub default_flat_normal: Option<&'a (String, String)>,
     pub fallback_mat: (&'a str, &'a str),
     pub shoulder_conformer: Option<&'a RoadShoulderConformer>,
     pub surface_sampler: Option<&'a TerrainSurfaceSampler>,
     pub terrain_mean_linear_rgb: Option<[f32; 3]>,
+    /// Trimmed tarmac `Section 1` world-space driving-surface triangles (excluding `s1`
+    /// `M_ServiceParkTerrain` shoulders) used to clamp asphalt blemish/patch decals strictly onto
+    /// `M_Simple` asphalt on non-gravel stages.
+    pub tarmac_section1_tris: &'a [WorldTri],
 }
 
 /// Result summary and placed `StaticMeshActorSpec` / `PhysicsActorSpec` / `DecalActorSpec`s
@@ -2664,6 +2750,19 @@ struct PropMeshBuildJob {
     instance_count: usize,
 }
 
+fn build_prop_material_cache<'a>(
+    input: &PropCookInput<'a>,
+    mat_dir: PathBuf,
+    decal_shading: DecalSurfaceShading,
+) -> PbrMaterialCache<'a> {
+    let mat_ue_base = format!("{}/Props/Materials", input.env_ue_base);
+    PbrMaterialCache::new(input.donors, mat_dir, mat_ue_base)
+        .with_default_matte_orm(input.default_matte_orm.cloned())
+        .with_default_foliage_normal_roughness(input.default_foliage_normal_roughness.cloned())
+        .with_default_flat_normal(input.default_flat_normal.cloned())
+        .with_decal_surface_shading(decal_shading)
+}
+
 /// Cook all non-foliage `.P3D` visual props and `.PLM` road/shoulder decals directly from
 /// [`StageSourceIr`] into multi-section UE 5.6 `StaticMeshAsset`s + official ACR 0.7 MICs,
 /// filtered through route clearance and annotated with monotonic draw distances.
@@ -2671,10 +2770,11 @@ pub(crate) fn cook_ir_props_and_decals(input: &PropCookInput<'_>) -> Result<Prop
     let props_dir = input.env_dir.join("Props");
     let mat_dir = props_dir.join("Materials");
     fs::create_dir_all(&mat_dir)?;
-    let mat_ue_base = format!("{}/Props/Materials", input.env_ue_base);
-    let mut mat_cache = PbrMaterialCache::new(input.donors, mat_dir, mat_ue_base)
-        .with_default_matte_orm(input.default_matte_orm.cloned())
-        .with_default_foliage_normal_roughness(input.default_foliage_normal_roughness.cloned());
+    let is_wet = is_wet_stage(input.stage_cfg);
+    let is_gravel_or_dirt = is_gravel_or_dirt_stage(input.stage_cfg);
+    let is_snow = input.stage_cfg.is_snow();
+    let decal_shading = DecalSurfaceShading::from_stage_flags(is_wet, is_gravel_or_dirt, is_snow);
+    let mut mat_cache = build_prop_material_cache(input, mat_dir, decal_shading);
 
     let needed_psis = collect_non_foliage_prop_psis(input.ir);
     let loaded = load_and_extract_prop_sections(input.pool, input.wrcg_fs, input.ir, &needed_psis);
@@ -2722,13 +2822,14 @@ pub(crate) fn cook_ir_props_and_decals(input: &PropCookInput<'_>) -> Result<Prop
         env_dir: input.env_dir,
         env_ue_base: input.env_ue_base,
         stage_name: &input.stage_cfg.name,
-        is_snow: input.stage_cfg.is_snow(),
-        is_wet: is_wet_stage(input.stage_cfg),
-        is_gravel_or_dirt: is_gravel_or_dirt_stage(input.stage_cfg),
+        is_snow,
+        is_wet,
+        is_gravel_or_dirt,
         terrain_mean_linear_rgb: input.terrain_mean_linear_rgb,
         shift_m: input.shift_m,
         fallback_mat: input.fallback_mat,
         shoulder_conformer: input.shoulder_conformer,
+        tarmac_section1_tris: input.tarmac_section1_tris,
         wrcg_fs: input.wrcg_fs,
         pkgs: pkgs.as_ref(),
     };
@@ -5002,6 +5103,7 @@ struct DecalCookContext<'a> {
     shift_m: [f32; 3],
     fallback_mat: (&'a str, &'a str),
     shoulder_conformer: Option<&'a RoadShoulderConformer>,
+    tarmac_section1_tris: &'a [WorldTri],
     wrcg_fs: &'a WrcgFs,
     pkgs: Option<&'a PkgCollection>,
 }
@@ -5029,11 +5131,15 @@ const DECAL_AO_SPAN_U32: u32 = 255 - DECAL_AO_FLOOR_U8 as u32;
 /// Tangent-space `|dxy|` threshold (8-bit pixels around `128`) identifying extreme decal normals.
 const DECAL_EXTREME_NORMAL_DXY: f32 = 26.0;
 /// Softening multiplier applied to extreme decal normal maps (`|dxy| > 26`).
-const DECAL_EXTREME_NORMAL_SCALE: f32 = 0.55;
+const DECAL_EXTREME_NORMAL_SCALE: f32 = 0.35;
 /// Minimum fraction of extreme-gradient pixels (`5%`) before softening a decal normal map.
 const DECAL_EXTREME_NORMAL_MIN_FRAC_DENOM: usize = 20;
-/// Tolerated overhang (m) for asphalt pothole/crack/patch decals beyond the tarmac road ribbon.
+/// Tolerated overhang (m) for asphalt/gravel decals beyond raw `.PRM` road ribbons.
 const ASPHALT_DECAL_OVERHANG_TOL_M: f32 = 0.35;
+/// Tight tolerated overhang (m) when clamping tarmac asphalt blemish/patch decals onto trimmed
+/// `Section 1` (`M_Simple`) asphalt, allowing `<= 18 cm` curb-hugging decals to keep their shape
+/// while still trimming larger overhangs off `65 cm` `s1` shoulders.
+const TARMAC_SECTION1_DECAL_OVERHANG_TOL_M: f32 = 0.18;
 /// Minimum clamped half-extent (m) when trimming an overhanging asphalt blemish decal onto tarmac.
 const ASPHALT_DECAL_MIN_HALF_EXTENT_M: f32 = 0.25;
 /// Opacity multiplier softening harsh dark `DirtTracks` / gravel decals on dusty gravel stages.
@@ -5041,18 +5147,20 @@ const GRAVEL_DIRT_TRACK_ALPHA_SCALE: f32 = 0.75;
 /// Chroma blend weight pulling neutral dark gravel decals toward the stage `.PWS` mean terrain RGB.
 const GRAVEL_DECAL_CHROMA_BLEND: f32 = 0.45;
 /// Mean alpha-weighted sRGB threshold below which dark gravel decals receive a modest lift.
-const GRAVEL_DECAL_DARK_SRGB_THRESHOLD: f32 = 105.0;
+const GRAVEL_DECAL_DARK_SRGB_THRESHOLD: f32 = 114.0;
 /// Target sRGB luminance for lifted ultra-dark gravel decals (e.g. dry puddles, gravel potholes).
-const GRAVEL_DECAL_DARK_TARGET_SRGB: f32 = 122.0;
+const GRAVEL_DECAL_DARK_TARGET_SRGB: f32 = 130.0;
 /// Linear gain cap keeping lifted ultra-dark gravel decals grounded and natural.
-const GRAVEL_DECAL_MAX_GAIN: f32 = 1.65;
+const GRAVEL_DECAL_MAX_GAIN: f32 = 2.50;
 /// Maximum RGB saturation `(max - min) / max` for a `.PLM` decal tint to count as a
 /// neutral/dusty darkening multiplier rather than an intentionally colored painted marking.
 const NEUTRAL_DARKENING_DECAL_MAX_SAT: f32 = 0.25;
 /// Maximum linear RGB channel allowed for a scaled `.PLM` neutral/dusty darkening decal tint
 /// (`0.75 * 2.0 = 1.50` plus smooth `0.75..0.95` headroom).
 const NEUTRAL_DARKENING_DECAL_MAX_VALUE: f32 = 1.60;
-/// Raw diffuse mean linear luminance below which tarmac pothole/crack/patch decals lift gently.
+/// Effective diffuse linear luminance (`mean_lin * base_luma`) below which tarmac
+/// pothole/crack/patch decals lift gently (pale-grey crack textures with raw `mean_lin >= 0.09`
+/// stay unlifted so intentionally darkened `.PLM` cracks never invert chalky).
 const TARMAC_DAMAGE_DARK_LINEAR_THRESHOLD: f32 = 0.09;
 /// Target linear luminance for lifted dark tarmac pothole/crack/patch decals (matching WRCG).
 const TARMAC_DAMAGE_TARGET_LINEAR: f32 = 0.170;
@@ -5063,12 +5171,45 @@ const TARMAC_DAMAGE_MAX_GAIN: f32 = 2.50;
 const WHITE_TIREPRINT_LINEAR_THRESHOLD: f32 = 0.50;
 /// Tone-down multiplier applied to chalk-white tireprint decals on non-snow stages.
 const WHITE_TIREPRINT_SCALE: f32 = 0.35;
-/// Minimum UE5 `SortOrder` for painted road-line decals so they draw above pothole decals.
+/// Minimum mean sRGB luminance for a tarmac sand tireprint decal to be linearized/toned down
+/// instead of passing raw `.PLM` values through as bleached cream.
+const SAND_TIREPRINT_MIN_SRGB: f32 = 90.0;
+/// Fallback linear multiplier when a bright sand tireprint decal carries no `.PLM` color tint.
+const SAND_TIREPRINT_NEUTRAL_SCALE: f32 = 0.40;
+/// Maximum effective linear luminance (`mean_lin * luma(tint)`) for bright sand tireprints on
+/// tarmac so they match earthy mud instead of glaring cream.
+const SAND_TIREPRINT_MAX_EFFECTIVE_LINEAR: f32 = 0.055;
+/// Alpha threshold (8-bit) below which faint pale-tan fog bleed is stripped from sand tireprint
+/// decals so `ApplyDBuffer_Custom` leaves bare terrain untouched outside tread grooves.
+const SAND_TIREPRINT_DEHAZE_ALPHA_CUTOFF_U8: u8 = 38;
+/// Alpha attenuation applied to surviving tread pixels (`[38..=255] -> [0..=255]`) on dehazed
+/// sand tireprint decals, baked into pixels because `M_MasterDecals` has no `DecalColor` input.
+const SAND_TIREPRINT_DEHAZE_ALPHA_SCALE: f32 = 0.65;
+/// RGB darkening multiplier applied to dehazed sand tireprint decals to render grounded damp mud.
+const SAND_TIREPRINT_DEHAZE_RGB_SCALE: f32 = 0.68;
+/// Minimum UE5 `SortOrder` for painted road-line decals so they draw above pothole and patch decals.
 const ROAD_LINE_MIN_SORT_ORDER: i32 = 10;
+/// Maximum UE5 `SortOrder` for asphalt road-patch decals so tire tracks (`15`) and road lines
+/// (`>= 10`) always draw cleanly on top without `SortOrder = 15` ties.
+const ROAD_PATCH_MAX_SORT_ORDER: i32 = 9;
 /// Maximum UE5 `SortOrder` for pothole decals so they stay beneath painted lane markings.
 const POTHOLE_MAX_SORT_ORDER: i32 = 0;
-/// Linear ORM green-channel roughness for dry-stage puddle decals (`195/255 = 0.765`, dielectric).
-const DRY_PUDDLE_ROUGHNESS_U8: u8 = 195;
+/// Surface-matched `Specular` override on dry-tarmac `M_MasterDecals` clones (`M_MasterDecals`
+/// defaults to `0.50`; `0.34` restores `SkyLight` IBL parity without grazing glare).
+const DRY_TARMAC_DECAL_SPECULAR: f32 = 0.34;
+/// Minimum roughness floor on dry-tarmac `M_MasterDecals` clones (keeps dry decals matte enough
+/// to avoid glossy glare while restoring `SkyLight` specular parity).
+const DRY_TARMAC_DECAL_ROUGHNESS_MIN: f32 = 0.72;
+/// Maximum roughness on dry-tarmac `M_MasterDecals` clones (avoids clamping to dead-flat `1.0`).
+const DRY_TARMAC_DECAL_ROUGHNESS_MAX: f32 = 0.96;
+/// Matte `Specular` override on dry gravel/dirt/snow `M_MasterDecals` clones.
+const DRY_GRAVEL_DECAL_SPECULAR: f32 = 0.24;
+/// Minimum roughness floor on dry gravel/dirt/snow `M_MasterDecals` clones.
+const DRY_GRAVEL_DECAL_ROUGHNESS_MIN: f32 = 0.76;
+/// Maximum roughness on dry gravel/dirt/snow `M_MasterDecals` clones.
+const DRY_GRAVEL_DECAL_ROUGHNESS_MAX: f32 = 0.98;
+/// Linear ORM green-channel roughness for dry-stage puddle decals (`214/255 = 0.839`, dielectric).
+const DRY_PUDDLE_ROUGHNESS_U8: u8 = 214;
 /// Linear ORM green-channel roughness for wet-stage puddle decals (`26/255 = 0.10`, dielectric).
 const WET_PUDDLE_ROUGHNESS_U8: u8 = 26;
 
@@ -5089,7 +5230,7 @@ pub(crate) fn is_wet_stage(cfg: &StageBuildConfig) -> bool {
 }
 
 /// Linear ORM RGBA pixel (`R=AO`, `G=Roughness`, `B=Metallic`) for puddle decals.
-/// Dry stages stay matte/damp (`G=195`, `B=0`) to avoid mirror-chrome patches.
+/// Dry stages stay matte (`G=214`, `B=0`) to avoid grazing sun glare on dry puddles.
 #[must_use]
 pub(crate) fn puddle_orm_rgba_pixel(is_wet: bool) -> [u8; 4] {
     let roughness = if is_wet {
@@ -5128,7 +5269,9 @@ pub(crate) fn is_neutral_darkening_decal_tint(tint_rgba: [f32; 4]) -> bool {
 pub(crate) enum DecalTintCategory {
     Standard,
     DarkGravel,
+    TarmacBrightSandTireprint,
     TarmacAsphaltDamage,
+    TarmacAsphaltCrack,
     NonSnowWhiteTireprint,
 }
 
@@ -5137,10 +5280,18 @@ pub(crate) enum DecalTintCategory {
 /// - [`DecalTintCategory::DarkGravel`]: dark gravel decals on gravel/dirt stages are harmonized
 ///   toward the stage's `.PWS` mean terrain warmth & luma whenever the effective tint is neutral
 ///   white or a low-saturation neutral/dusty darkening multiplier (`sat <= 0.25`).
-/// - [`DecalTintCategory::TarmacAsphaltDamage`]: very dark pothole/crack/patch/soil-tire decals
-///   (raw diffuse linear luma `< 0.09`, measured via `m0` opaque median so box-averaged mips do
-///   not hide dark rubble) on tarmac stages lift gently toward `~0.170` (gain capped at `2.50x`)
-///   so broken asphalt renders soft mid-grey like WRCG instead of black.
+/// - [`DecalTintCategory::TarmacBrightSandTireprint`]: bright sand tireprint decals
+///   (`mean_srgb >= 90.0`, e.g. `T_SAND_TIRE_PRINT_TURN_DIFF`) on tarmac convert raw `.PLM` tint
+///   channels from sRGB to linear (or scale neutral white by `0.40x`) and cap effective linear
+///   luminance at `0.055` so they render as warm earthy mud instead of bleached cream.
+/// - [`DecalTintCategory::TarmacAsphaltDamage`]: very dark pothole/patch/soil-tire decals
+///   (effective linear luma `mean_lin * base_luma < 0.09`, measured via `m0` opaque median so
+///   box-averaged mips do not hide dark rubble) on tarmac stages lift gently toward `~0.170` (gain
+///   capped at `2.50x`) so broken asphalt renders soft mid-grey like WRCG instead of black.
+/// - [`DecalTintCategory::TarmacAsphaltCrack`]: same lift curve as
+///   [`DecalTintCategory::TarmacAsphaltDamage`], except pale-grey crack line textures with raw
+///   `mean_lin >= 0.09` stay unlifted so intentionally darkened `.PLM` cracks (e.g. `pt_ss4`,
+///   `nz_ss2`) remain dark crevices instead of inverting chalky.
 /// - [`DecalTintCategory::NonSnowWhiteTireprint`]: chalk-white `SNOW_TIRE_TRACE`/`TIREPRINT`
 ///   decals (raw diffuse mean linear luma `> 0.50`) on non-snow stages tone down by `0.35x` so
 ///   they read as subtle dusty rubber marks instead of white snow scrapes.
@@ -5152,11 +5303,43 @@ pub(crate) fn resolve_decal_material_tint(
     decal_mean_srgb: impl FnOnce() -> Option<f32>,
 ) -> Option<[f32; 4]> {
     let base_tint = decal_material_tint_override(raw_tint_rgba);
+    if category == DecalTintCategory::TarmacBrightSandTireprint {
+        let Some(mean_srgb) = decal_mean_srgb().filter(|s| s.is_finite() && *s > 5.0) else {
+            return base_tint;
+        };
+        if mean_srgb < SAND_TIREPRINT_MIN_SRGB {
+            return base_tint;
+        }
+        let mut toned = match base_tint {
+            Some(t) => [
+                srgb_to_linear(t[0].clamp(0.0, 1.0)),
+                srgb_to_linear(t[1].clamp(0.0, 1.0)),
+                srgb_to_linear(t[2].clamp(0.0, 1.0)),
+                1.0,
+            ],
+            None => [
+                SAND_TIREPRINT_NEUTRAL_SCALE,
+                SAND_TIREPRINT_NEUTRAL_SCALE,
+                SAND_TIREPRINT_NEUTRAL_SCALE,
+                1.0,
+            ],
+        };
+        let mean_lin = srgb_to_linear((mean_srgb / 255.0).clamp(0.0, 1.0));
+        let toned_luma = 0.2126 * toned[0] + 0.7152 * toned[1] + 0.0722 * toned[2];
+        let eff_lin = mean_lin * toned_luma;
+        if eff_lin > SAND_TIREPRINT_MAX_EFFECTIVE_LINEAR {
+            let scale = SAND_TIREPRINT_MAX_EFFECTIVE_LINEAR / eff_lin;
+            toned[0] *= scale;
+            toned[1] *= scale;
+            toned[2] *= scale;
+        }
+        return is_non_neutral_tint(toned).then_some(toned);
+    }
     if !base_tint.is_none_or(is_neutral_darkening_decal_tint) {
         return base_tint;
     }
     match category {
-        DecalTintCategory::Standard => base_tint,
+        DecalTintCategory::Standard | DecalTintCategory::TarmacBrightSandTireprint => base_tint,
         DecalTintCategory::DarkGravel => {
             if let Some(mean_rgb) = terrain_mean_linear_rgb
                 && let Some(harmonized) = gravel_decal_harmonized_tint(mean_rgb, decal_mean_srgb())
@@ -5165,12 +5348,19 @@ pub(crate) fn resolve_decal_material_tint(
             }
             base_tint
         }
-        DecalTintCategory::TarmacAsphaltDamage => {
+        DecalTintCategory::TarmacAsphaltDamage | DecalTintCategory::TarmacAsphaltCrack => {
             let Some(mean_srgb) = decal_mean_srgb().filter(|s| s.is_finite() && *s > 5.0) else {
                 return base_tint;
             };
             let mean_lin = srgb_to_linear((mean_srgb / 255.0).clamp(0.0, 1.0));
-            if mean_lin >= TARMAC_DAMAGE_DARK_LINEAR_THRESHOLD || mean_lin <= 1e-5 {
+            let base = base_tint.unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let base_luma = (0.2126 * base[0] + 0.7152 * base[1] + 0.0722 * base[2]).max(1e-4);
+            let eff_lin = mean_lin * base_luma;
+            let is_crack = matches!(category, DecalTintCategory::TarmacAsphaltCrack);
+            if eff_lin >= TARMAC_DAMAGE_DARK_LINEAR_THRESHOLD
+                || (is_crack && mean_lin >= TARMAC_DAMAGE_DARK_LINEAR_THRESHOLD)
+                || eff_lin <= 1e-5
+            {
                 return base_tint;
             }
             let target_lin = terrain_mean_linear_rgb
@@ -5181,9 +5371,6 @@ pub(crate) fn resolve_decal_material_tint(
                         + 0.0722 * road_rgb[2].max(0.0);
                     (road_luma * 1.18).clamp(0.045, TARMAC_DAMAGE_TARGET_LINEAR)
                 });
-            let base = base_tint.unwrap_or([1.0, 1.0, 1.0, 1.0]);
-            let base_luma = (0.2126 * base[0] + 0.7152 * base[1] + 0.0722 * base[2]).max(1e-4);
-            let eff_lin = mean_lin * base_luma;
             let lift = (target_lin / eff_lin).clamp(1.0, TARMAC_DAMAGE_MAX_GAIN);
             if lift <= 1.001 {
                 return base_tint;
@@ -5279,12 +5466,26 @@ fn decal_matches_dark_gravel(decal: &PlacedDecalInstance) -> bool {
             .is_some_and(is_dark_dirt_track_decal)
 }
 
+fn is_crack_decal(source_path: &str) -> bool {
+    source_path.to_ascii_uppercase().contains("CRACK")
+}
+
+fn decal_matches_crack(decal: &PlacedDecalInstance) -> bool {
+    is_crack_decal(&decal.material.source_path)
+        || decal
+            .material
+            .diffuse_map
+            .as_deref()
+            .is_some_and(is_crack_decal)
+}
+
 fn is_tarmac_asphalt_damage_decal(source_path: &str) -> bool {
     const TOKENS: &[&str] = &[
         "POTHOLE",
         "CRACK",
         "ASPHALT_HOLE",
         "TARMAC_DECAL",
+        "PATCH_TARMAC",
         "SOIL_TIRE",
         "TIRE_PRINT",
     ];
@@ -5318,21 +5519,47 @@ fn decal_matches_white_tireprint(decal: &PlacedDecalInstance) -> bool {
             .is_some_and(is_snow_tire_trace_or_tireprint_decal)
 }
 
+fn is_sand_tire_print_decal(source_path: &str) -> bool {
+    let up = source_path.to_ascii_uppercase();
+    up.contains("SAND") && (up.contains("TIRE_PRINT") || up.contains("TIREPRINT"))
+}
+
+fn decal_matches_sand_tireprint(decal: &PlacedDecalInstance) -> bool {
+    is_sand_tire_print_decal(&decal.material.source_path)
+        || decal
+            .material
+            .diffuse_map
+            .as_deref()
+            .is_some_and(is_sand_tire_print_decal)
+}
+
 fn classify_decal_tint_category(
     decal: &PlacedDecalInstance,
     is_gravel_or_dirt: bool,
     is_snow: bool,
+    is_wet: bool,
 ) -> DecalTintCategory {
+    let is_wet_puddle = decal.is_puddle && is_wet;
     if is_gravel_or_dirt && decal_matches_dark_gravel(decal) {
         DecalTintCategory::DarkGravel
+    } else if !is_gravel_or_dirt
+        && !is_snow
+        && !is_wet_puddle
+        && decal_matches_sand_tireprint(decal)
+    {
+        DecalTintCategory::TarmacBrightSandTireprint
     } else if !is_snow && decal_matches_white_tireprint(decal) {
         DecalTintCategory::NonSnowWhiteTireprint
-    } else if !is_gravel_or_dirt
-        && !decal.is_puddle
+    } else if !is_wet_puddle
         && !decal_matches_white_tireprint(decal)
+        && !decal_matches_sand_tireprint(decal)
         && decal_matches_tarmac_damage(decal)
     {
-        DecalTintCategory::TarmacAsphaltDamage
+        if decal_matches_crack(decal) {
+            DecalTintCategory::TarmacAsphaltCrack
+        } else {
+            DecalTintCategory::TarmacAsphaltDamage
+        }
     } else {
         DecalTintCategory::Standard
     }
@@ -5354,8 +5581,14 @@ fn is_pothole_decal(source_path: &str) -> bool {
     source_path.to_ascii_uppercase().contains("POTHOLE")
 }
 
-/// Ensure painted road-line decals always sort strictly above pothole decals so dark potholes
-/// never poke through white lane markings (e.g. `jp_08` `WrcgDecal_01022`).
+fn is_road_patch_decal(source_path: &str) -> bool {
+    let up = source_path.to_ascii_uppercase();
+    up.contains("ROAD_PATCH") || up.contains("ROADPATCH")
+}
+
+/// Ensure painted road-line decals (`>= 10`) always sort strictly above asphalt road-patch
+/// decals (`<= 9`) and pothole decals (`<= 0`), breaking `SortOrder = 15` ties between road
+/// patches and tire tracks (`15`).
 #[must_use]
 pub(crate) fn effective_decal_sort_order(decal: &PlacedDecalInstance) -> i32 {
     let mat_src = decal.material.source_path.as_str();
@@ -5364,6 +5597,8 @@ pub(crate) fn effective_decal_sort_order(decal: &PlacedDecalInstance) -> i32 {
         decal.sort_priority.max(ROAD_LINE_MIN_SORT_ORDER)
     } else if is_pothole_decal(mat_src) || is_pothole_decal(diff_src) {
         decal.sort_priority.min(POTHOLE_MAX_SORT_ORDER)
+    } else if is_road_patch_decal(mat_src) || is_road_patch_decal(diff_src) {
+        decal.sort_priority.min(ROAD_PATCH_MAX_SORT_ORDER)
     } else {
         decal.sort_priority
     }
@@ -5674,14 +5909,47 @@ fn build_bc3_mip_chain_from_rgba(
     Ok(mips)
 }
 
+/// Strip faint pale-tan fog bleed (`A < 38 -> RGB=0, A=0`), remap surviving alpha
+/// `[38..=255] -> [0..=255]` scaled by `0.65`, and darken RGB by `0.68x` so sand tireprints
+/// render as subtle grounded mud tracks (`M_MasterDecals` ignores `DecalColor.a`).
+pub(crate) fn dehaze_sand_tireprint_rgba8(rgba: &mut [u8]) -> bool {
+    if rgba.is_empty() {
+        return false;
+    }
+    let span = f32::from(u8::MAX - SAND_TIREPRINT_DEHAZE_ALPHA_CUTOFF_U8);
+    for px in rgba.as_chunks_mut::<4>().0 {
+        if px[3] < SAND_TIREPRINT_DEHAZE_ALPHA_CUTOFF_U8 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            px[3] = 0;
+            continue;
+        }
+        for ch in &mut px[..3] {
+            *ch = (f32::from(*ch) * SAND_TIREPRINT_DEHAZE_RGB_SCALE)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+        let remapped = f32::from(px[3] - SAND_TIREPRINT_DEHAZE_ALPHA_CUTOFF_U8) / span;
+        px[3] = (remapped * 255.0 * SAND_TIREPRINT_DEHAZE_ALPHA_SCALE)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+    }
+    true
+}
+
 fn ensure_cropped_decal_texture(
     diff_vp: &str,
     uv_min: [f32; 2],
     uv_max: [f32; 2],
+    dehaze_sand: bool,
     ctx: &DecalCookContext<'_>,
     crop_cache: &mut HashMap<String, Option<(String, String)>>,
 ) -> Option<(String, String)> {
-    let key = decal_atlas_crop_key(diff_vp, uv_min, uv_max);
+    let mut key = decal_atlas_crop_key(diff_vp, uv_min, uv_max);
+    if dehaze_sand {
+        key.push_str("|dehaze");
+    }
     if let Some(hit) = crop_cache.get(&key) {
         return hit.clone();
     }
@@ -5690,8 +5958,11 @@ fn ensure_cropped_decal_texture(
         let ptx = read_ptx(&raw).ok()?;
         let m0 = ptx.mips.first()?;
         let src_rgba = decode_surface_rgba8(ptx.format, m0.width, m0.height, &m0.data).ok()?;
-        let (cw, ch, cropped) =
+        let (cw, ch, mut cropped) =
             crop_and_resize_rgba(&src_rgba, m0.width, m0.height, uv_min, uv_max)?;
+        if dehaze_sand {
+            dehaze_sand_tireprint_rgba8(&mut cropped);
+        }
         let mips = build_bc3_mip_chain_from_rgba(&cropped, cw, ch).ok()?;
         let stem = Path::new(diff_vp)
             .file_stem()
@@ -5705,7 +5976,8 @@ fn ensure_cropped_decal_texture(
             quantize_uv_milli(uv_min[1]).abs(),
             quantize_uv_milli(uv_max[1]).abs()
         );
-        let obj_name = format!("T_{clean}_{rect_tag}");
+        let dehaze_tag = if dehaze_sand { "_DeHazeD" } else { "" };
+        let obj_name = format!("T_{clean}_{rect_tag}{dehaze_tag}");
         let pkg_path = format!("{}/Textures/DecalCrops/{obj_name}", ctx.env_ue_base);
         let out_dir = ctx.env_dir.join("Textures").join("DecalCrops");
         fs::create_dir_all(&out_dir).ok()?;
@@ -5723,6 +5995,58 @@ fn ensure_cropped_decal_texture(
         Some((pkg_path, obj_name))
     })();
     crop_cache.insert(key, result.clone());
+    result
+}
+
+fn ensure_dehazed_decal_texture(
+    diff_vp: &str,
+    ctx: &DecalCookContext<'_>,
+    cache: &mut HashMap<String, Option<(String, String)>>,
+) -> Option<(String, String)> {
+    let key = format!("{}|dehaze", normalize_vpath_key(diff_vp));
+    if let Some(hit) = cache.get(&key) {
+        return hit.clone();
+    }
+    let result = (|| {
+        let raw = ctx.wrcg_fs.read_bytes_with_pkg(diff_vp, ctx.pkgs).ok()?;
+        let ptx = read_ptx(&raw).ok()?;
+        let m0 = ptx.mips.first()?;
+        let mut rgba = decode_surface_rgba8(ptx.format, m0.width, m0.height, &m0.data).ok()?;
+        if !dehaze_sand_tireprint_rgba8(&mut rgba) {
+            return None;
+        }
+        let mut cur_w = m0.width;
+        let mut cur_h = m0.height;
+        while cur_w > MAX_DECAL_ORM_DIM || cur_h > MAX_DECAL_ORM_DIM {
+            let (nw, nh, next) = downsample_2x_rgba(&rgba, cur_w, cur_h);
+            cur_w = nw;
+            cur_h = nh;
+            rgba = next;
+        }
+        let mips = build_bc3_mip_chain_from_rgba(&rgba, cur_w, cur_h).ok()?;
+        let stem = Path::new(diff_vp)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Decal");
+        let clean: String = sanitize_ue_asset_token(stem).chars().take(40).collect();
+        let obj_name = format!("T_{clean}_DeHazeD");
+        let pkg_path = format!("{}/Textures/DecalCrops/{obj_name}", ctx.env_ue_base);
+        let out_dir = ctx.env_dir.join("Textures").join("DecalCrops");
+        fs::create_dir_all(&out_dir).ok()?;
+        Texture2DAsset::new(
+            pkg_path.clone(),
+            obj_name.clone(),
+            PixelFormat::Dxt5,
+            cur_w as i32,
+            cur_h as i32,
+            true,
+            mips,
+        )
+        .write_to_files(&out_dir.join(format!("{obj_name}.uasset")))
+        .ok()?;
+        Some((pkg_path, obj_name))
+    })();
+    cache.insert(key, result.clone());
     result
 }
 
@@ -5750,26 +6074,47 @@ fn ensure_puddle_orm(ctx: &DecalCookContext<'_>) -> Result<(String, String)> {
     Ok((pkg_path, obj_name))
 }
 
-/// Smoothly lift decal AO (`R`) via `165 + (r * 90) / 255` and force dielectric `B = 0`.
-/// Returns `true` when any pixel had `R < 165`.
+/// Smoothly lift decal AO (`R`) via `165 + (r * 90) / 255` when any pixel has `R < 165`,
+/// and always force dielectric `B = 0` when any pixel has `R < 165` or `B > 0`.
+/// Returns `true` when any pixel was modified.
 pub(crate) fn lift_decal_ior_ao_rgba8(rgba: &mut [u8]) -> bool {
-    let has_dark_ao = rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|px| px[0] < DECAL_AO_FLOOR_U8);
-    if !has_dark_ao {
+    let mut has_dark_ao = false;
+    let mut has_metallic = false;
+    for px in rgba.as_chunks::<4>().0 {
+        if px[0] < DECAL_AO_FLOOR_U8 {
+            has_dark_ao = true;
+        }
+        if px[2] > 0 {
+            has_metallic = true;
+        }
+        if has_dark_ao && has_metallic {
+            break;
+        }
+    }
+    if !has_dark_ao && !has_metallic {
         return false;
     }
     for px in rgba.as_chunks_mut::<4>().0 {
-        px[0] = (u32::from(DECAL_AO_FLOOR_U8) + (u32::from(px[0]) * DECAL_AO_SPAN_U32) / 255) as u8;
+        if has_dark_ao {
+            px[0] =
+                (u32::from(DECAL_AO_FLOOR_U8) + (u32::from(px[0]) * DECAL_AO_SPAN_U32) / 255) as u8;
+        }
         px[2] = 0;
     }
     true
 }
 
+/// Returns `true` when a decal `_IOR` texture must be cooked into its own dielectric
+/// `Textures/DecalOrm/*_AoLiftL` override rather than reusing the shared ORM cache.
+/// Shared `Asphalt` ORMs carry `B = 165` (`64.7%` wet-mask/metallic) and `Metal` ORMs carry
+/// metallic `B > 0`, which must never leak onto decals even when raw `.PTX` pixels have `R >= 165`
+/// and `B == 0`.
+fn should_cook_decal_orm_override(ao_or_metal_modified: bool, surface: SurfaceClass) -> bool {
+    ao_or_metal_modified || matches!(surface, SurfaceClass::Asphalt | SurfaceClass::Metal)
+}
+
 /// Uniformly soften extreme tangent-space decal normal maps (`>= 5%` pixels with `|dxy| > 26`)
-/// by scaling `(dx, dy)` by `0.55` and re-normalizing `nz`, avoiding gradient inversions.
+/// by scaling `(dx, dy)` by `0.35` and re-normalizing `nz`, avoiding gradient inversions.
 /// Returns `true` when softening was applied.
 pub(crate) fn soften_decal_normal_rgba8(rgba: &mut [u8]) -> bool {
     let pixels = rgba.as_chunks::<4>().0;
@@ -5815,14 +6160,15 @@ fn ensure_decal_orm_lifted(
         let ptx = read_ptx(&raw).ok()?;
         let m0 = ptx.mips.first()?;
         let mut rgba = decode_surface_rgba8(ptx.format, m0.width, m0.height, &m0.data).ok()?;
-        if !lift_decal_ior_ao_rgba8(&mut rgba) {
-            return None;
-        }
         let stem = Path::new(ior_vp)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("DecalIor");
         let surface = SurfaceClass::classify(stem, "");
+        let modified = lift_decal_ior_ao_rgba8(&mut rgba);
+        if !should_cook_decal_orm_override(modified, surface) {
+            return None;
+        }
         let mut orm_rgba = transcode_ior_to_orm_rgba_with_options(
             &rgba,
             surface,
@@ -5980,9 +6326,14 @@ fn tri_height_at_xy(tri: [Vec3; 3], px: f32, py: f32) -> Option<f32> {
     }
 }
 
-/// Maximum effective linear RGB channel allowed for neutral pebble decals (`DE_GRAVEL_PEBBLES_*`)
-/// so bright stone decals never blow out into glowing cream on gravel or grass.
-const GRAVEL_PEBBLE_MAX_RGB: f32 = 0.94;
+/// Minimum luminance multiplier preserved by neutral gravel pebble decals (`DE_GRAVEL_PEBBLES_*`)
+/// so `GRAVEL_PEBBLES_SURFACE_01` matches dry stage gravel brightness instead of darkening ovals.
+const GRAVEL_PEBBLE_MIN_LUMA: f32 = 0.95;
+/// Maximum luminance multiplier allowed for neutral pebble decals so bright stone decals never
+/// blow out into glowing cream on gravel or grass.
+const GRAVEL_PEBBLE_MAX_LUMA: f32 = 0.96;
+/// Effective RGB channel cap implied by [`GRAVEL_PEBBLE_MAX_LUMA`] after chroma trim normalization.
+const GRAVEL_PEBBLE_MAX_RGB: f32 = 1.08;
 /// Green multiplier applied to the neutralized pebble tint to counter the intrinsic yellow-green
 /// hump of `T_DE_GRAVEL_PEBBLES_GREY_01_01_DIFF` (mean sRGB `(123.9, 122.6, 94.1)`).
 const GRAVEL_PEBBLE_GREEN_TRIM: f32 = 0.86;
@@ -6004,27 +6355,25 @@ fn is_gravel_pebble_decal(decal: &PlacedDecalInstance) -> bool {
             .is_some_and(is_gravel_pebble_source)
 }
 
-/// Counter the intrinsic yellow-green hump of `DE_GRAVEL_PEBBLES_*` diffuse maps and cap
-/// effective linear RGB gain at `<= 0.94`, trimming green relative to red and slightly lifting blue
-/// relative to green so bright warm `.PLM` tints such as `[0.631, 0.608, 0.545] * 2 =
-/// [1.262, 1.216, 1.090]` read as warm dusty limestone on gravel roads.
+/// Counter the intrinsic yellow-green hump of `DE_GRAVEL_PEBBLES_*` diffuse maps while normalizing
+/// output luminance into `[0.95, 0.96]`, trimming green relative to red and slightly lifting blue
+/// relative to green so pebble decals match stage gravel brightness as warm dusty limestone
+/// instead of darkening into smudges (`0.76x`) or blowing out bright `.PLM` tints.
 #[must_use]
 pub(crate) fn resolve_gravel_pebble_tint(raw_tint_rgba: [f32; 4]) -> Option<[f32; 4]> {
     let eff = effective_decal_color_rgba(raw_tint_rgba);
     if !eff[..3].iter().all(|c| c.is_finite()) {
         return None;
     }
-    let max_c = eff[0].max(eff[1]).max(eff[2]);
-    let scale = if max_c > GRAVEL_PEBBLE_MAX_RGB {
-        GRAVEL_PEBBLE_MAX_RGB / max_c
-    } else {
-        1.0
-    };
-    let [sr, sg, sb] = [eff[0] * scale, eff[1] * scale, eff[2] * scale];
-    let base_neutral = (0.2126 * sr + 0.7152 * sg + 0.0722 * sb).clamp(0.0, GRAVEL_PEBBLE_MAX_RGB);
-    let r = base_neutral;
-    let g = (base_neutral * GRAVEL_PEBBLE_GREEN_TRIM).clamp(0.0, GRAVEL_PEBBLE_MAX_RGB);
-    let b = (base_neutral * GRAVEL_PEBBLE_BLUE_TRIM).clamp(0.0, GRAVEL_PEBBLE_MAX_RGB);
+    let eff_luma = 0.2126 * eff[0] + 0.7152 * eff[1] + 0.0722 * eff[2];
+    if eff_luma <= 1e-4 {
+        return None;
+    }
+    let chroma_luma = 0.2126 + 0.7152 * GRAVEL_PEBBLE_GREEN_TRIM + 0.0722 * GRAVEL_PEBBLE_BLUE_TRIM;
+    let target_luma = eff_luma.clamp(GRAVEL_PEBBLE_MIN_LUMA, GRAVEL_PEBBLE_MAX_LUMA);
+    let r = (target_luma / chroma_luma).clamp(0.0, GRAVEL_PEBBLE_MAX_RGB);
+    let g = (r * GRAVEL_PEBBLE_GREEN_TRIM).clamp(0.0, GRAVEL_PEBBLE_MAX_RGB);
+    let b = (r * GRAVEL_PEBBLE_BLUE_TRIM).clamp(0.0, GRAVEL_PEBBLE_MAX_RGB);
     let out = [r, g, b, 1.0];
     is_non_neutral_tint(out).then_some(out)
 }
@@ -6071,6 +6420,9 @@ fn is_asphalt_surface_blemish_decal(decal: &PlacedDecalInstance) -> bool {
         "TARMAC_DECAL_POTHOLE",
         "POTHOLE",
         "ASPHALT_HOLE",
+        "ASPHALT_DECAL",
+        "ROAD_PATCH",
+        "ROADPATCH",
         "CRACK",
         "PATCH",
     ];
@@ -6199,6 +6551,22 @@ impl RoadTriSpatialIndex {
         Self::build_matching(prm_assets, is_gravel_road_ribbon_token)
     }
 
+    fn from_world_tris(world_tris: &[WorldTri]) -> Self {
+        let mut index = Self {
+            tris: Vec::new(),
+            cells: HashMap::new(),
+            oversized: Vec::new(),
+        };
+        for &(a, b, c) in world_tris {
+            index.insert_tri([
+                Vec3::from_array(a),
+                Vec3::from_array(b),
+                Vec3::from_array(c),
+            ]);
+        }
+        index
+    }
+
     fn is_empty(&self) -> bool {
         self.tris.is_empty()
     }
@@ -6313,11 +6681,13 @@ fn max_in_road_ray_dist(
 }
 
 /// Trim an asphalt pothole/crack/patch decal's lateral half-extents (shifting its center inward
-/// along local axes) when any oriented XY corner overhangs more than `0.35 m` outside the road
-/// ribbon so asphalt blemishes never bleed onto roadside grass.
+/// along local axes) when any oriented XY corner or edge midpoint overhangs more than
+/// `overhang_tol_m` outside the road ribbon so asphalt blemishes never bleed onto roadside grass
+/// or `s1` `M_ServiceParkTerrain` shoulders.
 fn clamp_asphalt_blemish_transform_to_road(
     world_transform: Mat4,
     road_idx: &RoadTriSpatialIndex,
+    overhang_tol_m: f32,
 ) -> Mat4 {
     if road_idx.is_empty() {
         return world_transform;
@@ -6340,41 +6710,49 @@ fn clamp_asphalt_blemish_transform_to_road(
     let u_y = ax_y / len_y;
     let mut half_x = len_x * 0.5;
     let mut half_y = len_y * 0.5;
-    let all_corners_ok = |c: Vec3, hx: f32, hy: f32, tol: f32| {
-        [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
-            .into_iter()
-            .all(|(sx, sy)| {
-                road_idx.contains_world_point_within_xy(c + u_x * (sx * hx) + u_y * (sy * hy), tol)
-            })
+    let all_boundary_pts_ok = |c: Vec3, hx: f32, hy: f32, tol: f32| {
+        [
+            (-1.0f32, -1.0f32),
+            (1.0, -1.0),
+            (1.0, 1.0),
+            (-1.0, 1.0),
+            (0.0, -1.0),
+            (0.0, 1.0),
+            (-1.0, 0.0),
+            (1.0, 0.0),
+        ]
+        .into_iter()
+        .all(|(sx, sy)| {
+            road_idx.contains_world_point_within_xy(c + u_x * (sx * hx) + u_y * (sy * hy), tol)
+        })
     };
-    if all_corners_ok(center, half_x, half_y, ASPHALT_DECAL_OVERHANG_TOL_M) {
+    if all_boundary_pts_ok(center, half_x, half_y, overhang_tol_m) {
         return world_transform;
     }
     let s_pos_x = max_in_road_ray_dist(center, u_x, half_x, road_idx);
     let s_neg_x = max_in_road_ray_dist(center, -u_x, half_x, road_idx);
     let s_pos_y = max_in_road_ray_dist(center, u_y, half_y, road_idx);
     let s_neg_y = max_in_road_ray_dist(center, -u_y, half_y, road_idx);
-    if s_pos_x < half_x - ASPHALT_DECAL_OVERHANG_TOL_M
-        || s_neg_x < half_x - ASPHALT_DECAL_OVERHANG_TOL_M
-    {
+    if s_pos_x < half_x - overhang_tol_m || s_neg_x < half_x - overhang_tol_m {
         half_x = f32::midpoint(s_pos_x, s_neg_x).max(ASPHALT_DECAL_MIN_HALF_EXTENT_M);
         center += u_x * ((s_pos_x - s_neg_x) * 0.5);
     }
-    if s_pos_y < half_y - ASPHALT_DECAL_OVERHANG_TOL_M
-        || s_neg_y < half_y - ASPHALT_DECAL_OVERHANG_TOL_M
-    {
+    if s_pos_y < half_y - overhang_tol_m || s_neg_y < half_y - overhang_tol_m {
         half_y = f32::midpoint(s_pos_y, s_neg_y).max(ASPHALT_DECAL_MIN_HALF_EXTENT_M);
         center += u_y * ((s_pos_y - s_neg_y) * 0.5);
     }
-    // Second pass for rotated decals whose diagonal corner still overhangs past the road edge.
-    if !all_corners_ok(center, half_x, half_y, ASPHALT_DECAL_OVERHANG_TOL_M) {
+    // Second pass for rotated decals or curved road edges whose diagonal corner or edge midpoint
+    // still overhangs past the road edge. Honor a bounded share of `overhang_tol_m` instead of
+    // shrinking to `0.0` so rotated curb decals stay anchored without reopening `s1` bleed.
+    if !all_boundary_pts_ok(center, half_x, half_y, overhang_tol_m) {
+        let second_pass_tol_m = (overhang_tol_m * 0.75).min(0.14);
         let mut lo = 0.0f32;
         let mut hi = 1.0f32;
         for _ in 0..8 {
             let mid = f32::midpoint(lo, hi);
             let hx = (half_x * mid).max(ASPHALT_DECAL_MIN_HALF_EXTENT_M);
             let hy = (half_y * mid).max(ASPHALT_DECAL_MIN_HALF_EXTENT_M);
-            if all_corners_ok(center, hx, hy, 0.0) {
+            if all_boundary_pts_ok(center, hx, hy, second_pass_tol_m) {
                 lo = mid;
             } else {
                 hi = mid;
@@ -6417,13 +6795,25 @@ struct DecalTextureOverrides {
 fn prepare_decal_texture_overrides(
     decal: &PlacedDecalInstance,
     uv_rect: Option<([f32; 2], [f32; 2])>,
+    dehaze_sand: bool,
     ctx: &DecalCookContext<'_>,
     caches: &mut DecalCookCaches,
 ) -> Result<DecalTextureOverrides> {
-    let diffuse = if let Some((uv_min, uv_max)) = uv_rect
-        && let Some(diff_vp) = decal.material.diffuse_map.as_deref()
-    {
-        ensure_cropped_decal_texture(diff_vp, uv_min, uv_max, ctx, &mut caches.crop)
+    let diffuse = if let Some(diff_vp) = decal.material.diffuse_map.as_deref() {
+        if let Some((uv_min, uv_max)) = uv_rect {
+            ensure_cropped_decal_texture(
+                diff_vp,
+                uv_min,
+                uv_max,
+                dehaze_sand,
+                ctx,
+                &mut caches.crop,
+            )
+        } else if dehaze_sand {
+            ensure_dehazed_decal_texture(diff_vp, ctx, &mut caches.crop)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -6456,13 +6846,14 @@ fn build_clamped_decal_actor_spec(
     decal: &PlacedDecalInstance,
     mat_pkg: String,
     mat_obj: String,
-    clamp_roads: Option<&RoadTriSpatialIndex>,
+    clamp_roads: Option<(&RoadTriSpatialIndex, f32)>,
     shift_m: [f32; 3],
-    is_dark_gravel: bool,
+    alpha_scale: f32,
 ) -> DecalActorSpec {
     let clamped_decal;
-    let decal_ref = if let Some(roads) = clamp_roads {
-        let clamped_xf = clamp_asphalt_blemish_transform_to_road(decal.world_transform, roads);
+    let decal_ref = if let Some((roads, overhang_tol_m)) = clamp_roads {
+        let clamped_xf =
+            clamp_asphalt_blemish_transform_to_road(decal.world_transform, roads, overhang_tol_m);
         if clamped_xf == decal.world_transform {
             decal
         } else {
@@ -6475,12 +6866,74 @@ fn build_clamped_decal_actor_spec(
         decal
     };
     let mut spec = build_decal_actor_spec(idx, decal_ref, mat_pkg, mat_obj, shift_m);
-    if is_dark_gravel {
+    if (alpha_scale - 1.0).abs() > f32::EPSILON {
         let mut color = spec.decal_color.unwrap_or([1.0, 1.0, 1.0, 1.0]);
-        color[3] = (color[3] * GRAVEL_DIRT_TRACK_ALPHA_SCALE).clamp(0.05, 1.0);
+        color[3] = (color[3] * alpha_scale).clamp(0.05, 1.0);
         spec.decal_color = Some(color);
     }
     spec
+}
+
+struct DecalRoadClampIndices {
+    cobble_roads: Option<RoadTriSpatialIndex>,
+    tarmac_roads: Option<RoadTriSpatialIndex>,
+    gravel_roads: Option<RoadTriSpatialIndex>,
+    use_trimmed_tarmac: bool,
+}
+
+impl DecalRoadClampIndices {
+    fn build(
+        decals: &[PlacedDecalInstance],
+        prm_assets: &[ExtractedPrmAsset],
+        ctx: &DecalCookContext<'_>,
+    ) -> Self {
+        let use_trimmed_tarmac = !ctx.is_gravel_or_dirt && !ctx.tarmac_section1_tris.is_empty();
+        let cobble_roads = decals
+            .iter()
+            .any(is_gravel_turn_decal)
+            .then(|| RoadTriSpatialIndex::build_cobble_paved(prm_assets));
+        let tarmac_roads = decals
+            .iter()
+            .any(is_asphalt_surface_blemish_decal)
+            .then(|| {
+                if use_trimmed_tarmac {
+                    RoadTriSpatialIndex::from_world_tris(ctx.tarmac_section1_tris)
+                } else {
+                    RoadTriSpatialIndex::build_tarmac_road_ribbon(prm_assets)
+                }
+            });
+        let gravel_roads = decals
+            .iter()
+            .any(is_gravel_pebble_decal)
+            .then(|| RoadTriSpatialIndex::build_gravel_road_ribbon(prm_assets));
+        Self {
+            cobble_roads,
+            tarmac_roads,
+            gravel_roads,
+            use_trimmed_tarmac,
+        }
+    }
+
+    fn clamp_for(
+        &self,
+        decal: &PlacedDecalInstance,
+        is_gravel_pebble: bool,
+    ) -> Option<(&RoadTriSpatialIndex, f32)> {
+        if is_gravel_pebble {
+            self.gravel_roads
+                .as_ref()
+                .map(|idx| (idx, ASPHALT_DECAL_OVERHANG_TOL_M))
+        } else if is_asphalt_surface_blemish_decal(decal) {
+            let tol = if self.use_trimmed_tarmac {
+                TARMAC_SECTION1_DECAL_OVERHANG_TOL_M
+            } else {
+                ASPHALT_DECAL_OVERHANG_TOL_M
+            };
+            self.tarmac_roads.as_ref().map(|idx| (idx, tol))
+        } else {
+            None
+        }
+    }
 }
 
 fn cook_and_place_decals(
@@ -6493,18 +6946,7 @@ fn cook_and_place_decals(
     if decals.is_empty() {
         return Ok(Vec::new());
     }
-    let cobble_roads = decals
-        .iter()
-        .any(is_gravel_turn_decal)
-        .then(|| RoadTriSpatialIndex::build_cobble_paved(prm_assets));
-    let tarmac_roads = decals
-        .iter()
-        .any(is_asphalt_surface_blemish_decal)
-        .then(|| RoadTriSpatialIndex::build_tarmac_road_ribbon(prm_assets));
-    let gravel_roads = decals
-        .iter()
-        .any(is_gravel_pebble_decal)
-        .then(|| RoadTriSpatialIndex::build_gravel_road_ribbon(prm_assets));
+    let road_indices = DecalRoadClampIndices::build(decals, prm_assets, ctx);
     let decal_prefix = format!("MI_{}Decal", ctx.stage_name);
     let mut actors = Vec::with_capacity(decals.len());
     let mut caches = DecalCookCaches::default();
@@ -6512,16 +6954,25 @@ fn cook_and_place_decals(
     for (idx, decal) in decals.iter().enumerate() {
         if decal.opacity < 0.02
             || decal.material.diffuse_map.is_none()
-            || should_suppress_gravel_turn_decal(decal, cobble_roads.as_ref())
+            || should_suppress_gravel_turn_decal(decal, road_indices.cobble_roads.as_ref())
         {
             continue;
         }
         let uv_rect = effective_decal_uv_rect(decal);
-        let overrides = prepare_decal_texture_overrides(decal, uv_rect, ctx, &mut caches)?;
         let is_gravel_pebble = is_gravel_pebble_decal(decal);
-        let tint_category = classify_decal_tint_category(decal, ctx.is_gravel_or_dirt, ctx.is_snow);
-        let is_dark_gravel = tint_category == DecalTintCategory::DarkGravel;
-        let luma_mode = if tint_category == DecalTintCategory::TarmacAsphaltDamage {
+        let tint_category =
+            classify_decal_tint_category(decal, ctx.is_gravel_or_dirt, ctx.is_snow, ctx.is_wet);
+        let dehaze_sand = tint_category == DecalTintCategory::TarmacBrightSandTireprint;
+        let alpha_scale = match tint_category {
+            DecalTintCategory::DarkGravel => GRAVEL_DIRT_TRACK_ALPHA_SCALE,
+            _ => 1.0,
+        };
+        let overrides =
+            prepare_decal_texture_overrides(decal, uv_rect, dehaze_sand, ctx, &mut caches)?;
+        let luma_mode = if matches!(
+            tint_category,
+            DecalTintCategory::TarmacAsphaltDamage | DecalTintCategory::TarmacAsphaltCrack
+        ) {
             DecalLumaSampleMode::M0OpaqueMedian
         } else {
             DecalLumaSampleMode::MipMean
@@ -6567,21 +7018,14 @@ fn cook_and_place_decals(
         else {
             continue;
         };
-        let clamp_roads = if is_gravel_pebble {
-            gravel_roads.as_ref()
-        } else if is_asphalt_surface_blemish_decal(decal) {
-            tarmac_roads.as_ref()
-        } else {
-            None
-        };
         actors.push(build_clamped_decal_actor_spec(
             idx,
             decal,
             mat_pkg,
             mat_obj,
-            clamp_roads,
+            road_indices.clamp_for(decal, is_gravel_pebble),
             ctx.shift_m,
-            is_dark_gravel,
+            alpha_scale,
         ));
     }
 
@@ -7577,6 +8021,183 @@ mod tests {
             "TARMAC_DECAL_PUDDLE_01 must cook with matte RoughnessMax >= 0.85 (not 0.18), got {r_max}"
         );
         let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+    }
+
+    fn cook_decal_test_params(
+        cache: &mut PbrMaterialCache<'_>,
+        dir: &Path,
+        name_hint: &str,
+        prefix: &str,
+        diffuse: (&str, &str),
+        normal: Option<(&str, &str)>,
+    ) -> BTreeMap<String, ue_asset::material::MaterialParamValue> {
+        let (_, obj) = cache
+            .get_or_cook(&CachedMaterialSpec {
+                archetype: DonorArchetype::Decal,
+                name_hint,
+                prefix,
+                diffuse: Some(diffuse),
+                normal,
+                orm: None,
+                emissive: None,
+                emissive_color: None,
+                tint_rgba: None,
+                uv_tiling: None,
+            })
+            .expect("cook decal MIC")
+            .expect("decal MIC pair");
+        MaterialInstanceCloner::open_donor(&dir.join(format!("{obj}.uasset")))
+            .expect("reparse decal MIC")
+            .inspect_parameters()
+    }
+
+    fn assert_decal_tex_name(
+        params: &BTreeMap<String, ue_asset::material::MaterialParamValue>,
+        slot: &str,
+        expected: &str,
+    ) {
+        assert!(
+            matches!(
+                params.get(slot),
+                Some(ue_asset::material::MaterialParamValue::Texture { object_name, .. })
+                    if object_name == expected
+            ),
+            "expected {slot}={expected}, got {:?}",
+            params.get(slot)
+        );
+    }
+
+    fn assert_decal_scalar(
+        params: &BTreeMap<String, ue_asset::material::MaterialParamValue>,
+        name: &str,
+        expected: f32,
+    ) {
+        assert!(
+            matches!(
+                params.get(name),
+                Some(ue_asset::material::MaterialParamValue::Scalar { value, .. })
+                    if (*value - expected).abs() < 1e-4
+            ),
+            "expected {name}={expected}, got {:?}",
+            params.get(name)
+        );
+    }
+
+    #[test]
+    fn decal_dry_vs_wet_bindings_and_flat_normal_fallback() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("workspace root");
+        let pool = DonorClonerPool::open(root);
+        if pool.cloner_for(DonorArchetype::Decal).is_none() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join("acr_builder_decal_dry_wet_bindings_test");
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        let flat_n = (
+            "/Game/Environments/Test/Textures/T_TestFlatNormal".to_string(),
+            "T_TestFlatNormal".to_string(),
+        );
+        let matte_l = (
+            "/Game/Environments/Test/Textures/T_TestDefaultMatteL".to_string(),
+            "T_TestDefaultMatteL".to_string(),
+        );
+        let ue_base = "/Game/Environments/Test/Materials".to_string();
+
+        let mut dry_tarmac_cache = PbrMaterialCache::new(&pool, tmp.clone(), ue_base.clone())
+            .with_default_flat_normal(Some(flat_n.clone()))
+            .with_default_matte_orm(Some(matte_l.clone()))
+            .with_decal_surface_shading(DecalSurfaceShading::DryTarmac);
+        let dry_p = cook_decal_test_params(
+            &mut dry_tarmac_cache,
+            &tmp,
+            "TYREMARK_NO_NRM",
+            "MI_TestDryTarmac",
+            ("/Game/Environments/Test/Textures/T_Tyre_B", "T_Tyre_B"),
+            None,
+        );
+        assert_decal_tex_name(&dry_p, "Normal", "T_TestFlatNormal");
+        assert_decal_tex_name(&dry_p, "ORM", "T_TestDefaultMatteL");
+        assert_decal_scalar(&dry_p, "Specular", DRY_TARMAC_DECAL_SPECULAR);
+        assert_decal_scalar(&dry_p, "RoughnessMin", DRY_TARMAC_DECAL_ROUGHNESS_MIN);
+        assert_decal_scalar(&dry_p, "RoughnessMax", DRY_TARMAC_DECAL_ROUGHNESS_MAX);
+
+        let dry_custom_p = cook_decal_test_params(
+            &mut dry_tarmac_cache,
+            &tmp,
+            "PATCH_WITH_NRM",
+            "MI_TestDryTarmac",
+            ("/Game/Environments/Test/Textures/T_Patch_B", "T_Patch_B"),
+            Some(("/Game/Environments/Test/Textures/T_Patch_N", "T_Patch_N")),
+        );
+        assert_decal_tex_name(&dry_custom_p, "Normal", "T_Patch_N");
+
+        let mut dry_gravel_cache = PbrMaterialCache::new(&pool, tmp.clone(), ue_base.clone())
+            .with_default_flat_normal(Some(flat_n.clone()))
+            .with_default_matte_orm(Some(matte_l.clone()))
+            .with_decal_surface_shading(DecalSurfaceShading::DryGravelOrSnow);
+        let dry_gravel_p = cook_decal_test_params(
+            &mut dry_gravel_cache,
+            &tmp,
+            "GRAVEL_TYREMARK_NO_NRM",
+            "MI_TestDryGravel",
+            (
+                "/Game/Environments/Test/Textures/T_GravelTyre_B",
+                "T_GravelTyre_B",
+            ),
+            None,
+        );
+        assert_decal_tex_name(&dry_gravel_p, "Normal", "T_TestFlatNormal");
+        assert_decal_tex_name(&dry_gravel_p, "ORM", "T_TestDefaultMatteL");
+        assert_decal_scalar(&dry_gravel_p, "Specular", DRY_GRAVEL_DECAL_SPECULAR);
+        assert_decal_scalar(
+            &dry_gravel_p,
+            "RoughnessMin",
+            DRY_GRAVEL_DECAL_ROUGHNESS_MIN,
+        );
+        assert_decal_scalar(
+            &dry_gravel_p,
+            "RoughnessMax",
+            DRY_GRAVEL_DECAL_ROUGHNESS_MAX,
+        );
+
+        let mut wet_cache = PbrMaterialCache::new(&pool, tmp.clone(), ue_base)
+            .with_default_flat_normal(Some(flat_n))
+            .with_default_matte_orm(Some(matte_l))
+            .with_decal_surface_shading(DecalSurfaceShading::Wet);
+        let wet_p = cook_decal_test_params(
+            &mut wet_cache,
+            &tmp,
+            "WET_PUDDLE_NO_NRM",
+            "MI_TestWet",
+            ("/Game/Environments/Test/Textures/T_Puddle_B", "T_Puddle_B"),
+            None,
+        );
+        assert_decal_tex_name(&wet_p, "Normal", "T_TestFlatNormal");
+        assert_decal_tex_name(&wet_p, "ORM", "T_TestDefaultMatteL");
+        assert!(!wet_p.contains_key("Specular"));
+        // Wet stage preserves donor's zero-masked `RoughnessMin = 0.0` (omitted from bytes).
+        assert!(!wet_p.contains_key("RoughnessMin"));
+        assert_decal_scalar(&wet_p, "RoughnessMax", 1.0);
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+    }
+
+    #[test]
+    fn decal_surface_shading_scalar_overrides_contract() {
+        assert_eq!(
+            DecalSurfaceShading::DryTarmac.scalar_overrides(),
+            (Some(0.34), Some(0.72), Some(0.96))
+        );
+        assert_eq!(
+            DecalSurfaceShading::DryGravelOrSnow.scalar_overrides(),
+            (Some(0.24), Some(0.76), Some(0.98))
+        );
+        assert_eq!(
+            DecalSurfaceShading::Wet.scalar_overrides(),
+            (None, None, None)
+        );
     }
 
     #[test]
@@ -9137,9 +9758,11 @@ mod tests {
         assert_eq!(decal_material_tint_override([0.5, 0.5, 0.5, 1.0]), None);
 
         let dry_px = puddle_orm_rgba_pixel(false);
-        assert!(dry_px[1] >= 180, "dry puddle must be matte: {dry_px:?}");
+        assert_eq!(dry_px, [255, DRY_PUDDLE_ROUGHNESS_U8, 0, 255]);
+        assert!(dry_px[1] >= 210, "dry puddle must be matte: {dry_px:?}");
         assert_eq!(dry_px[2], 0, "dry puddle must be dielectric");
         let wet_px = puddle_orm_rgba_pixel(true);
+        assert_eq!(wet_px, [255, WET_PUDDLE_ROUGHNESS_U8, 0, 255]);
         assert!(wet_px[1] < 64, "wet puddle must stay glossy: {wet_px:?}");
         assert_eq!(wet_px[2], 0, "wet puddle must be dielectric");
 
@@ -9153,25 +9776,6 @@ mod tests {
         .expect("parse wet cfg");
         assert!(!is_wet_stage(&dry_cfg));
         assert!(is_wet_stage(&wet_cfg));
-
-        // Neutral dark gravel decal tint harmonizes toward warm ochre terrain chroma and lifts
-        // ultra-dark (<105 sRGB) diffuses without lifting neutral-bright (~108 sRGB) tireprints.
-        let mx_terrain = [0.305f32, 0.178, 0.082];
-        let tire_tint = gravel_decal_harmonized_tint(mx_terrain, Some(108.0)).expect("tire tint");
-        assert!(
-            tire_tint[0] > tire_tint[1] && tire_tint[1] > tire_tint[2],
-            "expected warm tint order: {tire_tint:?}"
-        );
-        let puddle_tint =
-            gravel_decal_harmonized_tint(mx_terrain, Some(88.0)).expect("puddle tint");
-        assert!(
-            puddle_tint[0] > tire_tint[0] * 1.2,
-            "expected ultra-dark decal lift: puddle={puddle_tint:?} vs tire={tire_tint:?}"
-        );
-        assert_eq!(
-            gravel_decal_harmonized_tint([0.0, 0.0, 0.0], Some(90.0)),
-            None
-        );
 
         // Road-line decals must sort strictly above pothole decals even if WRCG authors higher
         // priority on the pothole.
@@ -9206,6 +9810,53 @@ mod tests {
         assert!(
             effective_decal_sort_order(&mk_sort_decal("TARMAC_LINES_SOLID.PMA", 0))
                 > effective_decal_sort_order(&mk_sort_decal("TARMAC_DECAL_POTHOLE_08.PMA", 12))
+        );
+        let patch_sort =
+            effective_decal_sort_order(&mk_sort_decal("ASPHALT_DECAL_ROAD_PATCH3.PMA", 15));
+        let tire_sort =
+            effective_decal_sort_order(&mk_sort_decal("DECALS_TIRE_TRACKS_DARKER.PMA", 15));
+        let line_sort = effective_decal_sort_order(&mk_sort_decal("TARMAC_LINES_SOLID.PMA", 0));
+        let hole_sort =
+            effective_decal_sort_order(&mk_sort_decal("TARMAC_DECAL_POTHOLE_08.PMA", 12));
+        assert!(
+            hole_sort < patch_sort && patch_sort < line_sort && patch_sort < tire_sort,
+            "expected pothole ({hole_sort}) < road_patch ({patch_sort}) < line ({line_sort}) & tire ({tire_sort})"
+        );
+    }
+
+    #[test]
+    fn gravel_decal_lift_matches_threshold_and_gain_cap() {
+        // Neutral dark gravel decal tint harmonizes toward warm ochre terrain chroma and lifts
+        // dark (<114 sRGB) diffuses toward 122 sRGB (capped at 2.50x).
+        let mx_terrain = [0.305f32, 0.178, 0.082];
+        let tire_tint = gravel_decal_harmonized_tint(mx_terrain, Some(108.78)).expect("tire tint");
+        let base_tint = gravel_decal_harmonized_tint(mx_terrain, Some(120.0)).expect("base tint");
+        assert!(
+            tire_tint[0] > base_tint[0] * 1.15,
+            "expected DE_GRAVEL_TIREPRINTS_01_01 (108.78 sRGB) lift > 1.0x: {tire_tint:?} vs {base_tint:?}"
+        );
+        assert!(
+            tire_tint[0] > tire_tint[1] && tire_tint[1] > tire_tint[2],
+            "expected warm tint order: {tire_tint:?}"
+        );
+        let pothole_tint =
+            gravel_decal_harmonized_tint([0.2, 0.2, 0.2], Some(79.09)).expect("pothole tint");
+        let expected_gain = (srgb_to_linear(GRAVEL_DECAL_DARK_TARGET_SRGB / 255.0)
+            / srgb_to_linear(79.09 / 255.0))
+        .min(GRAVEL_DECAL_MAX_GAIN);
+        assert!(
+            (pothole_tint[0] - expected_gain).abs() < 1e-3 && expected_gain > 2.4,
+            "expected GRAVEL_POTHOLE_02 (79.09 sRGB) lift near 2.50x, got {pothole_tint:?}"
+        );
+        let puddle_tint =
+            gravel_decal_harmonized_tint(mx_terrain, Some(88.0)).expect("puddle tint");
+        assert!(
+            puddle_tint[0] > tire_tint[0] * 1.2,
+            "expected ultra-dark decal lift: puddle={puddle_tint:?} vs tire={tire_tint:?}"
+        );
+        assert_eq!(
+            gravel_decal_harmonized_tint([0.0, 0.0, 0.0], Some(90.0)),
+            None
         );
     }
 
@@ -9242,7 +9893,7 @@ mod tests {
             [0.758, 0.684, 0.610, 1.0],
             DecalTintCategory::DarkGravel,
             Some(mx_terrain),
-            || Some(108.0),
+            || Some(108.4),
         )
         .expect("dusty neutral gravel turn tint harmonized");
         assert!((turn_harm[0] - tireprint_harm[0]).abs() < 1e-4);
@@ -9303,13 +9954,13 @@ mod tests {
     fn tarmac_damage_lift_uses_m0_median_and_handles_soil_tire_prints() {
         let pothole = test_tarmac_decal("WIN32/DECAL/TARMAC_DECAL_POTHOLE_07_01.PMA", false);
         assert_eq!(
-            classify_decal_tint_category(&pothole, false, false),
+            classify_decal_tint_category(&pothole, false, false, false),
             DecalTintCategory::TarmacAsphaltDamage
         );
-        // Puddles stay excluded from asphalt-damage lifting.
+        // Wet-stage puddles stay excluded from asphalt-damage lifting.
         let puddle = test_tarmac_decal("WIN32/DECAL/TARMAC_DECAL_PUDDLE_01.PMA", true);
         assert_eq!(
-            classify_decal_tint_category(&puddle, false, false),
+            classify_decal_tint_category(&puddle, false, false, true),
             DecalTintCategory::Standard
         );
         // `POTHOLE_07` dark `m0` median rubble `(63, 56, 60)` (~57.8 sRGB / ~0.042 lin) with
@@ -9373,12 +10024,22 @@ mod tests {
         let mut soil_tire = test_tarmac_decal("WIN32/DECAL/DECALS_SOIL_TIRE_PRINTS.PMA", false);
         soil_tire.material.diffuse_map = Some("DATA:/DECALS/SOIL_TIRE_PRINTS_DIFF.PTX".into());
         assert_eq!(
-            classify_decal_tint_category(&soil_tire, false, false),
+            classify_decal_tint_category(&soil_tire, false, false, false),
             DecalTintCategory::TarmacAsphaltDamage
         );
         assert_eq!(
-            classify_decal_tint_category(&soil_tire, true, false),
+            classify_decal_tint_category(&soil_tire, true, false, false),
             DecalTintCategory::DarkGravel
+        );
+        // Asphalt pothole on an asphalt segment of a gravel stage (e.g. nz_10) lifts as tarmac
+        // damage rather than falling through to Standard with zero lift.
+        let mut gravel_stage_tarmac_hole =
+            test_tarmac_decal("WIN32/DECAL/TARMAC_POTHOLE_03_02.PMA", false);
+        gravel_stage_tarmac_hole.material.diffuse_map =
+            Some("DATA:/DECALS/T_TARMAC_PUDDLE_DRY_DIFF.PTX".into());
+        assert_eq!(
+            classify_decal_tint_category(&gravel_stage_tarmac_hole, true, false, false),
+            DecalTintCategory::TarmacAsphaltDamage
         );
         let soil_tint = resolve_decal_material_tint(
             [1.0, 1.0, 1.0, 1.0],
@@ -9395,33 +10056,177 @@ mod tests {
     }
 
     #[test]
+    fn dry_puddle_pothole_classifies_and_darkened_tarmac_damage_lifts_by_effective_luma() {
+        let dry_pothole_puddle = test_tarmac_decal("WIN32/DECAL/TARMAC_POTHOLE_03_02.PMA", true);
+        assert_eq!(
+            classify_decal_tint_category(&dry_pothole_puddle, false, false, false),
+            DecalTintCategory::TarmacAsphaltDamage
+        );
+        assert_eq!(
+            classify_decal_tint_category(&dry_pothole_puddle, false, false, true),
+            DecalTintCategory::Standard
+        );
+
+        // `jp_05`-style decal: raw `op_med_srgb = 84.72` (`mean_lin = 0.0902 >= 0.09`), darkened
+        // by `.PLM` tint `0.166 * 2 = 0.332` (`eff_lin = 0.0299 < 0.09`) must lift by `2.50x`.
+        let jp_mean_srgb = 84.72_f32;
+        let jp_mean_lin = srgb_to_linear(jp_mean_srgb / 255.0);
+        assert!(jp_mean_lin >= TARMAC_DAMAGE_DARK_LINEAR_THRESHOLD);
+        let jp_tint = resolve_decal_material_tint(
+            [0.166, 0.166, 0.166, 1.0],
+            DecalTintCategory::TarmacAsphaltDamage,
+            None,
+            || Some(jp_mean_srgb),
+        )
+        .expect("darkened tarmac pothole with raw luma >= 0.09 must still lift");
+        assert!(
+            (jp_tint[0] - 0.332 * TARMAC_DAMAGE_MAX_GAIN).abs() < 1e-4,
+            "expected 2.50x effective-luma lift on jp_05-style pothole, got {jp_tint:?}"
+        );
+    }
+
+    #[test]
+    fn pale_grey_crack_decals_stay_unlifted_while_dark_cracks_and_potholes_lift() {
+        // `pt_ss4` `DECAL_ASPHALT_CRACK_01`: pale-grey line texture (`mean_lin ≈ 0.1629`)
+        // intentionally darkened via `.PLM` tint `0.140625 * 2 = 0.28125` (`eff_lin ≈ 0.0458`).
+        let pt_crack = test_tarmac_decal("WIN32/DECAL/DECAL_ASPHALT_CRACK_01.PMA", false);
+        assert_eq!(
+            classify_decal_tint_category(&pt_crack, true, false, false),
+            DecalTintCategory::TarmacAsphaltCrack
+        );
+        let pt_mean_srgb = 112.28_f32;
+        assert!(srgb_to_linear(pt_mean_srgb / 255.0) >= TARMAC_DAMAGE_DARK_LINEAR_THRESHOLD);
+        assert_eq!(
+            resolve_decal_material_tint(
+                [0.140_625; 4],
+                DecalTintCategory::TarmacAsphaltCrack,
+                None,
+                || Some(pt_mean_srgb),
+            ),
+            Some([0.281_25, 0.281_25, 0.281_25, 1.0])
+        );
+
+        // `nz_ss2` `DE_ASPHALT_CRACKS_01_01`: pale-grey crack (`mean_lin ≈ 0.1152`) darkened via
+        // `.PLM` tint `0.34375 * 2 = 0.6875` (`eff_lin ≈ 0.0792`) stays unlifted too.
+        let nz_crack = test_tarmac_decal("WIN32/DECAL/DE_ASPHALT_CRACKS_01_01.PMA", false);
+        assert_eq!(
+            classify_decal_tint_category(&nz_crack, true, false, false),
+            DecalTintCategory::TarmacAsphaltCrack
+        );
+        let nz_mean_srgb = 95.30_f32;
+        assert!(srgb_to_linear(nz_mean_srgb / 255.0) >= TARMAC_DAMAGE_DARK_LINEAR_THRESHOLD);
+        assert_eq!(
+            resolve_decal_material_tint(
+                [0.343_75; 4],
+                DecalTintCategory::TarmacAsphaltCrack,
+                None,
+                || Some(nz_mean_srgb),
+            ),
+            Some([0.687_5, 0.687_5, 0.687_5, 1.0])
+        );
+
+        // Diffuse-only `"CRACK"` marker also routes to `TarmacAsphaltCrack`.
+        let mut diff_crack = test_tarmac_decal("WIN32/DECAL/TARMAC_DECAL_01.PMA", false);
+        diff_crack.material.diffuse_map = Some("DATA:/DECALS/ASPHALT_CRACK_DIFF.PTX".into());
+        assert_eq!(
+            classify_decal_tint_category(&diff_crack, false, false, false),
+            DecalTintCategory::TarmacAsphaltCrack
+        );
+
+        // Genuine dark crack (`mean_lin ≈ 0.029 < 0.09`, neutral tint) lifts identically to
+        // `TarmacAsphaltDamage`.
+        let dark_crack = test_tarmac_decal("WIN32/DECAL/TARMAC_DECAL_CRACK_01.PMA", false);
+        assert_eq!(
+            classify_decal_tint_category(&dark_crack, false, false, false),
+            DecalTintCategory::TarmacAsphaltCrack
+        );
+        let dark_crack_srgb = 47.51_f32;
+        assert!(srgb_to_linear(dark_crack_srgb / 255.0) < TARMAC_DAMAGE_DARK_LINEAR_THRESHOLD);
+        let expected_dark_lift = resolve_decal_material_tint(
+            [0.5; 4],
+            DecalTintCategory::TarmacAsphaltDamage,
+            None,
+            || Some(dark_crack_srgb),
+        )
+        .expect("dark tarmac damage must lift");
+        assert_eq!(
+            resolve_decal_material_tint(
+                [0.5; 4],
+                DecalTintCategory::TarmacAsphaltCrack,
+                None,
+                || Some(dark_crack_srgb),
+            ),
+            Some(expected_dark_lift)
+        );
+
+        // `jp_05` guard: non-crack pothole (`mean_lin ≈ 0.0918`, `base_tint = [0.332; 3]`,
+        // `is_puddle = true`, `is_wet = false`) classifies as `TarmacAsphaltDamage` and lifts.
+        let jp_pothole =
+            test_tarmac_decal("WIN32/DECAL/DG_ASPHALTPOTHOLE_RANDOM_L_01_02.PMA", true);
+        assert_eq!(
+            classify_decal_tint_category(&jp_pothole, false, false, false),
+            DecalTintCategory::TarmacAsphaltDamage
+        );
+        let jp_hole_tint = resolve_decal_material_tint(
+            [0.166; 4],
+            DecalTintCategory::TarmacAsphaltDamage,
+            None,
+            || Some(85.43),
+        )
+        .expect("darkened non-crack pothole must lift");
+        assert!(
+            (jp_hole_tint[0] - 0.332 * TARMAC_DAMAGE_MAX_GAIN).abs() < 1e-4,
+            "expected 2.50x lift on jp_05 pothole guard, got {jp_hole_tint:?}"
+        );
+
+        // `nz_10` guard: non-crack `TARMAC_POTHOLE_03_02` on gravel stage (`mean_lin ≈ 0.0441`)
+        // classifies as `TarmacAsphaltDamage` and lifts.
+        let nz_pothole = test_tarmac_decal("WIN32/DECAL/TARMAC_POTHOLE_03_02.PMA", false);
+        assert_eq!(
+            classify_decal_tint_category(&nz_pothole, true, false, false),
+            DecalTintCategory::TarmacAsphaltDamage
+        );
+        let nz_hole_tint = resolve_decal_material_tint(
+            [0.5; 4],
+            DecalTintCategory::TarmacAsphaltDamage,
+            None,
+            || Some(59.25),
+        )
+        .expect("dark tarmac pothole on gravel stage must lift");
+        assert!(
+            (nz_hole_tint[0] - TARMAC_DAMAGE_MAX_GAIN).abs() < 1e-4,
+            "expected 2.50x lift on nz_10 pothole guard, got {nz_hole_tint:?}"
+        );
+    }
+
+    #[test]
     fn non_snow_white_tireprint_tones_down_and_never_lifts_on_snow() {
         // `SNOW_TIRE_TRACE` / `TURN_TIREPRINT_10` (~0.78 linear, sRGB ~228.5/255) tones down on
         // non-snow stages and never misclassifies as tarmac asphalt damage on snow stages.
         let tireprint =
             test_tarmac_decal("WIN32/DECAL/SNOW_TIRE_TRACE_TURN_TIREPRINT_10.PMA", false);
         assert_eq!(
-            classify_decal_tint_category(&tireprint, false, false),
+            classify_decal_tint_category(&tireprint, false, false, false),
             DecalTintCategory::NonSnowWhiteTireprint
         );
         assert_eq!(
-            classify_decal_tint_category(&tireprint, false, true),
+            classify_decal_tint_category(&tireprint, false, true, false),
             DecalTintCategory::Standard
         );
         let snow_tire_underscore = test_tarmac_decal("WIN32/DECAL/SNOW_TIRE_PRINT_01.PMA", false);
         assert_eq!(
-            classify_decal_tint_category(&snow_tire_underscore, false, true),
+            classify_decal_tint_category(&snow_tire_underscore, false, true, false),
             DecalTintCategory::Standard
         );
         let mut snow_shared_diff = test_tarmac_decal("WIN32/DECAL/SNOW_TIRE_TRACE_01.PMA", false);
         snow_shared_diff.material.diffuse_map =
             Some("DATA:/DECALS/SHARED_TIRE_PRINT_DIFF.PTX".into());
         assert_eq!(
-            classify_decal_tint_category(&snow_shared_diff, false, false),
+            classify_decal_tint_category(&snow_shared_diff, false, false, false),
             DecalTintCategory::NonSnowWhiteTireprint
         );
         assert_eq!(
-            classify_decal_tint_category(&snow_shared_diff, false, true),
+            classify_decal_tint_category(&snow_shared_diff, false, true, false),
             DecalTintCategory::Standard
         );
         let toned = resolve_decal_material_tint(
@@ -9436,6 +10241,109 @@ mod tests {
                 && (toned[1] - WHITE_TIREPRINT_SCALE).abs() < 1e-5
                 && (toned[2] - WHITE_TIREPRINT_SCALE).abs() < 1e-5,
             "expected 0.35x tireprint tone-down, got {toned:?}"
+        );
+    }
+
+    #[test]
+    fn tarmac_bright_sand_tireprint_linearizes_plm_tint_and_leaves_gravel_alone() {
+        let mut sand = test_tarmac_decal("WIN32/DECAL/DECALS_TIRE_PRINTS_TURN_02.PMA", false);
+        sand.material.diffuse_map = Some("DATA:/DECALS/T_SAND_TIRE_PRINT_TURN_DIFF.PTX".into());
+        assert_eq!(
+            classify_decal_tint_category(&sand, false, false, false),
+            DecalTintCategory::TarmacBrightSandTireprint
+        );
+        // Gravel/dirt keeps DarkGravel harmonization and snow stays untouched.
+        assert_eq!(
+            classify_decal_tint_category(&sand, true, false, false),
+            DecalTintCategory::DarkGravel
+        );
+        assert_eq!(
+            classify_decal_tint_category(&sand, false, true, false),
+            DecalTintCategory::Standard
+        );
+
+        // Saturated raw .PLM tint (0.3175, 0.247, 0.1845) * 2 = (0.635, 0.494, 0.369) (sat = 0.419)
+        // bypasses the neutral early return and converts to linear (0.361, 0.209, 0.112).
+        // With `SAND_TIREPRINT_MAX_EFFECTIVE_LINEAR` lifted to `0.055`, eff_lin (~0.0417) stays
+        // uncapped so the warm brown mud tint passes through naturally.
+        let mean_srgb = 117.1_f32;
+        let mean_lin = srgb_to_linear(mean_srgb / 255.0);
+        let toned = resolve_decal_material_tint(
+            [0.3175, 0.247, 0.1845, 1.0],
+            DecalTintCategory::TarmacBrightSandTireprint,
+            None,
+            || Some(mean_srgb),
+        )
+        .expect("bright sand tireprint must return linearized tint");
+        let toned_luma = 0.2126 * toned[0] + 0.7152 * toned[1] + 0.0722 * toned[2];
+        assert!(
+            (toned[0] - 0.3613).abs() < 1e-3
+                && (toned[1] - 0.2086).abs() < 1e-3
+                && (toned[2] - 0.1119).abs() < 1e-3
+                && mean_lin * toned_luma < SAND_TIREPRINT_MAX_EFFECTIVE_LINEAR,
+            "expected uncapped linear tint (~0.361, 0.209, 0.112) below {SAND_TIREPRINT_MAX_EFFECTIVE_LINEAR}, got {toned:?} (eff_lin={})",
+            mean_lin * toned_luma
+        );
+        assert!(
+            toned[0] > toned[1] && toned[1] > toned[2],
+            "expected warm earthy hue preserved, got {toned:?}"
+        );
+
+        // Neutral white tint falls back to 0.40x and caps effective linear luma at 0.055.
+        let neutral_toned = resolve_decal_material_tint(
+            [1.0, 1.0, 1.0, 1.0],
+            DecalTintCategory::TarmacBrightSandTireprint,
+            None,
+            || Some(mean_srgb),
+        )
+        .expect("neutral bright sand tireprint must tone down");
+        assert!(
+            (neutral_toned[0] - neutral_toned[1]).abs() < 1e-5
+                && (neutral_toned[1] - neutral_toned[2]).abs() < 1e-5
+                && (mean_lin * neutral_toned[0] - SAND_TIREPRINT_MAX_EFFECTIVE_LINEAR).abs() < 1e-4,
+            "expected neutral capped at {SAND_TIREPRINT_MAX_EFFECTIVE_LINEAR}, got {neutral_toned:?}"
+        );
+
+        // Sand tireprint attenuation is baked into pixels instead of `DecalColor.a`
+        // (because `M_MasterDecals` has no `DecalColor` input).
+        sand.tint_rgba = [0.3175, 0.247, 0.1845, 1.0];
+        let sand_spec = build_clamped_decal_actor_spec(
+            0,
+            &sand,
+            "/Game/Test/MI_Sand".into(),
+            "MI_Sand".into(),
+            None,
+            [0.0; 3],
+            1.0,
+        );
+        assert_eq!(sand_spec.decal_color, None);
+
+        // Dehaze strips pale-tan fog (A < 38 -> RGB=0, A=0 so DXT5 never bleeds tan),
+        // remaps [38..=255] -> [0..=255] * 0.65, and darkens RGB by 0.68x.
+        let mut haze = vec![
+            200, 190, 170, 25, // faint fog sheet -> zeroed RGBA
+            200, 190, 170, 37, // just below cutoff -> zeroed RGBA
+            200, 190, 170, 255, // solid tread -> alpha ~166, darkened RGB
+        ];
+        assert!(dehaze_sand_tireprint_rgba8(&mut haze));
+        assert_eq!(&haze[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&haze[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&haze[8..12], &[136, 129, 116, 166]);
+
+        // Non-sand neutral decal stays completely untouched.
+        let plain = test_tarmac_decal("WIN32/DECAL/GENERIC_MARKING.PMA", false);
+        assert_eq!(
+            classify_decal_tint_category(&plain, false, false, false),
+            DecalTintCategory::Standard
+        );
+        assert_eq!(
+            resolve_decal_material_tint(
+                [1.0, 1.0, 1.0, 1.0],
+                DecalTintCategory::Standard,
+                None,
+                || Some(117.1),
+            ),
+            None
         );
     }
 
@@ -10524,7 +11432,7 @@ mod tests {
             "DATA:/GRAPH/DECALS/GRAVEL/TEXTURES/DE_GRAVEL_PEBBLES_GREY_01_DIFF.PTX",
         );
         assert_eq!(
-            classify_decal_tint_category(&pebble, true, false),
+            classify_decal_tint_category(&pebble, true, false, false),
             DecalTintCategory::Standard
         );
 
@@ -10562,11 +11470,19 @@ mod tests {
         assert_eq!(ior_rgba[10], 0);
         let mut clean_ior = vec![200u8, 120, 0, 255];
         assert!(!lift_decal_ior_ao_rgba8(&mut clean_ior));
+        // Bright AO (R >= 165) with metallic B > 0 must still zero metallic while keeping R intact.
+        let mut bright_metal_ior = vec![200u8, 120, 165, 255];
+        assert!(lift_decal_ior_ao_rgba8(&mut bright_metal_ior));
+        assert_eq!(bright_metal_ior, vec![200u8, 120, 0, 255]);
+        // Asphalt/Metal decal IORs always cook dielectric overrides so shared B=165 never leaks.
+        assert!(should_cook_decal_orm_override(false, SurfaceClass::Asphalt));
+        assert!(should_cook_decal_orm_override(false, SurfaceClass::Metal));
+        assert!(!should_cook_decal_orm_override(false, SurfaceClass::Gravel));
 
-        // Extreme decal normal maps (|dxy| > 26) scale uniformly by 0.55x; smooth ones stay put.
+        // Extreme decal normal maps (|dxy| > 26) scale uniformly by 0.35x; smooth ones stay put.
         let mut extreme_nrm = [168u8, 128, 250, 255].repeat(16);
         assert!(soften_decal_normal_rgba8(&mut extreme_nrm));
-        assert_eq!(extreme_nrm[0], 150);
+        assert_eq!(extreme_nrm[0], 142);
         assert_eq!(extreme_nrm[1], 128);
         let mut calm_nrm = [138u8, 128, 254, 255].repeat(16);
         assert!(!soften_decal_normal_rgba8(&mut calm_nrm));
@@ -10659,7 +11575,11 @@ mod tests {
             Quat::IDENTITY,
             Vec3::new(0.0, 1.115, 0.0),
         );
-        let clamped = clamp_asphalt_blemish_transform_to_road(overhanging, &idx);
+        let clamped = clamp_asphalt_blemish_transform_to_road(
+            overhanging,
+            &idx,
+            ASPHALT_DECAL_OVERHANG_TOL_M,
+        );
         let half_y = clamped.y_axis.truncate().length() * 0.5;
         let cy = clamped.w_axis.y;
         assert!(
@@ -10688,23 +11608,32 @@ mod tests {
         assert!(!is_asphalt_surface_blemish_decal(&soil));
         assert!(is_asphalt_surface_blemish_decal(&pothole));
 
-        // 45-degree rotated pothole with a corner overhanging > 0.35 m shrinks cleanly onto road.
+        // 45-degree rotated pothole with a corner overhanging > 0.35 m shrinks onto road while
+        // honoring the bounded second-pass overhang tolerance (`min(tol * 0.75, 0.14)`).
         let rotated = Mat4::from_scale_rotation_translation(
             Vec3::new(4.0, 4.0, 0.4),
             Quat::from_rotation_z(std::f32::consts::FRAC_PI_4),
             Vec3::new(0.0, 1.0, 0.0),
         );
-        let rot_clamped = clamp_asphalt_blemish_transform_to_road(rotated, &idx);
+        let rot_clamped =
+            clamp_asphalt_blemish_transform_to_road(rotated, &idx, ASPHALT_DECAL_OVERHANG_TOL_M);
         let rc = rot_clamped.w_axis.truncate();
         let rx = rot_clamped.x_axis.truncate() * 0.5;
         let ry = rot_clamped.y_axis.truncate() * 0.5;
+        let rot_tol = (ASPHALT_DECAL_OVERHANG_TOL_M * 0.75).min(0.14);
+        let mut max_abs_y = 0.0f32;
         for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
             let corner = rc + rx * sx + ry * sy;
+            max_abs_y = max_abs_y.max(corner.y.abs());
             assert!(
-                corner.y <= 3.02 && corner.y >= -3.02,
-                "rotated clamped corner must sit on road, got {corner:?}"
+                corner.y <= 3.0 + rot_tol + 0.02 && corner.y >= -3.0 - rot_tol - 0.02,
+                "rotated clamped corner must sit within bounded overhang tol, got {corner:?}"
             );
         }
+        assert!(
+            max_abs_y > 3.02,
+            "rotated decal must honor overhang_tol_m instead of shrinking to 0.0 (max |y|={max_abs_y})"
+        );
 
         // Small overhang <= 0.35 m stays completely untouched.
         let minor_overhang = Mat4::from_scale_rotation_translation(
@@ -10713,7 +11642,11 @@ mod tests {
             Vec3::new(0.0, 1.25, 0.0),
         );
         assert_eq!(
-            clamp_asphalt_blemish_transform_to_road(minor_overhang, &idx),
+            clamp_asphalt_blemish_transform_to_road(
+                minor_overhang,
+                &idx,
+                ASPHALT_DECAL_OVERHANG_TOL_M
+            ),
             minor_overhang
         );
     }
@@ -10723,7 +11656,7 @@ mod tests {
         assert!(!is_tarmac_asphalt_damage_decal(
             "WIN32/DECAL/ASPHALTDECAL_PATCH_601.PMA"
         ));
-        assert!(!is_tarmac_asphalt_damage_decal(
+        assert!(is_tarmac_asphalt_damage_decal(
             "WIN32/DECAL/PATCH_TARMAC_01_574.PMA"
         ));
         assert!(is_tarmac_asphalt_damage_decal(
@@ -10786,9 +11719,14 @@ mod tests {
         let neutral = resolve_gravel_pebble_tint([0.631, 0.608, 0.545, 1.0])
             .expect("pebble tint must neutralize & cap");
         let max_c = neutral[0].max(neutral[1]).max(neutral[2]);
+        let neutral_luma = 0.2126 * neutral[0] + 0.7152 * neutral[1] + 0.0722 * neutral[2];
         assert!(
-            max_c <= 0.94 + 1e-5,
-            "pebble effective gain must stay <= 0.94, got {neutral:?}"
+            max_c <= GRAVEL_PEBBLE_MAX_RGB + 1e-5,
+            "pebble effective gain must stay <= {GRAVEL_PEBBLE_MAX_RGB}, got {neutral:?}"
+        );
+        assert!(
+            neutral_luma >= GRAVEL_PEBBLE_MIN_LUMA - 1e-4,
+            "pebble luminance must stay >= {GRAVEL_PEBBLE_MIN_LUMA}, got {neutral_luma}"
         );
         assert!(
             neutral[1] < neutral[0] * 0.90,
@@ -10799,9 +11737,22 @@ mod tests {
             "pebble blue must lift slightly above green for warm dusty limestone: {neutral:?}"
         );
 
+        // Darkened mx_03/mx_05-style pebble tint must floor luminance at >= 0.95 instead of 0.76x.
+        let mx_pebble = resolve_gravel_pebble_tint([0.425, 0.425, 0.425, 1.0])
+            .expect("mx pebble tint floored to >= 0.95 luma");
+        let mx_luma = 0.2126 * mx_pebble[0] + 0.7152 * mx_pebble[1] + 0.0722 * mx_pebble[2];
+        assert!(
+            mx_luma >= GRAVEL_PEBBLE_MIN_LUMA - 1e-4
+                && mx_pebble[1] < mx_pebble[0] * 0.90
+                && mx_pebble[2] > mx_pebble[1],
+            "mx pebble tint must keep chroma match with luma >= 0.95, got {mx_pebble:?} (luma={mx_luma})"
+        );
+
         let olive = resolve_gravel_pebble_tint([0.50, 0.55, 0.35, 1.0]).expect("olive neutralized");
         assert!(
-            olive[1] < olive[0] * 0.90 && olive[2] > olive[1] && olive[0] <= 0.94 + 1e-5,
+            olive[1] < olive[0] * 0.90
+                && olive[2] > olive[1]
+                && olive[0] <= GRAVEL_PEBBLE_MAX_RGB + 1e-5,
             "olive pebble tint must trim green and lift blue relative to green: {olive:?}"
         );
 
@@ -10836,12 +11787,98 @@ mod tests {
             Quat::IDENTITY,
             Vec3::new(0.0, 1.5, 0.0),
         );
-        let clamped = clamp_asphalt_blemish_transform_to_road(overhanging_pebble, &gravel_idx);
+        let clamped = clamp_asphalt_blemish_transform_to_road(
+            overhanging_pebble,
+            &gravel_idx,
+            ASPHALT_DECAL_OVERHANG_TOL_M,
+        );
         let half_y = clamped.y_axis.truncate().length() * 0.5;
         assert!(
             clamped.w_axis.y + half_y <= 3.02,
             "pebble decal must clamp onto gravel road without spilling onto grass, got {}",
             clamped.w_axis.y + half_y
         );
+    }
+
+    #[test]
+    fn tarmac_patch_and_pothole_clamp_strictly_inside_trimmed_section1_tris() {
+        // Trimmed tarmac `Section 1` ribbon (`y in [-2.35, +2.35]`), excluding `65 cm` `s1`
+        // `M_ServiceParkTerrain` shoulders (`[-3.0, -2.35]` and `[+2.35, +3.0]`).
+        let sec1_tris: Vec<WorldTri> = vec![
+            ([-10.0, -2.35, 0.0], [10.0, -2.35, 0.0], [10.0, 2.35, 0.0]),
+            ([-10.0, -2.35, 0.0], [10.0, 2.35, 0.0], [-10.0, 2.35, 0.0]),
+        ];
+        let trimmed_idx = RoadTriSpatialIndex::from_world_tris(&sec1_tris);
+
+        let patch_055 = test_decal_instance(
+            Vec3::new(0.0, 0.5, 0.0),
+            "WIN32/DECAL/ASPHALT_DECAL_ROAD_PATCH3.PMA",
+            "DATA:/DECALS/TARMAC_ROAD_PATCH3_DIFF.PTX",
+        );
+        let patch_045 = test_decal_instance(
+            Vec3::new(0.0, 0.5, 0.0),
+            "WIN32/DECAL/ASPHALT_DECAL_ROAD_PATCH3_05.PMA",
+            "DATA:/DECALS/TARMAC_ROAD_PATCH3_05_DIFF.PTX",
+        );
+        let pothole_668 = test_decal_instance(
+            Vec3::new(0.0, 0.5, 0.0),
+            "WIN32/DECAL/TARMAC_POTHOLE_02_04.PMA",
+            "DATA:/DECALS/TARMAC_POTHOLE_02_DIFF.PTX",
+        );
+        for d in [&patch_055, &patch_045, &pothole_668] {
+            assert!(is_asphalt_surface_blemish_decal(d));
+        }
+        assert!(!is_tarmac_asphalt_damage_decal(
+            "WIN32/DECAL/ASPHALT_DECAL_ROAD_PATCH3.PMA"
+        ));
+
+        // Minor 0.12 m curb overhang stays untouched (tol = 0.18 m), avoiding inward squish on
+        // de_06 / es_09 while larger overhangs still clamp cleanly inside section1_tris.
+        let minor_overhang = Mat4::from_scale_rotation_translation(
+            Vec3::new(3.0, 4.0, 0.4),
+            Quat::IDENTITY,
+            Vec3::new(0.0, 0.47, 0.0),
+        );
+        assert_eq!(
+            clamp_asphalt_blemish_transform_to_road(
+                minor_overhang,
+                &trimmed_idx,
+                TARMAC_SECTION1_DECAL_OVERHANG_TOL_M,
+            ),
+            minor_overhang
+        );
+
+        // Simulate `6.5 m x 6.5 m` rotated pothole centered on `s2` overhanging onto `s1` shoulder,
+        // and a smaller patch overhanging `0.25 m` onto `s1` (> 0.18 m tol).
+        let trimmed_second_pass_tol = (TARMAC_SECTION1_DECAL_OVERHANG_TOL_M * 0.75).min(0.14);
+        for xf in [
+            Mat4::from_scale_rotation_translation(
+                Vec3::new(6.5, 6.5, 0.4),
+                Quat::from_rotation_z(0.65),
+                Vec3::new(0.0, 0.4, 0.0),
+            ),
+            Mat4::from_scale_rotation_translation(
+                Vec3::new(3.0, 4.0, 0.4),
+                Quat::IDENTITY,
+                Vec3::new(0.0, 0.60, 0.0),
+            ),
+        ] {
+            let clamped = clamp_asphalt_blemish_transform_to_road(
+                xf,
+                &trimmed_idx,
+                TARMAC_SECTION1_DECAL_OVERHANG_TOL_M,
+            );
+            let c = clamped.w_axis.truncate();
+            let rx = clamped.x_axis.truncate() * 0.5;
+            let ry = clamped.y_axis.truncate() * 0.5;
+            for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let corner = c + rx * sx + ry * sy;
+                assert!(
+                    corner.y.abs() <= 2.35 + trimmed_second_pass_tol + 0.02,
+                    "trimmed tarmac decal must stay near section1 edge (|y| <= {:.3} m), got {corner:?}",
+                    2.35 + trimmed_second_pass_tol + 0.02
+                );
+            }
+        }
     }
 }

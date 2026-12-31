@@ -2780,6 +2780,7 @@ fn cook_stage_props_if_ir(
         tex_lookup,
         default_matte_orm,
         default_foliage_normal_roughness,
+        default_flat_normal: tm.terrain_pass.surface_textures.flat_normal.as_ref(),
         fallback_mat: (&tm.road_mat_pkg, &tm.road_mat_obj),
         shoulder_conformer: tm.terrain_pass.shoulder_conformer.as_ref(),
         surface_sampler: tm.terrain_pass.surface_sampler.as_ref(),
@@ -2790,6 +2791,7 @@ fn cook_stage_props_if_ir(
             .surface_textures
             .dominant_road_mean_linear_rgb
             .or(tm.terrain_mean_linear_rgb),
+        tarmac_section1_tris: &tm.terrain_pass.tarmac_section1_road_tris,
     })?;
     eprintln!(
         "[rust-exporter] visual props, physics, decals & cloth fences for {}: {} prop meshes ({} static actors, {} BC_PhysicsActor breakables, {} Chaos support slabs, {} clearance-filtered), {} DecalActors, {} cloth fences ({} actors), {} MICs",
@@ -2905,6 +2907,7 @@ struct TerrainDirectPassResult {
     shoulder_conformer: Option<RoadShoulderConformer>,
     section1_road_tris: Vec<WorldTri>,
     gravel_section1_road_tris: Vec<WorldTri>,
+    tarmac_section1_road_tris: Vec<WorldTri>,
     raw_surface_sampler: Option<TerrainSurfaceSampler>,
     surface_sampler: Option<TerrainSurfaceSampler>,
     surface_textures: StageTerrainSurfaceTextures,
@@ -2930,6 +2933,7 @@ impl TerrainDirectPassResult {
             shoulder_conformer: None,
             section1_road_tris: Vec::new(),
             gravel_section1_road_tris: Vec::new(),
+            tarmac_section1_road_tris: Vec::new(),
             raw_surface_sampler: None,
             surface_sampler: None,
             surface_textures: StageTerrainSurfaceTextures::default(),
@@ -3041,6 +3045,7 @@ fn cook_terrain_direct_or_legacy(
             shoulder_conformer: cooked.shoulder_conformer,
             section1_road_tris: cooked.section1_road_tris,
             gravel_section1_road_tris: cooked.gravel_section1_road_tris,
+            tarmac_section1_road_tris: cooked.tarmac_section1_road_tris,
             raw_surface_sampler: cooked.raw_surface_sampler,
             surface_sampler: cooked.surface_sampler,
             surface_textures: cooked.surface_textures,
@@ -5538,6 +5543,15 @@ pub(crate) struct RoadSimpleCookedSlot {
     pub surface_class: crate::road_bake::RoadSurfaceClass,
 }
 
+/// Additional `cast_shadow = false` terrain-shoulder section bound to a tile's secondary
+/// `M_ServiceParkTerrain` material (`MI_<Stage>Terrain_<tx>_<ty>_S<slot>`) when a mixed-luma
+/// tarmac tile carries an incompatible secondary road slot with its own `RoadBlend` layer.
+pub(crate) struct ExtraSection0Shoulder<'a> {
+    pub material_ref: &'a StaticMeshMaterialRef,
+    pub tris: &'a [crate::road_bake::Section1RoadTri],
+    pub vertex_colors: &'a [[[u8; 4]; 3]],
+}
+
 /// Inputs for building a legacy-parity multi-section terrain tile `StaticMesh`
 /// (`[MI_Terrain, MI_RoadSimple, MI_RoadSimple_01, ...]`).
 pub(crate) struct TwoSectionTerrainMeshInput<'a> {
@@ -5559,6 +5573,9 @@ pub(crate) struct TwoSectionTerrainMeshInput<'a> {
     /// Optional per-triangle, per-vertex UE5 BGRA8 `FColor` triples aligned with
     /// `section0_shoulder_tris`.
     pub section0_shoulder_vertex_colors: Option<&'a [[[u8; 4]; 3]]>,
+    /// Optional secondary per-slot `M_ServiceParkTerrain` shoulder sections emitted right after
+    /// primary `s1` and before `Section 1` road ribbons.
+    pub extra_section0_shoulders: &'a [ExtraSection0Shoulder<'a>],
 }
 
 #[derive(Clone, Copy)]
@@ -5723,6 +5740,45 @@ fn append_two_section_base_terrain(
     }
 }
 
+fn append_extra_section0_shoulders(
+    lod_builder: &mut StaticMeshLodBuilder,
+    materials: &mut Vec<StaticMeshMaterialRef>,
+    extras: &[ExtraSection0Shoulder<'_>],
+    origin_cm: [f64; 3],
+    tile_uv_bounds: ([f32; 3], [f32; 3]),
+    has_vc: bool,
+) {
+    for extra in extras {
+        if extra.tris.is_empty() {
+            continue;
+        }
+        let sec_vc = if has_vc {
+            TriVertexColors::PerTri(extra.vertex_colors)
+        } else {
+            TriVertexColors::None
+        };
+        let sec_first_index = lod_builder.current_index_count();
+        append_road_tris_to_lod(
+            lod_builder,
+            extra.tris,
+            origin_cm,
+            tile_uv_bounds,
+            true,
+            1.0,
+            sec_vc,
+        );
+        let mat_idx = materials.len() as i32;
+        lod_builder.add_section(
+            mat_idx,
+            sec_first_index,
+            extra.tris.len() as u32,
+            true,
+            false,
+        );
+        materials.push(extra.material_ref.clone());
+    }
+}
+
 pub(crate) fn build_two_section_terrain_tile_static_mesh(
     input: &TwoSectionTerrainMeshInput<'_>,
 ) -> StaticMeshAsset {
@@ -5764,6 +5820,14 @@ pub(crate) fn build_two_section_terrain_tile_static_mesh(
     }
 
     let mut materials = vec![input.terrain_mat_ref.clone()];
+    append_extra_section0_shoulders(
+        &mut lod_builder,
+        &mut materials,
+        input.extra_section0_shoulders,
+        origin_cm,
+        input.tile_uv_bounds,
+        has_vc,
+    );
     if !input.section1_tris.is_empty() && !input.road_slots.is_empty() {
         let mut tris_by_slot: BTreeMap<usize, Vec<crate::road_bake::Section1RoadTri>> =
             BTreeMap::new();
@@ -8865,6 +8929,7 @@ mod tests {
             section1_tris: &fx.sec1,
             section0_vertex_colors: None,
             section0_shoulder_vertex_colors: None,
+            extra_section0_shoulders: &[],
         });
         assert_eq!(sm.material_imports.len(), 2);
         let lod = &sm.lods[0];
@@ -8961,6 +9026,7 @@ mod tests {
             section1_tris: &[],
             section0_vertex_colors: None,
             section0_shoulder_vertex_colors: None,
+            extra_section0_shoulders: &[],
         });
         assert_eq!(sh_only.material_imports.len(), 1);
         assert_eq!(sh_only.lods[0].sections.len(), 2);
@@ -9043,6 +9109,7 @@ mod tests {
             section1_tris: &sec1,
             section0_vertex_colors: None,
             section0_shoulder_vertex_colors: None,
+            extra_section0_shoulders: &[],
         });
         assert_eq!(sm.material_imports.len(), 3);
         assert_eq!(sm.material_imports[0].asset_name, "MI_Terrain");
@@ -9100,6 +9167,7 @@ mod tests {
             section1_tris: &fx.sec1,
             section0_vertex_colors: Some(&sec0_vc),
             section0_shoulder_vertex_colors: Some(&sh_vc),
+            extra_section0_shoulders: &[],
         });
         let lod = &sm.lods[0];
         assert_eq!(lod.colors.len(), lod.positions.len());
@@ -9203,6 +9271,7 @@ mod tests {
             section1_tris: &sec1,
             section0_vertex_colors: None,
             section0_shoulder_vertex_colors: None,
+            extra_section0_shoulders: &[],
         });
         let lod = &sm.lods[0];
         assert!(lod.sections[0].flags.cast_shadow());

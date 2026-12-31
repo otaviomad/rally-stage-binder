@@ -1112,8 +1112,10 @@ impl RoadBakeScene {
         if self.section0_shoulder_tris.is_empty() {
             return;
         }
-        self.section0_shoulder_tris =
+        let conformed =
             conform_shoulder_tris_to_terrain(&self.section0_shoulder_tris, visual_sampler);
+        self.section0_shoulder_tris =
+            suppress_section0_shoulder_over_section1(conformed, &self.section1_tris);
         self.section0_shoulder_grid = build_section1_grid(&self.section0_shoulder_tris);
     }
 
@@ -3717,12 +3719,12 @@ fn unify_intersection_section1_slots(tagged: &mut [TaggedSection1Tri]) {
     }
 }
 
-fn point_in_tri_xy_within_dz(
+fn tri_surface_z_if_inside(
     pt: [f32; 3],
     tri: &Section1RoadTri,
     max_dz: f32,
     edge_eps: f32,
-) -> bool {
+) -> Option<f32> {
     let [a, b, c] = tri.pos;
     let v0x = b[0] - a[0];
     let v0y = b[1] - a[1];
@@ -3730,7 +3732,7 @@ fn point_in_tri_xy_within_dz(
     let v1y = c[1] - a[1];
     let denom = v0x * v1y - v1x * v0y;
     if denom.abs() < 1e-8 {
-        return false;
+        return None;
     }
     let inv = 1.0 / denom;
     let dx = pt[0] - a[0];
@@ -3738,22 +3740,29 @@ fn point_in_tri_xy_within_dz(
     let u = (dx * v1y - v1x * dy) * inv;
     let v = (v0x * dy - dx * v0y) * inv;
     if u < edge_eps || v < edge_eps || u + v > 1.0 - edge_eps {
-        return false;
+        return None;
     }
     let w = 1.0 - u - v;
     let z = w * a[2] + u * b[2] + v * c[2];
-    (pt[2] - z).abs() <= max_dz
+    ((pt[2] - z).abs() <= max_dz).then_some(z)
 }
 
-fn point_in_tri_xy_within_dz_inset_m(
+fn point_in_tri_xy_within_dz(
+    pt: [f32; 3],
+    tri: &Section1RoadTri,
+    max_dz: f32,
+    edge_eps: f32,
+) -> bool {
+    tri_surface_z_if_inside(pt, tri, max_dz, edge_eps).is_some()
+}
+
+fn tri_surface_z_if_inside_inset_m(
     pt: [f32; 3],
     tri: &Section1RoadTri,
     max_dz: f32,
     inset_m: f32,
-) -> bool {
-    if !point_in_tri_xy_within_dz(pt, tri, max_dz, 1e-4) {
-        return false;
-    }
+) -> Option<f32> {
+    let z = tri_surface_z_if_inside(pt, tri, max_dz, 1e-4)?;
     let [a, b, c] = tri.pos;
     let dist_to_edge = |p0: [f32; 3], p1: [f32; 3]| -> f32 {
         let ex = p1[0] - p0[0];
@@ -3764,7 +3773,19 @@ fn point_in_tri_xy_within_dz_inset_m(
         }
         ((pt[0] - p0[0]) * ey - (pt[1] - p0[1]) * ex).abs() / len
     };
-    dist_to_edge(a, b) >= inset_m && dist_to_edge(b, c) >= inset_m && dist_to_edge(c, a) >= inset_m
+    (dist_to_edge(a, b) >= inset_m
+        && dist_to_edge(b, c) >= inset_m
+        && dist_to_edge(c, a) >= inset_m)
+        .then_some(z)
+}
+
+fn point_in_tri_xy_within_dz_inset_m(
+    pt: [f32; 3],
+    tri: &Section1RoadTri,
+    max_dz: f32,
+    inset_m: f32,
+) -> bool {
+    tri_surface_z_if_inside_inset_m(pt, tri, max_dz, inset_m).is_some()
 }
 
 fn point_in_tri_xy_coplanar(pt: [f32; 3], tri: &Section1RoadTri) -> bool {
@@ -4591,9 +4612,10 @@ const fn kept_section1_slot(
     planar_slot: Option<u16>,
     mat_slot: u16,
 ) -> u16 {
-    if !is_kept {
-        0
-    } else if degenerate && let Some(ps) = planar_slot {
+    if is_kept
+        && degenerate
+        && let Some(ps) = planar_slot
+    {
         ps
     } else {
         mat_slot
@@ -5341,6 +5363,74 @@ fn drape_masked_section1_vertex(
     } else {
         tri.nrm[k] = orig_nrm;
     }
+}
+
+const SHOULDER_OVER_SEC1_INSET_M: f32 = 0.02;
+const SHOULDER_OVER_SEC1_RECESS_M: f32 = 0.010;
+
+fn sample_sec1_min_z_if_inside(
+    pt: [f32; 3],
+    section1_tris: &[Section1RoadTri],
+    sec1_grid: &HashMap<(i32, i32), Vec<u32>>,
+    edge_eps: f32,
+    inset_m: f32,
+) -> Option<f32> {
+    let cell = (
+        (pt[0] / ROAD_GRID_CELL_M).floor() as i32,
+        (pt[1] / ROAD_GRID_CELL_M).floor() as i32,
+    );
+    let list = sec1_grid.get(&cell)?;
+    let mut best_z: Option<f32> = None;
+    for &ti in list {
+        let tri = &section1_tris[ti as usize];
+        let hit = if inset_m > 0.0 {
+            tri_surface_z_if_inside_inset_m(pt, tri, MIXED_JUNCTION_MAX_DZ_M, inset_m)
+        } else {
+            tri_surface_z_if_inside(pt, tri, MIXED_JUNCTION_MAX_DZ_M, edge_eps)
+        };
+        if let Some(z) = hit {
+            best_z = Some(best_z.map_or(z, |cur| cur.min(z)));
+        }
+    }
+    best_z
+}
+
+/// Prevent intersecting branch `section0_shoulder_tris` (`s1`, e.g. `de_09` `RoadSimple_05`) from
+/// poking above any `Section 1` road ribbon (`s2`) while leaving adjacent non-overlapping shoulders
+/// (touching `Section 1` only along the shared `c1`/`c7` boundary) and overpasses (`|dz| > 0.45 m`)
+/// completely untouched.
+fn suppress_section0_shoulder_over_section1(
+    shoulder_tris: Vec<Section1RoadTri>,
+    section1_tris: &[Section1RoadTri],
+) -> Vec<Section1RoadTri> {
+    if shoulder_tris.is_empty() || section1_tris.is_empty() {
+        return shoulder_tris;
+    }
+    let sec1_grid = build_section1_grid(section1_tris);
+    let mut out = Vec::with_capacity(shoulder_tris.len());
+    for mut tri in shoulder_tris {
+        let centroid = [
+            (tri.pos[0][0] + tri.pos[1][0] + tri.pos[2][0]) / 3.0,
+            (tri.pos[0][1] + tri.pos[1][1] + tri.pos[2][1]) / 3.0,
+            (tri.pos[0][2] + tri.pos[1][2] + tri.pos[2][2]) / 3.0,
+        ];
+        if sample_sec1_min_z_if_inside(centroid, section1_tris, &sec1_grid, 1e-3, 0.0).is_some() {
+            continue;
+        }
+        for pos in &mut tri.pos {
+            if let Some(z_sec1) = sample_sec1_min_z_if_inside(
+                *pos,
+                section1_tris,
+                &sec1_grid,
+                1e-4,
+                SHOULDER_OVER_SEC1_INSET_M,
+            ) {
+                pos[2] = pos[2].min(z_sec1 - SHOULDER_OVER_SEC1_RECESS_M);
+            }
+        }
+        out.push(tri);
+    }
+    out
 }
 
 /// Drop `section0_shoulder` triangles whose centroid lies within
@@ -11156,5 +11246,72 @@ mod tests {
             RoadSurfaceClass::Tarmac,
         );
         assert_eq!(tarmac_only.len(), shoulders.len());
+    }
+
+    #[test]
+    fn overlapping_branch_shoulder_is_suppressed_beneath_other_section1_tri() {
+        let mk = |pos: [[f32; 3]; 3], outer_weight: [f32; 3], material_slot: u16| Section1RoadTri {
+            pos,
+            nrm: [[0.0, 0.0, 1.0]; 3],
+            uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            outer_weight,
+            edge_u: [0.0; 3],
+            material_slot,
+        };
+        let sec1 = vec![mk(
+            [[0.0, 0.0, 10.0], [4.0, 0.0, 10.0], [0.0, 4.0, 10.0]],
+            [0.0; 3],
+            0,
+        )];
+        let shoulders = vec![
+            // Intersecting branch shoulder with centroid strictly inside `sec1` -> dropped.
+            mk(
+                [[0.5, 0.5, 10.005], [1.5, 0.5, 10.005], [0.5, 1.5, 10.005]],
+                [0.0, 1.0, 1.0],
+                1,
+            ),
+            // Intersecting branch shoulder with one outer tip poking +5 mm inside `sec1` -> tip
+            // clamped to `z_sec1 - 0.010 m`, outside vertices untouched.
+            mk(
+                [
+                    [-1.0, 0.5, 10.005],
+                    [-0.5, -0.5, 10.005],
+                    [0.5, 0.5, 10.005],
+                ],
+                [0.0, 0.0, 1.0],
+                1,
+            ),
+            // Normal adjacent shoulder touching `sec1` only along `y = 0` boundary -> untouched.
+            mk(
+                [[0.0, 0.0, 10.0], [4.0, 0.0, 10.0], [2.0, -2.0, 9.95]],
+                [0.0, 0.0, 1.0],
+                0,
+            ),
+            // Overpass shoulder above `sec1` (|dz| = 0.80 > 0.45 m) -> untouched.
+            mk(
+                [[0.5, 0.5, 10.80], [1.5, 0.5, 10.80], [0.5, 1.5, 10.80]],
+                [0.0, 1.0, 1.0],
+                1,
+            ),
+        ];
+        let out = suppress_section0_shoulder_over_section1(shoulders, &sec1);
+        assert_eq!(out.len(), 3);
+        // Tip vertex inside `sec1` recessed below `z_sec1` by 10 mm; outside vertices preserved.
+        assert!((out[0].pos[0][2] - 10.005).abs() < 1e-5);
+        assert!((out[0].pos[1][2] - 10.005).abs() < 1e-5);
+        assert!((out[0].pos[2][2] - 9.990).abs() < 1e-5);
+        // Adjacent boundary-sharing shoulder untouched.
+        assert!((out[1].pos[0][2] - 10.0).abs() < 1e-5);
+        assert!((out[1].pos[2][2] - 9.95).abs() < 1e-5);
+        // Overpass shoulder untouched.
+        assert!((out[2].pos[0][2] - 10.80).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dropped_section0_shoulder_preserves_source_road_material_slot() {
+        assert_eq!(kept_section1_slot(false, false, Some(6), 5), 5);
+        assert_eq!(kept_section1_slot(false, true, Some(6), 5), 5);
+        assert_eq!(kept_section1_slot(true, true, Some(6), 5), 6);
+        assert_eq!(kept_section1_slot(true, false, Some(6), 5), 5);
     }
 }

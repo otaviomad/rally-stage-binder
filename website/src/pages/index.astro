@@ -7,12 +7,6 @@ import '../styles/site.css';
 
 const repo = 'otaviomad/rally-stage-binder';
 const github = `https://github.com/${repo}`;
-const features = [
-  { icon: 'road', title: 'Road edges', text: 'Look where the tarmac meets the grass. Binder shapes the verge to fit the road and matches up the surfaces where two roads meet.' },
-  { icon: 'flag', title: 'A clear run to the start', text: 'Binder checks the run-up and the route for parked cars and crowd barriers in your way. If it removes one, the collision goes with it.' },
-  { icon: 'swap', title: 'Run it backwards', text: 'If a stage has a reverse route, you get both directions by default. Each has its own start, finish and run-up. You can pick just one in the queue.' },
-  { icon: 'layers', title: 'One stage at a time', text: 'Sando’s original tool put your picks in one pack. Binder gives each stage its own files. Add another rally without rebuilding the ones you already drive.' },
-] as const;
 ---
 <!doctype html>
 <html lang="en">
@@ -20,7 +14,7 @@ const features = [
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Rally Stage Binder | WRC Generations to Assetto Corsa Rally</title>
-    <meta name="description" content="Convert stages from your own copy of WRC Generations for offline driving in Assetto Corsa Rally. Compare the roads and get the Windows tool." />
+    <meta name="description" content="Convert stages from your own copy of WRC Generations to Assetto Corsa Rally on Windows. Native packages, all biomes, and pixel-locked comparisons." />
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#181a1c" />
     <script is:inline>
@@ -57,28 +51,40 @@ const features = [
       <Comparison />
       <section id="features" class="band">
         <div class="wrap">
-          <h2><Icon name="spanner" />What’s different?</h2>
+          <h2><Icon name="spanner" />How it’s built</h2>
           <div class="feature-list">
-            {features.map(({icon,title,text}) => (
-              <article>
-                <Icon name={icon} />
-                <h3>{title}</h3>
-                <p>{text}</p>
-              </article>
-            ))}
+            <article>
+              <Icon name="bolt" />
+              <h3>Fast and small</h3>
+              <p>Written in native code and runs in parallel across your CPU cores. A stage converts in a minute or two without leaving gigabytes of temp files behind.</p>
+            </article>
+            <article>
+              <Icon name="road" />
+              <h3>Looks good, mostly</h3>
+              <p>Road edges blend into dirt and grass, water and frozen lakes show up, and trees and roadside foliage fit the stage. It’s still an automatic conversion, so there may be some problems. Feel free to <a href={`${github}/issues`}>open an issue on our GitHub repo</a>!</p>
+            </article>
+            <article>
+              <Icon name="layers" />
+              <h3>Built like a native stage</h3>
+              <p>Every stage exports as its own package, split into tiles and streamed cells so the game loads it cleanly like an official ACR map. Lighting, physics, crowds, marshals, and replay cameras all run on ACR’s own systems.</p>
+            </article>
+            <article>
+              <Icon name="globe" />
+              <h3>All biomes</h3>
+              <p>Tarmac, gravel, snow, dirt, forest, alpine. Every WRC Generations country works, with reverse routes included when the stage has one.</p>
+            </article>
           </div>
         </div>
       </section>
       <section class="wrap setup" id="setup">
         <div>
           <h2><Icon name="start" />First run</h2>
-          <p>You’ll need Windows x64 and your own Steam copies of both games. Binder converts the stages on your PC. There are no game files in the ZIP.</p>
+          <p>Needs Windows x64 and your own Steam copies of both games. No game files are included.</p>
           <ol>
-            <li>Extract the ZIP and open <strong>Start.cmd</strong>. If Binder can’t find a game, point it to the folder in Settings.</li>
-            <li>Pick a stage and hit <strong>Convert</strong>, or use the plus buttons to queue a few. Check the directions before you export.</li>
-            <li>Close Assetto Corsa Rally for installation. Next time you open it, pick your stage from the menu and drive offline.</li>
+            <li>Extract the ZIP and open <strong>Rally Stage Binder</strong>. If it doesn’t find a game folder, point to it in Settings.</li>
+            <li>Pick a stage or queue a few, choose the direction, and hit <strong>Convert</strong>.</li>
+            <li>Keep Assetto Corsa Rally closed while it installs. Next time you launch, your stages are in the menu for offline driving.</li>
           </ol>
-          <p class="tip">Just testing a build? Untick installation in the export window. Your game stays as it is.</p>
         </div>
         <figure>
           <img width="1200" height="750" loading="lazy" src="./shots/app.webp" alt="Rally Stage Binder with two Spanish stages in the queue and both directions selected" />
@@ -90,7 +96,7 @@ const features = [
       <div class="wrap">
         <img src="./binder.svg" width="48" height="48" alt="" />
         <div>
-          <p>Credit to Sando for the original Rally Stage Export Tool and to Albert Palahi for Stage Studio. Binder builds on their work.</p>
+          <p>Credit to Sando for the original Rally Stage Export Tool and Albert Palahi for Stage Studio. Binder builds on their work.</p>
           <p>Unofficial community project. Not affiliated with KT Racing, Kunos Simulazioni or the WRC.</p>
         </div>
         <a href="#top">Back to top <Icon name="up" /></a>

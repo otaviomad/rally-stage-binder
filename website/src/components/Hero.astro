@@ -3,9 +3,11 @@ import Icon from './Icon.astro';
 interface Props { repo: string }
 const { repo } = Astro.props;
 const photos = [
-  { id: 'mexico', stage: 'Media Luna', code: 'MEX', country: 'Mexico', alt: 'A white rally car taking a gravel bend between the cliffs in Mexico' },
-  { id: 'japan', stage: 'Okazaki', code: 'JPN', country: 'Japan', alt: 'A rally car on a narrow village road beside a stone wall in Japan' },
-  { id: 'germany', stage: 'Arena Panzerplatte', code: 'DEU', country: 'Germany', alt: 'A rally car passing the spectator tents at Arena Panzerplatte' },
+  { id: 'portugal', stage: 'Arganil', code: 'PRT', country: 'Portugal', pos: '60% 48%', alt: 'Sweeping golden gravel ridge climbing past granite outcrops toward wind turbines in Portugal' },
+  { id: 'france', stage: 'Pietrosella', code: 'FRA', country: 'France', pos: '38% 50%', alt: 'Coastal Corsican tarmac hairpin and stone walls overlooking a Mediterranean bay' },
+  { id: 'argentina', stage: 'Cuchilla Nevada', code: 'ARG', country: 'Argentina', pos: '58% 45%', alt: 'Wide gravel bend winding beneath towering sunlit Andean granite monoliths in Argentina' },
+  { id: 'italy', stage: 'Ronde', code: 'ITA', country: 'Italy', pos: '42% 48%', alt: 'Golden-hour autumn mountain tarmac overlooking a perched Italian hilltop village' },
+  { id: 'spain', stage: 'Riudecanyes', code: 'ESP', country: 'Spain', pos: '35% 50%', alt: 'Sunlit Catalan limestone cliff beside a sweeping mountain asphalt road in Spain' },
 ];
 ---
 <section class="hero" aria-label="Rally Stage Binder">
@@ -18,20 +20,20 @@ const photos = [
     <div class="intro">
       <div class="plate" aria-hidden="true">WRCG <Icon name="right" /> ACR</div>
       <h1>Rally Stage<br/>Binder<span class="livery" aria-hidden="true"></span></h1>
-      <p>Drive your favourite <strong>WRC Generations</strong> stages in <strong>Assetto Corsa Rally</strong>.</p>
+      <p>Convert stages from your copy of <strong>WRC Generations</strong> to <strong>Assetto Corsa Rally</strong>.</p>
       <div class="download-block">
         <a id="download" href={`https://github.com/${repo}/releases`} data-repo={repo} aria-describedby="availability">
           <Icon name="download" /> Download for Windows
         </a>
-        <small id="availability" aria-live="polite">Windows x64 &nbsp;/&nbsp; GitHub releases</small>
+        <small id="availability" aria-live="polite">Windows x64 &nbsp;/&nbsp; 1–2 min per stage &nbsp;/&nbsp; Offline</small>
       </div>
     </div>
   </div>
   <div class="slideshow" role="group" aria-label="Converted stages in Assetto Corsa Rally">
     <div class="photos" aria-live="polite">
-      {photos.map(({id, stage, code, country, alt}, i) => (
+      {photos.map(({id, stage, code, country, pos, alt}, i) => (
         <figure hidden={i !== 0}>
-          <img width="1652" height="931" src={`./shots/${id}.webp`} fetchpriority={i === 0 ? 'high' : 'low'} alt={alt} />
+          <img width="1920" height="1080" src={`./shots/hero-${id}.webp`} style={`object-position:${pos}`} fetchpriority={i === 0 ? 'high' : 'low'} alt={alt} />
           <figcaption><span class={`flag ${id}`} aria-label={country}></span>{code}<span class="location">{stage}</span></figcaption>
         </figure>
       ))}
@@ -83,7 +85,7 @@ const photos = [
     }
   }).catch(() => {
     // The releases page remains usable if the API is offline or rate-limited.
-    status.textContent = 'Windows x64  /  See releases on GitHub';
+    status.textContent = 'Windows x64  /  1–2 min per stage  /  Offline';
   });
   link.addEventListener('click', async event => {
     if (event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -117,9 +119,11 @@ const photos = [
   figcaption { right:calc(var(--edge) + 88px); color:var(--paper); background:var(--ink); padding:0 14px; gap:10px; text-transform:uppercase; font:14px var(--mono) }
   .location { padding-left:12px; border-left:1px solid #777; font:18px/1 var(--display); letter-spacing:.025em }
   .flag { width:23px; height:15px; display:inline-block }
-  .mexico { background:radial-gradient(circle,#9c7537 1.5px,transparent 2px),linear-gradient(90deg,#159862 33.3%,white 33.3% 66.6%,#da3930 66.6%) }
-  .japan { background:radial-gradient(circle,#c43126 4px,white 4.5px) }
-  .germany { background:linear-gradient(black 33.3%,#de3629 33.3% 66.6%,#f4bd18 66.6%) }
+  .portugal { background:radial-gradient(circle at 40% 50%,#f4bd18 3px,transparent 3.4px),linear-gradient(90deg,#046a38 40%,#da291c 40%) }
+  .france { background:linear-gradient(90deg,#0055a4 33.3%,white 33.3% 66.6%,#da3930 66.6%) }
+  .argentina { background:radial-gradient(circle,#f4bd18 2px,transparent 2.4px),linear-gradient(#74acdf 33.3%,white 33.3% 66.6%,#74acdf 66.6%) }
+  .italy { background:linear-gradient(90deg,#009246 33.3%,white 33.3% 66.6%,#ce2b37 66.6%) }
+  .spain { background:radial-gradient(circle at 32% 50%,#a82a1e 1.8px,transparent 2.2px),linear-gradient(#c60b1e 25%,#ffc400 25% 75%,#c60b1e 75%) }
   .arrows { right:var(--edge); gap:4px }
   .arrows button { background:var(--ink); color:var(--paper); width:40px; height:40px }
   .arrows button:hover { color:var(--ink); background:var(--yellow) }
@@ -128,7 +132,6 @@ const photos = [
   #release-info button { position:absolute; top:15px; right:15px; padding:5px }
   #release-info::backdrop { background:#111315ba }
   @media(min-width:1900px) {
-    figure img { object-position:45% 59% }
     .arrows { right:var(--gutter) }
     figcaption { right:calc(var(--gutter) + 88px) }
   }

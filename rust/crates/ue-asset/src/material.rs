@@ -466,9 +466,10 @@ pub struct TextureCloneRequest {
     /// Optional `Simple_Normal_Texture_Global` override `(package_path, object_name)` on donors
     /// that expose it (e.g. `MI_MonBolStoneWallB`). When `None`, the donor's binding is preserved.
     pub global_normal_texture: Option<(String, String)>,
-    /// Optional `Specular` scalar override on `M_Simple` donors. Patches in-place when present
-    /// (e.g. `MI_WalesGravelScatter`) or inserts a new `FScalarParameterValue` entry when absent
-    /// (e.g. `MI_ItaLivPoles`, `MI_MonBolStoneWallB`).
+    /// Optional `Specular` scalar override on `M_Simple` and `M_MasterDecals` donors. Patches
+    /// in-place when present (e.g. `MI_WalesGravelScatter`) or inserts a new
+    /// `FScalarParameterValue` entry when absent (e.g. `MI_ItaLivPoles`, `MI_MonBolStoneWallB`,
+    /// `MI_SaverneMeshDecals0203Drainage1`).
     pub specular: Option<f32>,
     /// Optional decal `RoughnessMin` override (default `0.0` on `M_MasterDecals` donors).
     pub decal_roughness_min: Option<f32>,
@@ -643,7 +644,7 @@ impl MaterialInstanceCloner {
                 }
             }
             if is_decal_master {
-                apply_decal_master_overrides(&mut spec, &params, req);
+                apply_decal_master_overrides(&mut spec, &params, &self.header, &self.raw_uexp, req);
             }
         }
         if matches!(
@@ -662,7 +663,9 @@ impl MaterialInstanceCloner {
             ) {
                 spec.scalar_overrides
                     .insert("Specular".to_string(), specular);
-            } else if self.parent_material().is_some_and(|(_, p)| p == "M_Simple") {
+            } else if is_decal_master
+                || self.parent_material().is_some_and(|(_, p)| p == "M_Simple")
+            {
                 spec.scalar_inserts.insert("Specular".to_string(), specular);
             }
         }
@@ -1736,6 +1739,8 @@ fn apply_gravel_master_overrides(
 fn apply_decal_master_overrides(
     spec: &mut MaterialCloneSpec,
     params: &BTreeMap<String, MaterialParamValue>,
+    header: &UAssetHeader,
+    uexp: &[u8],
     req: &TextureCloneRequest,
 ) {
     if matches!(
@@ -1745,19 +1750,17 @@ fn apply_decal_master_overrides(
         spec.vector_overrides
             .insert("AlbedoControls".to_string(), [1.0, 1.0, 1.0, 0.0]);
     }
+    let has_scalar = |name: &str| {
+        matches!(params.get(name), Some(MaterialParamValue::Scalar { .. }))
+            || find_zero_masked_scalar(header, uexp, name).is_some()
+    };
     let r_min = req.decal_roughness_min.unwrap_or(0.0);
     let r_max = req.decal_roughness_max.unwrap_or(1.0);
-    if matches!(
-        params.get("RoughnessMin"),
-        Some(MaterialParamValue::Scalar { .. })
-    ) {
+    if has_scalar("RoughnessMin") {
         spec.scalar_overrides
             .insert("RoughnessMin".to_string(), r_min);
     }
-    if matches!(
-        params.get("RoughnessMax"),
-        Some(MaterialParamValue::Scalar { .. })
-    ) {
+    if has_scalar("RoughnessMax") {
         spec.scalar_overrides
             .insert("RoughnessMax".to_string(), r_max);
     }
@@ -2228,9 +2231,12 @@ fn apply_scalar_and_vector_overrides(
     spec: &MaterialCloneSpec,
     donor_folder: &str,
 ) -> Result<()> {
+    let mut deferred_zero_scalars = Vec::new();
     for (param_name, &new_val) in &spec.scalar_overrides {
         if let Some(MaterialParamValue::Scalar { offset, .. }) = params.get(param_name) {
             LittleEndian::write_u32(&mut uexp[*offset..*offset + 4], new_val.to_bits());
+        } else if find_zero_masked_scalar(header, uexp, param_name).is_some() {
+            deferred_zero_scalars.push((param_name.as_str(), new_val));
         } else {
             bail!("Scalar parameter '{param_name}' not found in donor '{donor_folder}'");
         }
@@ -2247,9 +2253,41 @@ fn apply_scalar_and_vector_overrides(
             bail!("Vector parameter '{param_name}' not found in donor '{donor_folder}'");
         }
     }
+    for (param_name, new_val) in deferred_zero_scalars {
+        if new_val != 0.0 {
+            unmask_zero_scalar_parameter(header, uexp, param_name, new_val, donor_folder)?;
+        }
+    }
     if !spec.scalar_inserts.is_empty() {
         insert_scalar_parameters(header, uexp, &spec.scalar_inserts, donor_folder)?;
     }
+    Ok(())
+}
+
+/// Materialize a UE 5.6 unversioned zero-masked scalar parameter (`80 07 <mask>` with bit `0x02`
+/// set and omitted `0.0f32` bytes) so non-zero overrides such as `RoughnessMin = 0.90` serialize
+/// in-place without duplicating the entry or losing its original `ExpressionGUID`.
+fn unmask_zero_scalar_parameter(
+    header: &mut UAssetHeader,
+    uexp: &mut Vec<u8>,
+    param_name: &str,
+    new_val: f32,
+    donor_folder: &str,
+) -> Result<()> {
+    let hit = find_zero_masked_scalar(header, uexp, param_name).with_context(|| {
+        format!("Zero-masked scalar parameter '{param_name}' vanished in donor '{donor_folder}'")
+    })?;
+    let val_bytes = new_val.to_bits().to_le_bytes();
+    uexp.splice(hit.val_pos..hit.val_pos, val_bytes);
+    let new_mask = hit.mask & !0x02;
+    let delta = if new_mask == 0 {
+        uexp.splice(hit.hdr_pos..hit.hdr_pos + 3, [0x00, 0x07]);
+        3i64
+    } else {
+        uexp[hit.hdr_pos + 2] = new_mask;
+        4i64
+    };
+    header.exports[0].serial_size += delta;
     Ok(())
 }
 
@@ -2307,16 +2345,34 @@ fn is_texture_import(header: &UAssetHeader, import_index: i32) -> bool {
     )
 }
 
+struct ZeroMaskedScalarHit {
+    hdr_pos: usize,
+    val_pos: usize,
+    mask: u8,
+}
+
+fn find_zero_masked_scalar(
+    header: &UAssetHeader,
+    uexp: &[u8],
+    target: &str,
+) -> Option<ZeroMaskedScalarHit> {
+    let (_, start) = find_scalar_parameter_array(header, uexp)?;
+    let count = LittleEndian::read_u32(&uexp[start - 4..start]);
+    walk_scalar_parameter_array(header, uexp, start, count, Some(target)).and_then(|(_, hit)| hit)
+}
+
 fn walk_scalar_parameter_array(
     header: &UAssetHeader,
     uexp: &[u8],
     start: usize,
     count: u32,
     target: Option<&str>,
-) -> Option<bool> {
+) -> Option<(bool, Option<ZeroMaskedScalarHit>)> {
     let mut p = start;
     let mut found = false;
+    let mut zero_hit = None;
     for _ in 0..count {
+        let hdr_pos = p;
         let (mask, hdr_len) = if p + 4 <= uexp.len() && uexp[p] == 0x00 && uexp[p + 1] == 0x07 {
             (0u8, 2usize)
         } else if p + 5 <= uexp.len()
@@ -2340,7 +2396,8 @@ fn walk_scalar_parameter_array(
             return None;
         }
         let name = header.name_at(name_idx)?;
-        if target == Some(name) {
+        let is_target = target == Some(name);
+        if is_target {
             found = true;
         }
         p += 15;
@@ -2353,6 +2410,12 @@ fn walk_scalar_parameter_array(
                 return None;
             }
             p += 4;
+        } else if is_target && hdr_len == 3 {
+            zero_hit = Some(ZeroMaskedScalarHit {
+                hdr_pos,
+                val_pos: p,
+                mask,
+            });
         }
         if (mask & 0x04) == 0 {
             if p + 16 > uexp.len() {
@@ -2361,7 +2424,7 @@ fn walk_scalar_parameter_array(
             p += 16;
         }
     }
-    Some(found)
+    Some((found, zero_hit))
 }
 
 fn find_scalar_parameter_array(header: &UAssetHeader, uexp: &[u8]) -> Option<(usize, usize)> {
@@ -2388,7 +2451,7 @@ fn scalar_array_contains_name(
     count: u32,
     target: &str,
 ) -> bool {
-    walk_scalar_parameter_array(header, uexp, start, count, Some(target)).unwrap_or(false)
+    walk_scalar_parameter_array(header, uexp, start, count, Some(target)).is_some_and(|(f, _)| f)
 }
 
 /// Insert `name` inside the `NamesReferencedFromExportDataCount` prefix, shifting header `FName`
@@ -3810,6 +3873,54 @@ mod tests {
                 lp.get(slot)
             );
         }
+    }
+
+    #[test]
+    fn m_master_decals_specular_and_roughness_overrides_roundtrip() {
+        let root = workspace_root();
+        let decal_donor = root.join(
+            "work/acr/native-material-resources/051ebfc90e5830f13a9de15d7ec7e0ab5dedfc9b337366596e3daf5ef73ce26c/legacy/acr/Content/Environments/AlsaceS4Saverne/DecalMaterialInstances/MI_SaverneMeshDecals0203Drainage1.uasset",
+        );
+        if !decal_donor.is_file() {
+            return;
+        }
+        let cloner = MaterialInstanceCloner::open_donor(&decal_donor).unwrap();
+        assert!(!cloner.inspect_parameters().contains_key("Specular"));
+        let req = TextureCloneRequest {
+            target_package_path: "/Game/Test/MI_DryDecal".into(),
+            target_object_name: "MI_DryDecal".into(),
+            diffuse: Some(("/Game/Test/T_Decal_B".into(), "T_Decal_B".into())),
+            normal: Some(("/Game/Test/T_FlatNormal".into(), "T_FlatNormal".into())),
+            orm: Some(("/Game/Test/T_MatteL".into(), "T_MatteL".into())),
+            specular: Some(0.08),
+            decal_roughness_min: Some(0.90),
+            decal_roughness_max: Some(1.25),
+            ..Default::default()
+        };
+        let (ua, ue) = cloner.clone_for_textures(&req).unwrap();
+        let rt = MaterialInstanceCloner::from_donor_bytes(&ua, ue).unwrap();
+        assert!(rt.header.find_name("Specular").is_some());
+        let p = rt.inspect_parameters();
+        assert!(matches!(
+            p.get("Specular"),
+            Some(MaterialParamValue::Scalar { value, .. }) if (*value - 0.08).abs() < 1e-4
+        ));
+        assert!(matches!(
+            p.get("RoughnessMin"),
+            Some(MaterialParamValue::Scalar { value, .. }) if (*value - 0.90).abs() < 1e-4
+        ));
+        assert!(matches!(
+            p.get("RoughnessMax"),
+            Some(MaterialParamValue::Scalar { value, .. }) if (*value - 1.25).abs() < 1e-4
+        ));
+        assert!(matches!(
+            p.get("Normal"),
+            Some(MaterialParamValue::Texture { object_name, .. }) if object_name == "T_FlatNormal"
+        ));
+        assert!(matches!(
+            p.get("ORM"),
+            Some(MaterialParamValue::Texture { object_name, .. }) if object_name == "T_MatteL"
+        ));
     }
 
     #[test]
