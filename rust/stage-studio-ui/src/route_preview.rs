@@ -41,6 +41,10 @@ impl StageRoutePreview {
         Self::illustrative(&cfg.slug, length_from_notes(cfg))
     }
 
+    pub(crate) fn length_km(&self) -> Option<f64> {
+        self.length_km
+    }
+
     pub(crate) fn distance_label(&self) -> String {
         self.length_km
             .map_or_else(|| "Length unknown".into(), |km| format!("{km:.2} km"))

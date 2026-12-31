@@ -543,6 +543,14 @@ pub struct ExtractedTerrain {
     pub vegetation_ground: Vec<PwsVegetationInstance>,
 }
 
+/// Controls whether [`ExtractedTerrain::bake_tile_normal_and_orm_rgba_with_mode`] allocates and
+/// evaluates per-pixel micro-AO/roughness (`ORM`) alongside tangent-space normals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrmBakeMode {
+    Emit,
+    Skip,
+}
+
 impl ExtractedTerrain {
     /// Bilinearly sample the 2 m occlusion heightfield at WRCG `(x_m, y_m)`.
     #[must_use]
@@ -673,6 +681,28 @@ impl ExtractedTerrain {
         layers: &[PlmTerrainLayer],
         detail_repeat_m: f32,
     ) -> (Vec<u8>, Vec<u8>) {
+        self.bake_tile_normal_and_orm_rgba_with_mode(
+            bounds_m,
+            dim,
+            layer_normals,
+            layers,
+            detail_repeat_m,
+            OrmBakeMode::Emit,
+        )
+    }
+
+    /// Variant of [`Self::bake_tile_normal_and_orm_rgba`] allowing callers that discard `_orm_rgba`
+    /// (far tiles and `M_ServiceParkTerrain` tiles) to skip allocation and per-pixel ORM math.
+    #[must_use]
+    pub fn bake_tile_normal_and_orm_rgba_with_mode(
+        &self,
+        bounds_m: [f32; 3],
+        dim: u32,
+        layer_normals: &BTreeMap<u8, DecodedTerrainLayerTexture>,
+        layers: &[PlmTerrainLayer],
+        detail_repeat_m: f32,
+        orm_mode: OrmBakeMode,
+    ) -> (Vec<u8>, Vec<u8>) {
         let dim_usize = dim.max(1) as usize;
         let [min_x_m, min_y_m, size_m] = bounds_m;
         let repeat_m = if detail_repeat_m.is_finite() && detail_repeat_m > 0.25 {
@@ -680,16 +710,23 @@ impl ExtractedTerrain {
         } else {
             8.0
         };
+        let emit_orm = orm_mode == OrmBakeMode::Emit;
 
         let mut roughness_by_layer = [0.92f32; 128];
-        for layer in layers {
-            let idx = (layer.index & 0x7F) as usize;
-            roughness_by_layer[idx] = layer.roughness.clamp(0.50, 0.99);
+        if emit_orm {
+            for layer in layers {
+                let idx = (layer.index & 0x7F) as usize;
+                roughness_by_layer[idx] = layer.roughness.clamp(0.50, 0.99);
+            }
         }
 
         let splat_field = SplatField::build(&self.splat_tiles, bounds_m);
         let mut normal_rgba = vec![255u8; dim_usize * dim_usize * 4];
-        let mut orm_rgba = vec![255u8; dim_usize * dim_usize * 4];
+        let mut orm_rgba = if emit_orm {
+            vec![255u8; dim_usize * dim_usize * 4]
+        } else {
+            Vec::new()
+        };
         let inv_dim = 1.0 / dim_usize as f32;
         let px_per_m = dim_usize as f32 / size_m.max(1e-3);
 
@@ -712,19 +749,19 @@ impl ExtractedTerrain {
                                 px_per_m,
                             },
                         );
-                        let base_rough = taps.iter().fold(0.0f32, |acc, t| {
-                            let r0 = roughness_by_layer[t.l0 as usize];
-                            let r1 = roughness_by_layer[t.l1 as usize];
-                            acc + t.corner_w * (r0 * t.w0 + r1 * (1.0 - t.w0))
-                        });
+                        let base_rough = if emit_orm {
+                            taps.iter().fold(0.0f32, |acc, t| {
+                                let r0 = roughness_by_layer[t.l0 as usize];
+                                let r1 = roughness_by_layer[t.l1 as usize];
+                                acc + t.corner_w * (r0 * t.w0 + r1 * (1.0 - t.w0))
+                            })
+                        } else {
+                            0.92
+                        };
                         (nx, ny, nz, base_rough)
                     } else {
                         (0.0, 0.0, 1.0, 0.92)
                     };
-                // Subtle micro-AO & roughness modulation from normal steepness (1.0 - nz).
-                let micro_relief = (1.0 - nz).clamp(0.0, 0.35);
-                let ao = (0.94 - micro_relief * 0.65).clamp(0.65, 1.0);
-                let rough = (base_rough - micro_relief * 0.12).clamp(0.45, 0.99);
 
                 let base = (py * dim_usize + px) * 4;
                 normal_rgba[base] = ((nx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -732,10 +769,16 @@ impl ExtractedTerrain {
                 normal_rgba[base + 2] = ((nz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
                 normal_rgba[base + 3] = 255;
 
-                orm_rgba[base] = (ao * 255.0).round() as u8;
-                orm_rgba[base + 1] = (rough * 255.0).round() as u8;
-                orm_rgba[base + 2] = 0; // Terrain is dielectric (metallic = 0)
-                orm_rgba[base + 3] = 255;
+                if emit_orm {
+                    // Subtle micro-AO & roughness modulation from normal steepness (1.0 - nz).
+                    let micro_relief = (1.0 - nz).clamp(0.0, 0.35);
+                    let ao = (0.94 - micro_relief * 0.65).clamp(0.65, 1.0);
+                    let rough = (base_rough - micro_relief * 0.12).clamp(0.45, 0.99);
+                    orm_rgba[base] = (ao * 255.0).round() as u8;
+                    orm_rgba[base + 1] = (rough * 255.0).round() as u8;
+                    orm_rgba[base + 2] = 0; // Terrain is dielectric (metallic = 0)
+                    orm_rgba[base + 3] = 255;
+                }
             }
         }
         (normal_rgba, orm_rgba)

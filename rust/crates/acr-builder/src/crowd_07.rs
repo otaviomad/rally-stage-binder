@@ -586,6 +586,32 @@ pub fn is_building_prop_token(name: &str, psi_path: &str) -> bool {
     has_building
 }
 
+/// Returns `true` for parked or static rally/service vehicle props (word-token matched so
+/// `SCARP`/`CARPET`/`BARRICADE` never false-match) so nearby `.PWS` shrubs and low tree boughs
+/// maintain extra clearance around vehicle silhouettes.
+#[must_use]
+pub fn is_vehicle_prop_token(name: &str, psi_path: &str) -> bool {
+    const VEHICLE_TOKENS: &[&str] = &[
+        "AMBULANCE",
+        "VAN",
+        "CAR",
+        "CARAVAN",
+        "TRUCK",
+        "CAMPER",
+        "FIRETRUCK",
+        "POLICE",
+    ];
+    let hay = format!("{name} {psi_path}").to_ascii_uppercase();
+    hay.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|raw_tok| {
+            if raw_tok.is_empty() {
+                return false;
+            }
+            let stem = raw_tok.trim_end_matches(|c: char| c.is_ascii_digit());
+            VEHICLE_TOKENS.contains(&raw_tok) || VEHICLE_TOKENS.contains(&stem)
+        })
+}
+
 /// World-space horizontal oriented bounding box (OBB) of a placed solid prop in WRCG meters,
 /// used for map-universal crowd, marshal, grass, and building-only tall-tree clearance.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -605,6 +631,9 @@ pub struct PropObstacleObb {
     /// True only for man-made structures ([`is_building_prop_token`]), so tall trees are never
     /// stripped across large cliff/rock assemblies.
     pub is_building: bool,
+    /// True for parked/static vehicle props ([`is_vehicle_prop_token`]), adding wider shrub
+    /// padding and blocking overhanging tall trees.
+    pub is_vehicle: bool,
 }
 
 impl PropObstacleObb {
@@ -1786,6 +1815,7 @@ mod tests {
                 min_z_m: 0.0,
                 max_z_m: 2.3,
                 is_building: false,
+                is_vehicle: false,
             },
             // Chair at (70, 10) — seated spectator MUST be preserved even if OBB existed
             PropObstacleObb {
@@ -1796,6 +1826,7 @@ mod tests {
                 min_z_m: 0.0,
                 max_z_m: 0.9,
                 is_building: false,
+                is_vehicle: false,
             },
             // Overhead arch spanning (90, 10), bottom Z = 2.5 m > 2.0 m
             PropObstacleObb {
@@ -1806,6 +1837,7 @@ mod tests {
                 min_z_m: 2.5,
                 max_z_m: 6.0,
                 is_building: false,
+                is_vehicle: false,
             },
             // 45-deg rotated closed building centered at (120, 12), long thin box (3.0 x 0.6 half-ext)
             PropObstacleObb {
@@ -1816,6 +1848,7 @@ mod tests {
                 min_z_m: 0.0,
                 max_z_m: 4.0,
                 is_building: true,
+                is_vehicle: false,
             },
         ];
         let spot = |x: f32, y: f32, seated: bool, name: &str| WrcgSpectatorSpot {

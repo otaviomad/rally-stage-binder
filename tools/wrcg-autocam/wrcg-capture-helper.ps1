@@ -39,7 +39,7 @@ param(
     [double[]]$WrcgShiftM = @(0.0, 0.0, 0.0),
     [double]$HfovDeg = 75.0,
     [int]$SettleMs = 2200,
-    [string]$UserSettingsPath = "C:\Users\Otavio\Documents\My Games\WRCG\UserSettings.cfg",
+    [string]$UserSettingsPath = (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\WRCG\UserSettings.cfg'),
     [string]$TelemetryAddress = "127.0.0.1",
     [int]$TelemetryPort = 20777,
     [int]$TelemetryRate = 60,

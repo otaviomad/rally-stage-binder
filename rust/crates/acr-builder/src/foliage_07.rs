@@ -15,6 +15,7 @@
 //!   `BakedDataContainer.BakedSimpleCollisionData`!
 
 use glam::Vec3;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -26,7 +27,10 @@ use wrcg_formats::terrain_extract::ExtractedTerrain;
 
 use crate::bakeddata::{SimpleBoxCollider, SimpleCapsuleCollider};
 use crate::crowd_07::PropObstacleObb;
-use crate::terrain::{TerrainSurfaceSampler, WorldTri};
+use crate::terrain::{
+    HORIZON_SKIRT_MARGIN_M, HorizonSplatLookup, TerrainSurfaceSampler, WorldTri,
+    horizon_skirt_bounds_xy_m, sample_horizon_skirt_height_and_slope, terrain_active_xy_bounds,
+};
 
 /// Geographic biome region driving verified stock ACR 0.7 tree and multi-species groundcover
 /// rosters (so Wales/Germany never spawn Mediterranean `AleppoPine` or dry pinkish grass, and
@@ -1053,7 +1057,7 @@ macro_rules! gs {
             scale: $scale,
             radius_m: $radius_m,
             height_m: $height_m,
-            max_slope_deg: 45.0,
+            max_slope_deg: 32.0,
             cull_start_cm: grass_cull_distances_cm($id).0,
             cull_end_cm: grass_cull_distances_cm($id).1,
             sink_cm: GRASS_ROOT_SINK_CM,
@@ -2152,38 +2156,64 @@ pub fn is_exotic_native_flora_token(name_or_uri: &str) -> bool {
 }
 
 /// Canonical sanitized species key (`"native_flora:<UPPER_STEM>"`) for an exotic WRCG flora
-/// asset stem or URI. Idempotent if `stem_or_uri` already carries [`NATIVE_FLORA_SPECIES_PREFIX`].
+/// asset stem or URI. When the stem is generic (`TREE`, `BUSH`, `PLANT`), qualifies it with the
+/// immediate parent folder (`BIRCH/TREE.PSI` -> `"native_flora:BIRCH_TREE"`) so distinct species
+/// never collide. Idempotent if `stem_or_uri` already carries [`NATIVE_FLORA_SPECIES_PREFIX`].
 #[must_use]
 pub fn native_flora_species_key(stem_or_uri: &str) -> String {
+    fn sanitize_token(raw: &str) -> String {
+        let mut clean = String::with_capacity(raw.len());
+        let mut prev_underscore = false;
+        for ch in raw.chars() {
+            if ch.is_ascii_alphanumeric() {
+                clean.push(ch.to_ascii_uppercase());
+                prev_underscore = false;
+            } else if !prev_underscore && !clean.is_empty() {
+                clean.push('_');
+                prev_underscore = true;
+            }
+        }
+        while clean.ends_with('_') {
+            clean.pop();
+        }
+        clean
+    }
+
+    const GENERIC_STEMS: &[&str] = &["TREE", "BUSH", "PLANT"];
     let trimmed = stem_or_uri.trim();
     let without_prefix = trimmed
         .get(..NATIVE_FLORA_SPECIES_PREFIX.len())
         .filter(|p| p.eq_ignore_ascii_case(NATIVE_FLORA_SPECIES_PREFIX))
         .map_or(trimmed, |_| &trimmed[NATIVE_FLORA_SPECIES_PREFIX.len()..]);
-    let base = without_prefix
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(without_prefix);
+    let mut parts = without_prefix.rsplit(['/', '\\']);
+    let base = parts.next().unwrap_or(without_prefix);
     let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
-    let mut clean = String::with_capacity(stem.len());
-    let mut prev_underscore = false;
-    for ch in stem.chars() {
-        if ch.is_ascii_alphanumeric() {
-            clean.push(ch.to_ascii_uppercase());
-            prev_underscore = false;
-        } else if !prev_underscore && !clean.is_empty() {
-            clean.push('_');
-            prev_underscore = true;
+    let clean_stem = sanitize_token(stem);
+    if clean_stem.is_empty() {
+        return format!("{NATIVE_FLORA_SPECIES_PREFIX}UNKNOWN");
+    }
+    if GENERIC_STEMS.contains(&clean_stem.as_str())
+        && let Some(parent) = parts.find(|p| !p.trim().is_empty())
+    {
+        let clean_parent = sanitize_token(parent);
+        if !clean_parent.is_empty()
+            && !matches!(
+                clean_parent.as_str(),
+                "DATA"
+                    | "WIN32"
+                    | "VEG"
+                    | "TREE"
+                    | "TREES"
+                    | "BUSH"
+                    | "BUSHES"
+                    | "PLANT"
+                    | "PLANTS"
+            )
+        {
+            return format!("{NATIVE_FLORA_SPECIES_PREFIX}{clean_parent}_{clean_stem}");
         }
     }
-    while clean.ends_with('_') {
-        clean.pop();
-    }
-    if clean.is_empty() {
-        format!("{NATIVE_FLORA_SPECIES_PREFIX}UNKNOWN")
-    } else {
-        format!("{NATIVE_FLORA_SPECIES_PREFIX}{clean}")
-    }
+    format!("{NATIVE_FLORA_SPECIES_PREFIX}{clean_stem}")
 }
 
 /// True when `species` carries the [`NATIVE_FLORA_SPECIES_PREFIX`] prefix.
@@ -3872,10 +3902,10 @@ pub const TREE_TRUNK_CELL_SIZE_CM: f64 = 6_400.0;
 /// Maximum `PM_WallWoodTreeTrunks` capsules packed into one `BakedData` simple-collider entry.
 pub const TREE_TRUNK_MAX_CAPSULES_PER_BATCH: usize = 32;
 /// Default route-centerline distance (cm) for emitting solid `PM_WallWoodTreeTrunks` capsules
-/// (`45 m` covers drivable off-road trees, nearby `far_*` impostors, and tall exotic flora).
-pub const TREE_TRUNK_MAX_ROUTE_DIST_CM: f64 = 4_500.0;
+/// (`15 m` covers drivable near-roadside trees and tall exotic flora without saturating physics).
+pub const TREE_TRUNK_MAX_ROUTE_DIST_CM: f64 = 1_500.0;
 /// Maximum distance (m) from any `Road_*` mesh (`RoadClearanceField`) for tree/rock colliders.
-pub const TREE_TRUNK_MAX_ROAD_DIST_M: f32 = 28.0;
+pub const TREE_TRUNK_MAX_ROAD_DIST_M: f32 = 12.0;
 /// Minimum centerline clearance (cm) added to trunk radius so capsules never intrude onto tarmac.
 pub const TREE_TRUNK_MIN_ROUTE_CLEAR_CM: f64 = 300.0;
 /// Minimum scaled radius (m) for `gc_stone` to emit a `PM_WallRock` collider (`gc_rock` always does).
@@ -3942,7 +3972,8 @@ fn is_tree_trunk_collider_candidate_with_heights(
     scale: f64,
     native_flora_heights_cm: Option<&HashMap<String, f32>>,
 ) -> bool {
-    if is_grass_species_name(species)
+    if species.starts_with("far_")
+        || is_grass_species_name(species)
         || is_grass_groundcover_species(species)
         || is_groundcover_extra_species(species)
         || is_shrub_or_herbaceous_species(species)
@@ -4005,8 +4036,8 @@ fn tree_trunk_cell_coords(pos_cm: [f64; 3]) -> [i32; 3] {
 
 /// Extract stock-matching `PM_WallWoodTreeTrunks` vertical capsule colliders grouped per 64 m
 /// cell (and sub-chunked at `TREE_TRUNK_MAX_CAPSULES_PER_BATCH`) from the crown-cleared HISM
-/// `grouped` map (`veg:oak`, `veg:pine`, `far_*`, and woody `native_flora:*`). Includes trees
-/// `<= 45 m` of route OR `<= 28 m` of any `Road_*` mesh, while strictly enforcing
+/// `grouped` map (`veg:oak`, `veg:pine`, and woody `native_flora:*`, excluding `far_*` impostors).
+/// Includes trees `<= 15 m` of route OR `<= 12 m` of any `Road_*` mesh, while strictly enforcing
 /// `road_dist >= 3.0 m + r` so zero trunks intrude onto roads.
 #[must_use]
 pub(crate) fn extract_grouped_tree_trunk_capsules(
@@ -4097,7 +4128,7 @@ pub(crate) fn extract_grouped_tree_trunk_capsules(
 }
 
 /// Extract flattened `PM_WallRock` box colliders grouped per 256 m cell for `gc_rock` boulders
-/// and large `gc_stone` (`effective_radius >= 0.30 m`) within `<= 45 m` of route OR `<= 28 m`
+/// and large `gc_stone` (`effective_radius >= 0.30 m`) within `<= 15 m` of route OR `<= 12 m`
 /// of any `Road_*` mesh, strictly enforcing `road_dist >= 2.0 m + r`.
 ///
 /// Note: visual `position_cm[2]` already includes `sink_cm` (`8 cm` for `gc_rock`, `3 cm` for
@@ -4109,61 +4140,76 @@ pub(crate) fn extract_grouped_groundcover_rock_colliders(
 ) -> Vec<GroundcoverRockColliderBatch> {
     let route_outer = RouteBandIndex::new(ctx.route_ue_cm, TREE_TRUNK_MAX_ROUTE_DIST_CM);
     let route_clear = RouteBandIndex::new(ctx.route_ue_cm, 600.0);
+    let per_group: Vec<Vec<([i32; 3], SimpleBoxCollider)>> = grouped
+        .par_iter()
+        .filter_map(|((species, mesh_index), mats)| {
+            if species != "gc_rock" && species != "gc_stone" {
+                return None;
+            }
+            let def = regional_groundcover_def(ctx.region, species)?;
+            let variant = def.resolve_variant(mesh_index.unsigned_abs() as usize);
+            let mut local = Vec::new();
+            for m in mats {
+                let sc = m[0].hypot(m[1]).max(m[10].abs()).max(0.05) as f32;
+                let eff_r_m = variant.radius_m * sc;
+                if species == "gc_stone" && eff_r_m < GROUNDCOVER_ROCK_COLLIDER_MIN_RADIUS_M {
+                    continue;
+                }
+                let pos_cm = [m[12], m[13], m[14]];
+                let road_dist_m =
+                    sample_road_clearance_for_ue_cm(pos_cm, ctx.shift_m, ctx.road_clearance);
+                if !ctx.route_ue_cm.is_empty() {
+                    let in_route = route_outer.within(pos_cm, TREE_TRUNK_MAX_ROUTE_DIST_CM);
+                    let in_road = road_dist_m.is_some_and(|d| d <= TREE_TRUNK_MAX_ROAD_DIST_M);
+                    if !in_route && !in_road {
+                        continue;
+                    }
+                    let road_clear_cm =
+                        f64::from(GROUNDCOVER_ROCK_COLLIDER_MIN_ROAD_CLEAR_M + eff_r_m) * 100.0;
+                    if route_clear.within(pos_cm, road_clear_cm) {
+                        continue;
+                    }
+                } else if let Some(d) = road_dist_m
+                    && d > TREE_TRUNK_MAX_ROAD_DIST_M
+                {
+                    continue;
+                }
+                if road_dist_m
+                    .is_some_and(|d| d < GROUNDCOVER_ROCK_COLLIDER_MIN_ROAD_CLEAR_M + eff_r_m)
+                {
+                    continue;
+                }
+                let yaw_deg = m[1].atan2(m[0]).to_degrees();
+                let (s, c) = yaw_deg.to_radians().sin_cos();
+                let ox = variant.origin_cm[0] * f64::from(sc);
+                let oy = variant.origin_cm[1] * f64::from(sc);
+                let oz = variant.origin_cm[2] * f64::from(sc);
+                let center_cm = [
+                    pos_cm[0] + c * ox - s * oy,
+                    pos_cm[1] + s * ox + c * oy,
+                    pos_cm[2] + oz,
+                ];
+                let half_extents_cm = [
+                    ((variant.extent_cm[0] as f32) * sc * 0.85).max(5.0),
+                    ((variant.extent_cm[1] as f32) * sc * 0.85).max(5.0),
+                    ((variant.extent_cm[2] as f32) * sc * 0.85).max(5.0),
+                ];
+                let cell = foliage_cell_coords(pos_cm);
+                local.push((
+                    cell,
+                    SimpleBoxCollider::from_half_extents(
+                        center_cm,
+                        [0.0, yaw_deg, 0.0],
+                        half_extents_cm,
+                    ),
+                ));
+            }
+            Some(local)
+        })
+        .collect();
     let mut batches: BTreeMap<[i32; 3], GroundcoverRockColliderBatch> = BTreeMap::new();
-
-    for ((species, mesh_index), mats) in grouped {
-        if species != "gc_rock" && species != "gc_stone" {
-            continue;
-        }
-        let Some(def) = regional_groundcover_def(ctx.region, species) else {
-            continue;
-        };
-        let variant = def.resolve_variant(mesh_index.unsigned_abs() as usize);
-        for m in mats {
-            let sc = m[0].hypot(m[1]).max(m[10].abs()).max(0.05) as f32;
-            let eff_r_m = variant.radius_m * sc;
-            if species == "gc_stone" && eff_r_m < GROUNDCOVER_ROCK_COLLIDER_MIN_RADIUS_M {
-                continue;
-            }
-            let pos_cm = [m[12], m[13], m[14]];
-            let road_dist_m =
-                sample_road_clearance_for_ue_cm(pos_cm, ctx.shift_m, ctx.road_clearance);
-            if !ctx.route_ue_cm.is_empty() {
-                let in_route = route_outer.within(pos_cm, TREE_TRUNK_MAX_ROUTE_DIST_CM);
-                let in_road = road_dist_m.is_some_and(|d| d <= TREE_TRUNK_MAX_ROAD_DIST_M);
-                if !in_route && !in_road {
-                    continue;
-                }
-                let road_clear_cm =
-                    f64::from(GROUNDCOVER_ROCK_COLLIDER_MIN_ROAD_CLEAR_M + eff_r_m) * 100.0;
-                if route_clear.within(pos_cm, road_clear_cm) {
-                    continue;
-                }
-            } else if let Some(d) = road_dist_m
-                && d > TREE_TRUNK_MAX_ROAD_DIST_M
-            {
-                continue;
-            }
-            if road_dist_m.is_some_and(|d| d < GROUNDCOVER_ROCK_COLLIDER_MIN_ROAD_CLEAR_M + eff_r_m)
-            {
-                continue;
-            }
-            let yaw_deg = m[1].atan2(m[0]).to_degrees();
-            let (s, c) = yaw_deg.to_radians().sin_cos();
-            let ox = variant.origin_cm[0] * f64::from(sc);
-            let oy = variant.origin_cm[1] * f64::from(sc);
-            let oz = variant.origin_cm[2] * f64::from(sc);
-            let center_cm = [
-                pos_cm[0] + c * ox - s * oy,
-                pos_cm[1] + s * ox + c * oy,
-                pos_cm[2] + oz,
-            ];
-            let half_extents_cm = [
-                ((variant.extent_cm[0] as f32) * sc * 0.85).max(5.0),
-                ((variant.extent_cm[1] as f32) * sc * 0.85).max(5.0),
-                ((variant.extent_cm[2] as f32) * sc * 0.85).max(5.0),
-            ];
-            let cell = foliage_cell_coords(pos_cm);
+    for local in per_group {
+        for (cell, collider) in local {
             let batch = batches
                 .entry(cell)
                 .or_insert_with(|| GroundcoverRockColliderBatch {
@@ -4173,11 +4219,7 @@ pub(crate) fn extract_grouped_groundcover_rock_colliders(
                     ),
                     boxes: Vec::new(),
                 });
-            batch.boxes.push(SimpleBoxCollider::from_half_extents(
-                center_cm,
-                [0.0, yaw_deg, 0.0],
-                half_extents_cm,
-            ));
+            batch.boxes.push(collider);
         }
     }
     batches.into_values().collect()
@@ -5159,6 +5201,9 @@ pub struct SplatGrassGrid<'a> {
     pub road_clearance: Option<&'a RoadClearanceField>,
     /// Solid prop OBBs (WRCG meters) used to keep procedural shrubs/stones/rocks out of walls.
     pub prop_obstacles: &'a [PropObstacleObb],
+    /// Extra stone/rock-only exclusion OBBs (e.g. `ClothFenceIr` safety netting segments) so
+    /// boulders never clip through fences while grass still grows flush to the fence base.
+    pub rock_obstacles: &'a [PropObstacleObb],
     pub surface_sampler: Option<&'a TerrainSurfaceSampler>,
     pub shift_m: [f32; 3],
     pub budget: usize,
@@ -5354,25 +5399,25 @@ const CLIFF_RIM_COMPACT_GRAVEL_MAX_DROP_M: f32 = 0.65;
 const CLIFF_RIM_COMPACT_MAX_RADIUS_M: f32 = 0.60;
 const CLIFF_RIM_FLAT_MIN_NORMAL_Z: f32 = 0.80;
 /// Slope angle (deg) where groundcover normal alignment begins ramping smoothly up.
-const GROUNDCOVER_SLOPE_ALIGN_START_DEG: f32 = 12.0;
+const GROUNDCOVER_SLOPE_ALIGN_START_DEG: f32 = 18.0;
 /// Slope angle (deg) where groundcover normal alignment reaches full [`GROUNDCOVER_SLOPE_ALIGN_WEIGHT`].
-const GROUNDCOVER_SLOPE_ALIGN_FULL_DEG: f32 = 20.0;
+const GROUNDCOVER_SLOPE_ALIGN_FULL_DEG: f32 = 35.0;
 /// Blend weight tilting grass/scrub up-vectors toward terrain surface normals on steep slopes
-/// (keeps blades hugging embankments instead of jutting horizontally in shelf-stripes).
-const GROUNDCOVER_SLOPE_ALIGN_WEIGHT: f32 = 0.72;
-/// Maximum tilt angle (deg) away from UE +Z so near-vertical cliffs never invert groundcover tufts.
-const GROUNDCOVER_MAX_TILT_DEG: f32 = 45.0;
-/// Maximum extra slope Z sink (m) for short/medium groundcover (`height_m <= 0.80 m`) so tufts on
-/// steep banks stay rooted without getting buried underneath terrain on top of `GRASS_ROOT_SINK_CM`.
-const SHORT_GRASS_MAX_SLOPE_SINK_M: f32 = 0.02;
+/// (keeps geotropic blades largely upright with subtle natural lean).
+const GROUNDCOVER_SLOPE_ALIGN_WEIGHT: f32 = 0.18;
+/// Maximum tilt angle (deg) away from UE +Z so steep banks never lay groundcover horizontally.
+const GROUNDCOVER_MAX_TILT_DEG: f32 = 20.0;
+/// Maximum extra slope Z sink (m) for short/medium groundcover (`height_m <= 0.80 m`) so downhill
+/// rims stay planted in embankments while the `tuft_height_m * sc * 0.40` clamp protects crowns.
+const SHORT_GRASS_MAX_SLOPE_SINK_M: f32 = 0.12;
 /// Maximum extra slope Z sink (m) for taller groundcover (`height_m > 0.80 m`, e.g. wide patches).
-const TALL_GROUNDCOVER_MAX_SLOPE_SINK_M: f32 = 0.04;
+const TALL_GROUNDCOVER_MAX_SLOPE_SINK_M: f32 = 0.20;
 
-/// Build a row-major UE5 instance matrix for foliage, optionally tilting wide grass/scrub toward
-/// the WRCG terrain normal and applying a capped downhill Z sink (at most `0.02 m` for tufts with
-/// `tuft_height_m <= 0.80 m`, `0.04 m` for taller groundcover) so steep banks stay rooted without
-/// burying grass crowns. Tall trees pass `align_to_normal = false` and remain strictly vertical
-/// Z-up with zero extra Z sink.
+/// Build a row-major UE5 instance matrix for foliage, optionally tilting wide grass/scrub gently
+/// toward the WRCG terrain normal and applying a capped downhill Z sink (at most `0.12 m` for
+/// tufts with `tuft_height_m <= 0.80 m`, `0.20 m` for taller groundcover, further clamped to
+/// `tuft_height_m * sc * 0.40`) so steep banks stay planted without burying grass crowns. Tall
+/// trees pass `align_to_normal = false` and remain strictly vertical Z-up with zero extra Z sink.
 #[must_use]
 pub fn foliage_instance_matrix_on_slope(
     inst: &FoliageInstance,
@@ -5525,6 +5570,12 @@ fn sample_grid_height_bilinear(grid: &SplatGrassGrid<'_>, x_m: f32, y_m: f32) ->
     Some(top + (bot - top) * ty)
 }
 
+fn sample_terrain_z_at(grid: &SplatGrassGrid<'_>, x_m: f32, y_m: f32) -> Option<f32> {
+    grid.surface_sampler
+        .and_then(|s| s.sample_z(x_m, y_m))
+        .or_else(|| sample_grid_height_bilinear(grid, x_m, y_m))
+}
+
 fn has_cliff_rim_drop_with_bounds(
     grid: &SplatGrassGrid<'_>,
     x_m: f32,
@@ -5540,19 +5591,76 @@ fn has_cliff_rim_drop_with_bounds(
         [0.0, -probe_dist_m],
     ];
     for [ox, oy] in offsets {
-        let nx = x_m + ox;
-        let ny = y_m + oy;
-        let neighbor_z = grid
-            .surface_sampler
-            .and_then(|s| s.sample_z(nx, ny))
-            .or_else(|| sample_grid_height_bilinear(grid, nx, ny));
-        if let Some(nz) = neighbor_z
+        if let Some(nz) = sample_terrain_z_at(grid, x_m + ox, y_m + oy)
             && cand_z - nz > max_drop_m
         {
             return true;
         }
     }
     false
+}
+
+/// 8-direction perimeter terrain-drop check for wide groundcover sheets (`effective_radius_m`
+/// capped at `4.5 m`, plus an intermediate half-radius ring when `probe_r > 1.8 m`) so rigid
+/// outer blades never cantilever over sloping road shoulders or convex crests.
+fn has_wide_groundcover_perimeter_drop(
+    grid: &SplatGrassGrid<'_>,
+    x_m: f32,
+    y_m: f32,
+    cand_z: f32,
+    effective_radius_m: f32,
+    max_drop_m: f32,
+) -> bool {
+    let probe_r = effective_radius_m.min(WIDE_GRASS_RIM_MAX_PROBE_M);
+    if probe_r <= 0.05 {
+        return false;
+    }
+    let ring_drops = |r: f32| -> bool {
+        const DIAG: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        let dirs = [
+            [1.0_f32, 0.0],
+            [-1.0, 0.0],
+            [0.0, 1.0],
+            [0.0, -1.0],
+            [DIAG, DIAG],
+            [DIAG, -DIAG],
+            [-DIAG, DIAG],
+            [-DIAG, -DIAG],
+        ];
+        for [dx, dy] in dirs {
+            if let Some(nz) = sample_terrain_z_at(grid, x_m + dx * r, y_m + dy * r)
+                && cand_z - nz > max_drop_m
+            {
+                return true;
+            }
+        }
+        false
+    };
+    if probe_r > WIDE_GRASS_RIM_MID_RING_THRESHOLD_M && ring_drops(0.5 * probe_r) {
+        return true;
+    }
+    ring_drops(probe_r)
+}
+
+fn compact_grass_fallback_pool<'a>(
+    roster: &'a [GroundcoverSpeciesDef],
+) -> Vec<&'a GroundcoverSpeciesDef> {
+    let tight: Vec<&'a GroundcoverSpeciesDef> = roster
+        .iter()
+        .filter(|d| d.kind == GroundcoverKind::Grass && d.radius_m <= 0.55)
+        .collect();
+    if !tight.is_empty() {
+        return tight;
+    }
+    roster
+        .iter()
+        .filter(|d| {
+            d.kind == GroundcoverKind::Grass
+                && d.radius_m <= COMPACT_TUFT_FALLBACK_MAX_RADIUS_M
+                && !d.id.starts_with("gc_long_")
+                && d.id != "gc_flower"
+        })
+        .collect()
 }
 
 fn has_cliff_rim_drop(grid: &SplatGrassGrid<'_>, x_m: f32, y_m: f32, cand_z: f32) -> bool {
@@ -5800,70 +5908,83 @@ pub fn generate_splat_grass_with_options(
     let cell_area = grid.cell_m * grid.cell_m;
     let (tier_scales, tier0_verge_scale, tier0_non_verge_scale) =
         resolve_splat_tier_scales(roster, grid, &factor, &edge, opts, options);
+    let compact_fallbacks = compact_grass_fallback_pool(roster);
     let prop_index = PropObstacleIndex::build(grid.prop_obstacles);
     let start_len = out.len();
-    for gy in 0..height {
-        for gx in 0..width {
-            let idx = gy * width + gx;
-            let cls = grid.layer_classes[idx];
-            let Some(ci) = cls.weight_index() else {
-                continue;
-            };
-            if factor[idx] <= 0.0 {
-                continue;
-            }
-            let tier = grass_priority_tier(grid.route_dist_m[idx], grid.road_dist_m[idx]);
-            let tier_scale = splat_cell_tier_scale(
-                tier,
-                grid.road_dist_m[idx],
-                tier_scales,
-                tier0_verge_scale,
-                tier0_non_verge_scale,
-            );
-            if tier_scale <= 0.0 {
-                continue;
-            }
-            let slope = splat_cell_slope_deg(grid.heights_m, width, height, gx, gy, grid.cell_m);
-            if slope.to_radians().cos() < GRASS_MIN_NORMAL_Z {
-                continue;
-            }
-            if cell_layer_flags(grid, idx).is_rocky() && slope > ROCK_SPLAT_GRASS_MAX_SLOPE_DEG {
-                continue;
-            }
-            for (si, def) in roster.iter().enumerate() {
-                let base = tier_species_weight(def, ci, cls, edge[idx], tier, opts);
-                if base <= 0.0 {
+    let rows: Vec<Vec<FoliageInstance>> = (0..height)
+        .into_par_iter()
+        .map(|gy| {
+            let mut row_out = Vec::new();
+            for gx in 0..width {
+                let idx = gy * width + gx;
+                let cls = grid.layer_classes[idx];
+                let Some(ci) = cls.weight_index() else {
+                    continue;
+                };
+                if factor[idx] <= 0.0 {
                     continue;
                 }
-                let p = base * factor[idx] * cell_area * tier_scale;
-                if p <= 0.0 {
-                    continue;
-                }
-                let seed = hash_u32(
-                    (gx as u32).wrapping_mul(73_856_093)
-                        ^ (gy as u32).wrapping_mul(19_349_663)
-                        ^ (si as u32).wrapping_mul(83_492_791),
+                let tier = grass_priority_tier(grid.route_dist_m[idx], grid.road_dist_m[idx]);
+                let tier_scale = splat_cell_tier_scale(
+                    tier,
+                    grid.road_dist_m[idx],
+                    tier_scales,
+                    tier0_verge_scale,
+                    tier0_non_verge_scale,
                 );
-                let count = p.floor() as usize + usize::from(hash_unit(seed) < p.fract());
-                for k in 0..count {
-                    emit_splat_instance(
-                        &SplatEmitCtx {
-                            grid,
-                            prop_index: &prop_index,
-                            def,
-                            seed: seed.wrapping_add((k as u32 + 1).wrapping_mul(0x9E37_79B9)),
-                            gx,
-                            gy,
-                            slope,
-                            tier,
-                            gravel_verge_clearance: options.gravel_verge_clearance,
-                            non_med_gravel_road_clear_m: non_med_clear_m,
-                        },
-                        out,
+                if tier_scale <= 0.0 {
+                    continue;
+                }
+                let slope =
+                    splat_cell_slope_deg(grid.heights_m, width, height, gx, gy, grid.cell_m);
+                if slope.to_radians().cos() < GRASS_MIN_NORMAL_Z {
+                    continue;
+                }
+                if cell_layer_flags(grid, idx).is_rocky() && slope > ROCK_SPLAT_GRASS_MAX_SLOPE_DEG
+                {
+                    continue;
+                }
+                for (si, def) in roster.iter().enumerate() {
+                    let base = tier_species_weight(def, ci, cls, edge[idx], tier, opts);
+                    if base <= 0.0 {
+                        continue;
+                    }
+                    let p = base * factor[idx] * cell_area * tier_scale;
+                    if p <= 0.0 {
+                        continue;
+                    }
+                    let seed = hash_u32(
+                        (gx as u32).wrapping_mul(73_856_093)
+                            ^ (gy as u32).wrapping_mul(19_349_663)
+                            ^ (si as u32).wrapping_mul(83_492_791),
                     );
+                    let count = p.floor() as usize + usize::from(hash_unit(seed) < p.fract());
+                    for k in 0..count {
+                        emit_splat_instance(
+                            &SplatEmitCtx {
+                                grid,
+                                prop_index: &prop_index,
+                                def,
+                                compact_fallbacks: &compact_fallbacks,
+                                allow_compact_fallback: tier < 3,
+                                seed: seed.wrapping_add((k as u32 + 1).wrapping_mul(0x9E37_79B9)),
+                                gx,
+                                gy,
+                                slope,
+                                tier,
+                                gravel_verge_clearance: options.gravel_verge_clearance,
+                                non_med_gravel_road_clear_m: non_med_clear_m,
+                            },
+                            &mut row_out,
+                        );
+                    }
                 }
             }
-        }
+            row_out
+        })
+        .collect();
+    for row in rows {
+        out.extend(row);
     }
     out.len() - start_len
 }
@@ -5872,6 +5993,8 @@ struct SplatEmitCtx<'a> {
     grid: &'a SplatGrassGrid<'a>,
     prop_index: &'a PropObstacleIndex<'a>,
     def: &'a GroundcoverSpeciesDef,
+    compact_fallbacks: &'a [&'a GroundcoverSpeciesDef],
+    allow_compact_fallback: bool,
     seed: u32,
     gx: usize,
     gy: usize,
@@ -5952,52 +6075,34 @@ fn splat_instance_scale(ctx: &SplatEmitCtx<'_>) -> f32 {
     }
 }
 
-fn emit_splat_instance(ctx: &SplatEmitCtx<'_>, out: &mut Vec<FoliageInstance>) {
-    let def = ctx.def;
-    if ctx.slope > def.max_slope_deg {
+fn try_emit_compact_fallback(ctx: &SplatEmitCtx<'_>, out: &mut Vec<FoliageInstance>) {
+    if !ctx.allow_compact_fallback || ctx.compact_fallbacks.is_empty() {
         return;
     }
-    let scale = splat_instance_scale(ctx);
-    // Cross-cell XY jitter breaks regular 1 m row banding on clipped steep slopes; exact
-    // 3D road clearance and cliff normal are re-sampled below at the final clamped root.
-    let (x, y) = jittered_grid_xy(
-        ctx.grid,
-        ctx.gx,
-        ctx.gy,
-        ctx.seed,
-        ctx.grid.road_clearance.is_some_and(|f| f.has_road),
+    let idx = (hash_u32(ctx.seed ^ 0xF01B) as usize) % ctx.compact_fallbacks.len();
+    let fallback_def = ctx.compact_fallbacks[idx];
+    emit_splat_instance(
+        &SplatEmitCtx {
+            def: fallback_def,
+            allow_compact_fallback: false,
+            seed: ctx.seed ^ 0x6A09_E667,
+            ..*ctx
+        },
+        out,
     );
-    let idx = ctx.gy * ctx.grid.width + ctx.gx;
-    let fallback_z = ctx.grid.heights_m[idx];
-    let (ground_z, surface_normal_z) = match ctx
-        .grid
-        .surface_sampler
-        .and_then(|s| s.sample_z_and_normal(x, y))
-    {
-        Some((z, n)) => (z, n[2]),
-        None => (fallback_z, ctx.slope.to_radians().cos()),
-    };
-    if surface_normal_z < GRASS_MIN_NORMAL_Z {
-        return;
-    }
-    let (rim_probe_dist_m, rim_max_drop_m) = if ctx.gravel_verge_clearance
-        && def.radius_m <= CLIFF_RIM_COMPACT_MAX_RADIUS_M
-        && surface_normal_z >= CLIFF_RIM_FLAT_MIN_NORMAL_Z
-    {
-        (
-            CLIFF_RIM_COMPACT_GRAVEL_PROBE_DIST_M,
-            CLIFF_RIM_COMPACT_GRAVEL_MAX_DROP_M,
-        )
-    } else {
-        (CLIFF_RIM_PROBE_DIST_M, CLIFF_RIM_MAX_DROP_M)
-    };
-    if has_cliff_rim_drop_with_bounds(ctx.grid, x, y, ground_z, rim_probe_dist_m, rim_max_drop_m) {
-        return;
-    }
-    let (road_clear_m, footprint_share) = if ctx.gravel_verge_clearance {
+}
+
+fn splat_road_clearance_and_share(
+    ctx: &SplatEmitCtx<'_>,
+    x: f32,
+    y: f32,
+    ground_z: f32,
+    is_wide_footprint: bool,
+) -> (f32, f32) {
+    let (road_clear_m, raw_share) = if ctx.gravel_verge_clearance {
         (
             SPLAT_GRASS_GRAVEL_ROAD_CLEAR_M,
-            gravel_footprint_share(def.radius_m),
+            gravel_footprint_share(ctx.def.radius_m),
         )
     } else if let Some(non_med_clear_m) = ctx
         .non_med_gravel_road_clear_m
@@ -6007,6 +6112,94 @@ fn emit_splat_instance(ctx: &SplatEmitCtx<'_>, out: &mut Vec<FoliageInstance>) {
     } else {
         (SPLAT_GRASS_ROAD_CLEAR_M, SPLAT_GRASS_FOOTPRINT_SHARE)
     };
+    let footprint_share = if is_wide_footprint {
+        // Wide grass/herb/flower sheets must keep their full outer radius clear of road edges.
+        raw_share.max(1.0)
+    } else {
+        raw_share
+    };
+    (road_clear_m, footprint_share)
+}
+
+fn splat_effective_scale(ctx: &SplatEmitCtx<'_>) -> f32 {
+    let raw_scale = splat_instance_scale(ctx);
+    if !ctx.allow_compact_fallback && ctx.tier < 3 && ctx.def.radius_m > 0.55 {
+        // Keep downgraded fallback tufts compact (<= 0.60 m effective radius) on sloping verges.
+        raw_scale.min(COMPACT_TUFT_FALLBACK_MAX_RADIUS_M / ctx.def.radius_m.max(0.05))
+    } else {
+        raw_scale
+    }
+}
+
+fn splat_rim_probe_params(ctx: &SplatEmitCtx<'_>, surface_normal_z: f32) -> (f32, f32) {
+    if ctx.gravel_verge_clearance
+        && ctx.def.radius_m <= CLIFF_RIM_COMPACT_MAX_RADIUS_M
+        && surface_normal_z >= CLIFF_RIM_FLAT_MIN_NORMAL_Z
+    {
+        (
+            CLIFF_RIM_COMPACT_GRAVEL_PROBE_DIST_M,
+            CLIFF_RIM_COMPACT_GRAVEL_MAX_DROP_M,
+        )
+    } else {
+        (CLIFF_RIM_PROBE_DIST_M, CLIFF_RIM_MAX_DROP_M)
+    }
+}
+
+fn emit_splat_instance(ctx: &SplatEmitCtx<'_>, out: &mut Vec<FoliageInstance>) {
+    let def = ctx.def;
+    let is_wide_grass =
+        def.kind == GroundcoverKind::Grass && def.radius_m > WIDE_GRASS_MAX_UNGUARDED_RADIUS_M;
+    if ctx.slope > def.max_slope_deg || (is_wide_grass && ctx.slope > WIDE_GRASS_MAX_SLOPE_DEG) {
+        return;
+    }
+    let scale = splat_effective_scale(ctx);
+    let effective_radius_m = def.radius_m * scale;
+    let is_wide_footprint = def.radius_m > WIDE_GROUNDCOVER_FULL_CLEAR_RADIUS_M
+        || (def.radius_m > COMPACT_TUFT_FALLBACK_MAX_RADIUS_M
+            && effective_radius_m > WIDE_GROUNDCOVER_FULL_CLEAR_RADIUS_M);
+    let (x, y) = jittered_grid_xy(
+        ctx.grid,
+        ctx.gx,
+        ctx.gy,
+        ctx.seed,
+        ctx.grid.road_clearance.is_some_and(|f| f.has_road),
+    );
+    let idx = ctx.gy * ctx.grid.width + ctx.gx;
+    let (ground_z, surface_normal_z) = ctx
+        .grid
+        .surface_sampler
+        .and_then(|s| s.sample_z_and_normal(x, y))
+        .map_or(
+            (ctx.grid.heights_m[idx], ctx.slope.to_radians().cos()),
+            |(z, n)| (z, n[2]),
+        );
+    if surface_normal_z < GRASS_MIN_NORMAL_Z
+        || (is_wide_grass && surface_normal_z < WIDE_GRASS_MIN_NORMAL_Z)
+    {
+        return;
+    }
+    let (rim_probe_dist_m, rim_max_drop_m) = splat_rim_probe_params(ctx, surface_normal_z);
+    if has_cliff_rim_drop_with_bounds(ctx.grid, x, y, ground_z, rim_probe_dist_m, rim_max_drop_m) {
+        return;
+    }
+    let sink_cm = grass_root_sink_cm(def.mesh_object, def.height_m);
+    let max_drop_m =
+        (WIDE_GRASS_MAX_POST_SINK_DROP_M + sink_cm * 0.01).min(WIDE_GRASS_MAX_RAW_DROP_M);
+    if is_wide_footprint
+        && has_wide_groundcover_perimeter_drop(
+            ctx.grid,
+            x,
+            y,
+            ground_z,
+            effective_radius_m,
+            max_drop_m,
+        )
+    {
+        try_emit_compact_fallback(ctx, out);
+        return;
+    }
+    let (road_clear_m, footprint_share) =
+        splat_road_clearance_and_share(ctx, x, y, ground_z, is_wide_footprint);
     let (clearance, min_road_clear) = match ctx.grid.road_clearance {
         Some(field) if field.has_road => (field.sample_dist_3d_m(x, y, ground_z), road_clear_m),
         _ if ctx.grid.has_road_collision => (ctx.grid.road_dist_m[idx], road_clear_m),
@@ -6015,10 +6208,10 @@ fn emit_splat_instance(ctx: &SplatEmitCtx<'_>, out: &mut Vec<FoliageInstance>) {
             SPLAT_GRASS_FALLBACK_ROUTE_CLEAR_M,
         ),
     };
-    // Stem-footprint fraction keeps 100% of roots outside the 0.5 m road/gap/lane mask while
-    // letting outer grass blades feather up to the curb/shoulder instead of leaving a ~1 m collar.
-    let foot = footprint_share * def.radius_m * scale;
-    if clearance < min_road_clear + foot {
+    if clearance < min_road_clear + footprint_share * effective_radius_m {
+        if is_wide_footprint {
+            try_emit_compact_fallback(ctx, out);
+        }
         return;
     }
     if !clears_curb_slope_reach(
@@ -6028,25 +6221,21 @@ fn emit_splat_instance(ctx: &SplatEmitCtx<'_>, out: &mut Vec<FoliageInstance>) {
         def.radius_m,
         def.height_m,
         scale,
-    ) {
-        return;
-    }
-    if ctx
+    ) || ctx
         .prop_index
         .blocks_grass(x, y, ground_z, GRASS_OBSTACLE_PAD_M)
     {
         return;
     }
-    let yaw_deg = f64::from(hash_unit(ctx.seed ^ 0xC3)) * 360.0;
-    let sink_cm = grass_root_sink_cm(def.mesh_object, def.height_m);
-    let z_cm = (f64::from(ground_z) - f64::from(ctx.grid.shift_m[2])) * 100.0 - f64::from(sink_cm);
-    let x_cm = (f64::from(x) - f64::from(ctx.grid.shift_m[0])) * 100.0;
-    let y_cm = -(f64::from(y) - f64::from(ctx.grid.shift_m[1])) * 100.0;
     out.push(FoliageInstance {
         species: def.id.to_string(),
         mesh_index: 0,
-        position_cm: [x_cm, y_cm, z_cm],
-        yaw_deg,
+        position_cm: [
+            (f64::from(x) - f64::from(ctx.grid.shift_m[0])) * 100.0,
+            -(f64::from(y) - f64::from(ctx.grid.shift_m[1])) * 100.0,
+            (f64::from(ground_z) - f64::from(ctx.grid.shift_m[2])) * 100.0 - f64::from(sink_cm),
+        ],
+        yaw_deg: f64::from(hash_unit(ctx.seed ^ 0xC3)) * 360.0,
         scale: f64::from(scale),
     });
 }
@@ -6064,9 +6253,20 @@ fn far_forest_conifer_share(region: FoliageRegion) -> f32 {
 }
 
 fn far_forest_slope_deg(terrain: &ExtractedTerrain, x_m: f32, y_m: f32) -> f32 {
-    let hx = terrain.sample_height_2m(x_m + 2.0, y_m) - terrain.sample_height_2m(x_m - 2.0, y_m);
-    let hy = terrain.sample_height_2m(x_m, y_m + 2.0) - terrain.sample_height_2m(x_m, y_m - 2.0);
-    (hx / 4.0).hypot(hy / 4.0).atan().to_degrees()
+    let min_x = terrain.origin_xy_m[0];
+    let min_y = terrain.origin_xy_m[1];
+    let max_x = min_x + terrain.height_2m_width.saturating_sub(1) as f32 * terrain.height_2m_cell_m;
+    let max_y =
+        min_y + terrain.height_2m_height.saturating_sub(1) as f32 * terrain.height_2m_cell_m;
+    let x0 = (x_m - 2.0).max(min_x);
+    let x1 = (x_m + 2.0).min(max_x);
+    let y0 = (y_m - 2.0).max(min_y);
+    let y1 = (y_m + 2.0).min(max_y);
+    let dx = (x1 - x0).max(1e-4);
+    let dy = (y1 - y0).max(1e-4);
+    let dz_dx = (terrain.sample_height_2m(x1, y_m) - terrain.sample_height_2m(x0, y_m)) / dx;
+    let dz_dy = (terrain.sample_height_2m(x_m, y1) - terrain.sample_height_2m(x_m, y0)) / dy;
+    dz_dx.hypot(dz_dy).atan().to_degrees()
 }
 
 /// Generate far-forest impostor trees on 4 m cells over the terrain window: 150→350 m distance
@@ -6150,35 +6350,448 @@ pub fn generate_far_forest_instances_with_obstacles(
     let prop_index = (!prop_obstacles.is_empty()).then(|| PropObstacleIndex::build(prop_obstacles));
     let conifer_share = far_forest_conifer_share(region);
     let start_len = out.len();
-    for gy in 0..n {
-        for gx in 0..n {
-            let x_cell = origin[0] + (gx as f32 + 0.5) * cell;
-            let y_cell = origin[1] + (gy as f32 + 0.5) * cell;
-            let idx = gy * n + gx;
-            let seed = hash_u32(
-                (gx as u32).wrapping_mul(73_856_093)
-                    ^ (gy as u32).wrapping_mul(19_349_663)
-                    ^ 0xFA4F_4553,
-            );
-            emit_far_tree(
-                &FarTreeCtx {
-                    terrain,
-                    lg: &lg,
-                    shift_m,
-                    region,
-                    surface_sampler,
-                    prop_index: prop_index.as_ref(),
-                    cell,
-                    conifer_share,
-                    x_cell,
-                    y_cell,
-                    route_dist_m: dist[idx],
-                    seed,
-                    scale,
-                },
-                out,
-            );
+    let rows: Vec<Vec<FoliageInstance>> = (0..n)
+        .into_par_iter()
+        .map(|gy| {
+            let mut row_out = Vec::new();
+            for gx in 0..n {
+                let x_cell = origin[0] + (gx as f32 + 0.5) * cell;
+                let y_cell = origin[1] + (gy as f32 + 0.5) * cell;
+                let idx = gy * n + gx;
+                let seed = hash_u32(
+                    (gx as u32).wrapping_mul(73_856_093)
+                        ^ (gy as u32).wrapping_mul(19_349_663)
+                        ^ 0xFA4F_4553,
+                );
+                emit_far_tree(
+                    &FarTreeCtx {
+                        terrain,
+                        lg: &lg,
+                        shift_m,
+                        region,
+                        surface_sampler,
+                        prop_index: prop_index.as_ref(),
+                        cell,
+                        conifer_share,
+                        x_cell,
+                        y_cell,
+                        route_dist_m: dist[idx],
+                        seed,
+                        scale,
+                    },
+                    &mut row_out,
+                );
+            }
+            row_out
+        })
+        .collect();
+    for row in rows {
+        out.extend(row);
+    }
+    generate_horizon_skirt_forest_instances(req, out);
+    out.len() - start_len
+}
+
+const FAR_HORIZON_FOREST_CELL_M: f32 = 16.0;
+const FAR_HORIZON_FOREST_MAX_DIST_M: f32 = 3_400.0;
+const FAR_HORIZON_FOREST_MAX_INSTANCES: usize = 24_000;
+const FAR_HORIZON_FOREST_MAX_SLOPE_DEG: f32 = 42.0;
+const FAR_HORIZON_FOREST_ROOT_SINK_M: f32 = 1.5;
+const FAR_BACKDROP_FOREST_MAX_DIST_M: f32 = 3_800.0;
+const FAR_BACKDROP_FOREST_MAX_SLOPE_DEG: f32 = 40.0;
+const FAR_BACKDROP_FOREST_DENSITY_HA: f32 = 12.0;
+const FAR_BACKDROP_FOREST_MAX_INSTANCES: usize = 16_000;
+
+/// True for forested regions whose distant `*_FAR_MESH` backdrop mountain cones should receive
+/// grounded `far_horizon_*` tree cover (excludes arid desert, savanna, and winter snow regions).
+#[must_use]
+pub fn region_allows_far_backdrop_forest(region: FoliageRegion) -> bool {
+    matches!(
+        region,
+        FoliageRegion::Mediterranean
+            | FoliageRegion::CentralEurope
+            | FoliageRegion::Wales
+            | FoliageRegion::Portugal
+            | FoliageRegion::EastAsia
+            | FoliageRegion::TemperateRainforest
+            | FoliageRegion::Alpine
+    )
+}
+
+struct EligibleBackdropTris<'a> {
+    tris: Vec<(&'a [[f32; 3]; 3], f32)>,
+    total_area: f64,
+}
+
+fn collect_eligible_far_backdrop_tris<'a>(
+    tris_wrcg: &'a [[[f32; 3]; 3]],
+    route: &[RoutePoint],
+    active_bounds: [f32; 4],
+    water_z_m: Option<f32>,
+) -> EligibleBackdropTris<'a> {
+    let max_d_sq = FAR_BACKDROP_FOREST_MAX_DIST_M * FAR_BACKDROP_FOREST_MAX_DIST_M;
+    let route_xy: Vec<[f32; 2]> = route
+        .iter()
+        .step_by((route.len() / 256).max(1))
+        .map(|p| [p.pos.x as f32, p.pos.y as f32])
+        .collect();
+    let near_route = |x: f32, y: f32| {
+        route_xy.iter().any(|&[rx, ry]| {
+            let dx = x - rx;
+            let dy = y - ry;
+            dx * dx + dy * dy <= max_d_sq
+        })
+    };
+    let mut eligible: Vec<(&'a [[f32; 3]; 3], f32)> = Vec::new();
+    let mut total_area = 0.0f64;
+    for tri in tris_wrcg {
+        let a = Vec3::from_array(tri[0]);
+        let b = Vec3::from_array(tri[1]);
+        let c = Vec3::from_array(tri[2]);
+        let mut n = (b - a).cross(c - a);
+        let area = 0.5 * n.length();
+        if !area.is_finite() || area < 1.0 {
+            continue;
         }
+        if n.z < 0.0 {
+            n = -n;
+        }
+        let slope_deg = n.x.hypot(n.y).atan2(n.z.max(1e-6)).to_degrees();
+        if slope_deg > FAR_BACKDROP_FOREST_MAX_SLOPE_DEG {
+            continue;
+        }
+        let mid = (a + b + c) * (1.0 / 3.0);
+        if inside_xy_bounds(mid.x, mid.y, active_bounds)
+            || water_z_m.is_some_and(|wz| mid.z <= wz + 2.0)
+            || !near_route(mid.x, mid.y)
+        {
+            continue;
+        }
+        eligible.push((tri, area));
+        total_area += f64::from(area);
+    }
+    EligibleBackdropTris {
+        tris: eligible,
+        total_area,
+    }
+}
+
+/// Scatter grounded `far_horizon_*` trees directly onto eligible triangles of distant
+/// `*_FAR_MESH` / `*_FAR_MOUNTAIN` backdrop props outside active terrain bounds.
+pub fn generate_far_backdrop_mesh_forest_instances(
+    tris_wrcg: &[[[f32; 3]; 3]],
+    terrain: &ExtractedTerrain,
+    route: &[RoutePoint],
+    shift_m: [f32; 3],
+    region: FoliageRegion,
+    water_z_m: Option<f32>,
+    out: &mut Vec<FoliageInstance>,
+) -> usize {
+    if tris_wrcg.is_empty() || route.is_empty() || !region_allows_far_backdrop_forest(region) {
+        return 0;
+    }
+    let active_bounds = terrain_active_xy_bounds(terrain);
+    let EligibleBackdropTris {
+        tris: eligible,
+        total_area,
+    } = collect_eligible_far_backdrop_tris(tris_wrcg, route, active_bounds, water_z_m);
+    let expected = total_area * f64::from(FAR_BACKDROP_FOREST_DENSITY_HA / 10_000.0);
+    if expected <= 0.0 {
+        return 0;
+    }
+    let prob_scale = if expected > FAR_BACKDROP_FOREST_MAX_INSTANCES as f64 * 0.97 {
+        FAR_BACKDROP_FOREST_MAX_INSTANCES as f64 * 0.97 / expected
+    } else {
+        1.0
+    };
+    let density_m2 = f64::from(FAR_BACKDROP_FOREST_DENSITY_HA / 10_000.0) * prob_scale;
+    let conifer_share = far_forest_conifer_share(region);
+    let start_len = out.len();
+    for (ti, (tri, area)) in eligible.into_iter().enumerate() {
+        let lam = f64::from(area) * density_m2;
+        let whole = lam.floor() as usize;
+        let frac = (lam - whole as f64) as f32;
+        let base_seed = hash_u32((ti as u32).wrapping_mul(0x9E37_79B1) ^ 0xFA4B_AC99);
+        let count = whole + usize::from(hash_unit(base_seed) < frac);
+        if count == 0 {
+            continue;
+        }
+        let a = Vec3::from_array(tri[0]);
+        let b = Vec3::from_array(tri[1]);
+        let c = Vec3::from_array(tri[2]);
+        for k in 0..count {
+            if out.len() - start_len >= FAR_BACKDROP_FOREST_MAX_INSTANCES {
+                return out.len() - start_len;
+            }
+            let seed = hash_u32(base_seed ^ (k as u32).wrapping_mul(0x85EB_CA6B));
+            let mut u = hash_unit(seed ^ 0x11);
+            let mut v = hash_unit(seed ^ 0x22);
+            if u + v > 1.0 {
+                u = 1.0 - u;
+                v = 1.0 - v;
+            }
+            let p = a + (b - a) * u + (c - a) * v;
+            if inside_xy_bounds(p.x, p.y, active_bounds)
+                || water_z_m.is_some_and(|wz| p.z <= wz + 2.0)
+            {
+                continue;
+            }
+            let is_conifer = hash_unit(seed ^ 0x51) < conifer_share;
+            let species = if is_conifer {
+                "far_horizon_spruce"
+            } else {
+                "far_horizon_maple"
+            };
+            let pool_len = regional_tree_pool_len(region, species);
+            let variant = ((hash_u32(seed ^ 0x72) as usize) % pool_len) as i32;
+            let scale = f64::from(1.25_f32 + 0.45_f32 * hash_unit(seed ^ 0x93));
+            let seated_z = p.z - FAR_HORIZON_FOREST_ROOT_SINK_M;
+            out.push(FoliageInstance {
+                species: species.to_string(),
+                mesh_index: variant,
+                position_cm: [
+                    (f64::from(p.x) - f64::from(shift_m[0])) * 100.0,
+                    -(f64::from(p.y) - f64::from(shift_m[1])) * 100.0,
+                    (f64::from(seated_z) - f64::from(shift_m[2])) * 100.0,
+                ],
+                yaw_deg: f64::from(hash_unit(seed ^ 0xC6)) * 360.0,
+                scale,
+            });
+        }
+    }
+    out.len() - start_len
+}
+
+struct HorizonForestTables {
+    far_density_ha: [f32; 256],
+    vegetated: [bool; 256],
+}
+
+impl HorizonForestTables {
+    fn from_layers(layers: &[PlmTerrainLayer], region: FoliageRegion) -> Self {
+        let mut far_density_ha = [12.0f32; 256];
+        let mut vegetated = [false; 256];
+        for layer in layers {
+            let idx = layer.index as usize;
+            if idx < 256 {
+                let d = far_forest_density_per_ha_for_region(&layer.name, region);
+                far_density_ha[idx] = d;
+                vegetated[idx] = d >= 12.0
+                    || matches!(
+                        classify_terrain_layer_for_region(&layer.name, region),
+                        GroundcoverClass::Grass
+                            | GroundcoverClass::Dry
+                            | GroundcoverClass::GravelGrass
+                            | GroundcoverClass::Forest
+                    );
+            }
+        }
+        Self {
+            far_density_ha,
+            vegetated,
+        }
+    }
+
+    fn sample_density_ha(&self, splat: &HorizonSplatLookup<'_>, x: f32, y: f32) -> Option<f32> {
+        let (l0, w0, l1, w1) = splat.sample_layer_blend_clamped(x, y)?;
+        let i0 = l0 as usize;
+        let i1 = l1 as usize;
+        let veg_w = (if self.vegetated[i0] { w0 } else { 0.0 })
+            + (if self.vegetated[i1] { w1 } else { 0.0 });
+        if veg_w < 0.50 {
+            return None;
+        }
+        let d = self.far_density_ha[i0] * w0 + self.far_density_ha[i1] * w1;
+        (d > 0.0).then_some(d)
+    }
+}
+
+fn inside_xy_bounds(x: f32, y: f32, bounds: [f32; 4]) -> bool {
+    x >= bounds[0] && x <= bounds[1] && y >= bounds[2] && y <= bounds[3]
+}
+
+fn compute_horizon_route_dist_m(
+    route: &[RoutePoint],
+    origin_xy: [f32; 2],
+    nx: usize,
+    ny: usize,
+    cell: f32,
+) -> Vec<f32> {
+    let mut mask = vec![false; nx * ny];
+    for p in route {
+        let gx = ((p.pos.x as f32 - origin_xy[0]) / cell).floor() as isize;
+        let gy = ((p.pos.y as f32 - origin_xy[1]) / cell).floor() as isize;
+        if gx >= 0 && gy >= 0 && (gx as usize) < nx && (gy as usize) < ny {
+            mask[gy as usize * nx + gx as usize] = true;
+        }
+    }
+    let max_cells = FAR_HORIZON_FOREST_MAX_DIST_M / cell + 2.0;
+    let mut dist = edt_2d_exact(&mask, nx, ny, max_cells);
+    for d in &mut dist {
+        *d *= cell;
+    }
+    dist
+}
+
+struct HorizonForestEmitCtx<'a> {
+    terrain: &'a ExtractedTerrain,
+    splat: &'a HorizonSplatLookup<'a>,
+    tables: &'a HorizonForestTables,
+    dist: &'a [f32],
+    grid_min_xy: [f32; 2],
+    heights_bounds: [f32; 4],
+    active_bounds: [f32; 4],
+    nx: usize,
+    cell: f32,
+    prob_scale: f64,
+    conifer_share: f32,
+    region: FoliageRegion,
+    shift_m: [f32; 3],
+}
+
+fn emit_horizon_skirt_row(ctx: &HorizonForestEmitCtx<'_>, gy: usize) -> Vec<FoliageInstance> {
+    let mut row_out = Vec::new();
+    let y_cell = ctx.grid_min_xy[1] + (gy as f32 + 0.5) * ctx.cell;
+    for gx in 0..ctx.nx {
+        let x_cell = ctx.grid_min_xy[0] + (gx as f32 + 0.5) * ctx.cell;
+        if inside_xy_bounds(x_cell, y_cell, ctx.active_bounds)
+            || ctx.dist[gy * ctx.nx + gx] > FAR_HORIZON_FOREST_MAX_DIST_M
+        {
+            continue;
+        }
+        let Some(d_ha) = ctx.tables.sample_density_ha(ctx.splat, x_cell, y_cell) else {
+            continue;
+        };
+        let seed = hash_u32(
+            (gx as u32).wrapping_mul(73_856_093)
+                ^ (gy as u32).wrapping_mul(19_349_663)
+                ^ 0xB071_5087,
+        );
+        let p = d_ha / 10_000.0 * ctx.cell * ctx.cell * ctx.prob_scale as f32;
+        if p <= 0.0 || hash_unit(seed) >= p {
+            continue;
+        }
+        let x = x_cell + (hash_unit(seed ^ 0xA4) - 0.5) * ctx.cell;
+        let y = y_cell + (hash_unit(seed ^ 0xB5) - 0.5) * ctx.cell;
+        if inside_xy_bounds(x, y, ctx.active_bounds) {
+            continue;
+        }
+        let Some((skirt_z, skirt_slope_deg)) =
+            sample_horizon_skirt_height_and_slope(ctx.terrain, HORIZON_SKIRT_MARGIN_M, x, y)
+        else {
+            continue;
+        };
+        if skirt_slope_deg > FAR_HORIZON_FOREST_MAX_SLOPE_DEG
+            || (inside_xy_bounds(x, y, ctx.heights_bounds)
+                && far_forest_slope_deg(ctx.terrain, x, y) > FAR_HORIZON_FOREST_MAX_SLOPE_DEG)
+        {
+            continue;
+        }
+        let is_conifer = hash_unit(seed ^ 0x51) < ctx.conifer_share;
+        let species = if is_conifer {
+            "far_horizon_spruce"
+        } else {
+            "far_horizon_maple"
+        };
+        let pool_len = regional_tree_pool_len(ctx.region, species);
+        let variant = ((hash_u32(seed ^ 0x72) as usize) % pool_len) as i32;
+        let scale = f64::from(1.2_f32 + 0.4_f32 * hash_unit(seed ^ 0x93));
+        let seated_z = skirt_z - FAR_HORIZON_FOREST_ROOT_SINK_M;
+        row_out.push(FoliageInstance {
+            species: species.to_string(),
+            mesh_index: variant,
+            position_cm: [
+                (f64::from(x) - f64::from(ctx.shift_m[0])) * 100.0,
+                -(f64::from(y) - f64::from(ctx.shift_m[1])) * 100.0,
+                (f64::from(seated_z) - f64::from(ctx.shift_m[2])) * 100.0,
+            ],
+            yaw_deg: f64::from(hash_unit(seed ^ 0xC6)) * 360.0,
+            scale,
+        });
+    }
+    row_out
+}
+
+fn generate_horizon_skirt_forest_instances(
+    req: &FarForestRequest<'_>,
+    out: &mut Vec<FoliageInstance>,
+) -> usize {
+    let terrain = req.terrain;
+    if terrain.heights_2m.is_empty()
+        || terrain.height_2m_width < 2
+        || terrain.height_2m_height < 2
+        || terrain.splat_tiles.is_empty()
+    {
+        return 0;
+    }
+    let cell = FAR_HORIZON_FOREST_CELL_M;
+    let h_min_x = terrain.origin_xy_m[0];
+    let h_min_y = terrain.origin_xy_m[1];
+    let h_max_x = h_min_x + (terrain.height_2m_width - 1) as f32 * terrain.height_2m_cell_m;
+    let h_max_y = h_min_y + (terrain.height_2m_height - 1) as f32 * terrain.height_2m_cell_m;
+    let heights_bounds = [h_min_x, h_max_x, h_min_y, h_max_y];
+    let active_bounds = terrain_active_xy_bounds(terrain);
+    let [s_min_x, s_max_x, s_min_y, s_max_y] =
+        horizon_skirt_bounds_xy_m(terrain, HORIZON_SKIRT_MARGIN_M);
+    let extends_beyond = active_bounds[0] - s_min_x > cell
+        || s_max_x - active_bounds[1] > cell
+        || active_bounds[2] - s_min_y > cell
+        || s_max_y - active_bounds[3] > cell;
+    if !extends_beyond {
+        return 0;
+    }
+    let Some(splat) = HorizonSplatLookup::build(&terrain.splat_tiles) else {
+        return 0;
+    };
+    let nx = ((s_max_x - s_min_x) / cell).floor() as usize;
+    let ny = ((s_max_y - s_min_y) / cell).floor() as usize;
+    if nx < 2 || ny < 2 {
+        return 0;
+    }
+    let dist = compute_horizon_route_dist_m(req.route, [s_min_x, s_min_y], nx, ny, cell);
+    let tables = HorizonForestTables::from_layers(req.terrain_layers, req.region);
+    let mut expected = 0.0f64;
+    for gy in 0..ny {
+        let y_cell = s_min_y + (gy as f32 + 0.5) * cell;
+        for gx in 0..nx {
+            let x_cell = s_min_x + (gx as f32 + 0.5) * cell;
+            if inside_xy_bounds(x_cell, y_cell, active_bounds)
+                || dist[gy * nx + gx] > FAR_HORIZON_FOREST_MAX_DIST_M
+            {
+                continue;
+            }
+            if let Some(d_ha) = tables.sample_density_ha(&splat, x_cell, y_cell) {
+                expected += f64::from(d_ha / 10_000.0 * cell * cell);
+            }
+        }
+    }
+    if expected <= 0.0 {
+        return 0;
+    }
+    let cap = FAR_HORIZON_FOREST_MAX_INSTANCES as f64 * 0.97;
+    let prob_scale = if expected > cap { cap / expected } else { 1.0 };
+    let ctx = HorizonForestEmitCtx {
+        terrain,
+        splat: &splat,
+        tables: &tables,
+        dist: &dist,
+        grid_min_xy: [s_min_x, s_min_y],
+        heights_bounds,
+        active_bounds,
+        nx,
+        cell,
+        prob_scale,
+        conifer_share: far_forest_conifer_share(req.region),
+        region: req.region,
+        shift_m: req.shift_m,
+    };
+    let start_len = out.len();
+    let rows: Vec<Vec<FoliageInstance>> = (0..ny)
+        .into_par_iter()
+        .map(|gy| emit_horizon_skirt_row(&ctx, gy))
+        .collect();
+    for row in rows {
+        out.extend(row);
     }
     out.len() - start_len
 }
@@ -6448,15 +7061,25 @@ pub(crate) fn apply_silhouette_jitter_to_matrices(
 
 const PROP_OBSTACLE_CELL_M: f64 = 16.0;
 const GRASS_OBSTACLE_PAD_M: f32 = 0.20;
+const VEHICLE_SHRUB_OBSTACLE_PAD_M: f64 = 3.0;
 const GRASS_OBSTACLE_MAX_BASE_ABOVE_M: f64 = 1.0;
 const GRASS_OBSTACLE_MAX_DEPTH_BELOW_M: f64 = 0.5;
 const FAR_FOREST_OBSTACLE_PAD_M: f32 = 2.0;
 const FAR_FOREST_OBSTACLE_MAX_BASE_ABOVE_M: f64 = 3.0;
 const FAR_FOREST_OBSTACLE_MAX_DEPTH_BELOW_M: f64 = 2.0;
 const ROCK_SPLAT_GRASS_MAX_SLOPE_DEG: f32 = 28.0;
-/// Minimum upward surface normal Z (`cos(49.46°) = 0.65`) allowing grass placement; rejects
-/// near-vertical retaining walls and cliffs so tufts never hover in open sky.
-pub const GRASS_MIN_NORMAL_Z: f32 = 0.65;
+const WIDE_GRASS_MAX_UNGUARDED_RADIUS_M: f32 = 0.80;
+const WIDE_GRASS_MAX_SLOPE_DEG: f32 = 22.0;
+const WIDE_GRASS_MIN_NORMAL_Z: f32 = 0.927;
+const WIDE_GROUNDCOVER_FULL_CLEAR_RADIUS_M: f32 = 0.65;
+const COMPACT_TUFT_FALLBACK_MAX_RADIUS_M: f32 = 0.60;
+const WIDE_GRASS_RIM_MAX_PROBE_M: f32 = 4.5;
+const WIDE_GRASS_RIM_MID_RING_THRESHOLD_M: f32 = 1.8;
+const WIDE_GRASS_MAX_POST_SINK_DROP_M: f32 = 0.18;
+const WIDE_GRASS_MAX_RAW_DROP_M: f32 = 0.25;
+/// Minimum upward surface normal Z (`cos(36.87°) = 0.80`) allowing grass placement; rejects
+/// steep banks, retaining walls, and cliffs so tufts never jut or hover off embankments.
+pub const GRASS_MIN_NORMAL_Z: f32 = 0.80;
 
 #[derive(Clone, Copy)]
 struct ObstacleZWindow {
@@ -6474,12 +7097,17 @@ impl<'a> PropObstacleIndex<'a> {
     fn build(obstacles: &'a [PropObstacleObb]) -> Self {
         let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
         for (idx, obb) in obstacles.iter().enumerate() {
+            let extra_pad = if obb.is_vehicle {
+                VEHICLE_SHRUB_OBSTACLE_PAD_M
+            } else {
+                2.0
+            };
             let rx = (obb.half_extents_m[0] * obb.axis_x_xy[0].abs()
                 + obb.half_extents_m[1] * obb.axis_y_xy[0].abs())
-                + 2.0;
+                + extra_pad;
             let ry = (obb.half_extents_m[0] * obb.axis_x_xy[1].abs()
                 + obb.half_extents_m[1] * obb.axis_y_xy[1].abs())
-                + 2.0;
+                + extra_pad;
             let cx0 = ((obb.center_xy_m[0] - rx) / PROP_OBSTACLE_CELL_M).floor() as i32;
             let cx1 = ((obb.center_xy_m[0] + rx) / PROP_OBSTACLE_CELL_M).floor() as i32;
             let cy0 = ((obb.center_xy_m[1] - ry) / PROP_OBSTACLE_CELL_M).floor() as i32;
@@ -6509,6 +7137,26 @@ impl<'a> PropObstacleIndex<'a> {
                 f64::from(z_m),
                 f64::from(pad_m),
             )
+        })
+    }
+
+    fn blocks_shrub(&self, x_m: f32, y_m: f32, z_m: f32, pad_m: f32) -> bool {
+        if self.obstacles.is_empty() {
+            return false;
+        }
+        let cx = (f64::from(x_m) / PROP_OBSTACLE_CELL_M).floor() as i32;
+        let cy = (f64::from(y_m) / PROP_OBSTACLE_CELL_M).floor() as i32;
+        let Some(indices) = self.cells.get(&(cx, cy)) else {
+            return false;
+        };
+        indices.iter().any(|&i| {
+            let obb = &self.obstacles[i];
+            let eff_pad = if obb.is_vehicle {
+                f64::from(pad_m).max(VEHICLE_SHRUB_OBSTACLE_PAD_M)
+            } else {
+                f64::from(pad_m)
+            };
+            obb.contains_standing_person(f64::from(x_m), f64::from(y_m), f64::from(z_m), eff_pad)
         })
     }
 
@@ -6617,6 +7265,60 @@ fn extra_stone_density_mult(region: FoliageRegion) -> f32 {
 /// so Mediterranean/gravel scarp walls are not flooded with chalk-white limestone boulders.
 const ROCKY_VERGE_STONE_MULT: f32 = 1.0;
 const ROCKY_VERGE_ROCK_MULT: f32 = 1.0;
+
+/// Build horizontal stone/rock exclusion OBBs along every [`wrcg_formats::stage_extract::ClothFenceIr`]
+/// segment (`half_width = 0.85 m`) so `gc_rock` / `gc_stone` never clip through netting fences.
+#[must_use]
+pub fn build_cloth_fence_rock_obstacles(
+    cloth_fences: &[wrcg_formats::stage_extract::ClothFenceIr],
+) -> Vec<PropObstacleObb> {
+    const FENCE_ROCK_HALF_WIDTH_M: f64 = 0.85;
+    let mut out = Vec::new();
+    for fence in cloth_fences {
+        let fence_h = f64::from(fence.height_m.max(1.2));
+        for seg in fence.points_wrcg_m.windows(2) {
+            let p0 = [
+                f64::from(seg[0][0]),
+                f64::from(seg[0][1]),
+                f64::from(seg[0][2]),
+            ];
+            let p1 = [
+                f64::from(seg[1][0]),
+                f64::from(seg[1][1]),
+                f64::from(seg[1][2]),
+            ];
+            let dx = p1[0] - p0[0];
+            let dy = p1[1] - p0[1];
+            let seg_len = dx.hypot(dy);
+            if !seg_len.is_finite() || seg_len < 0.05 {
+                continue;
+            }
+            let ux = dx / seg_len;
+            let uy = dy / seg_len;
+            out.push(PropObstacleObb {
+                center_xy_m: [f64::midpoint(p0[0], p1[0]), f64::midpoint(p0[1], p1[1])],
+                axis_x_xy: [ux, uy],
+                axis_y_xy: [-uy, ux],
+                half_extents_m: [seg_len * 0.5 + 0.35, FENCE_ROCK_HALF_WIDTH_M],
+                min_z_m: p0[2].min(p1[2]) - 0.5,
+                max_z_m: p0[2].max(p1[2]) + fence_h + 0.5,
+                is_building: false,
+                is_vehicle: false,
+            });
+        }
+    }
+    out
+}
+
+fn allows_extra_on_layer(
+    region: FoliageRegion,
+    def_id: &str,
+    flags: GroundcoverLayerFlags,
+) -> bool {
+    !(region == FoliageRegion::CentralEurope
+        && def_id == "gc_rock"
+        && !(flags.is_rocky() || flags.is_scarp() || flags.is_bare_verge()))
+}
 
 fn splat_extra_density_with_verge(
     def: &GroundcoverSpeciesDef,
@@ -6789,6 +7491,7 @@ fn sample_poisson(lambda: f32, seed: u32) -> usize {
 struct ExtraEmitCtx<'a> {
     grid: &'a SplatGrassGrid<'a>,
     prop_index: &'a PropObstacleIndex<'a>,
+    rock_index: &'a PropObstacleIndex<'a>,
     def: &'a GroundcoverSpeciesDef,
     seed: u32,
     gx: usize,
@@ -6904,7 +7607,12 @@ fn emit_splat_extra_instance(ctx: &ExtraEmitCtx<'_>, out: &mut Vec<FoliageInstan
     ) {
         return;
     }
-    if ctx.prop_index.blocks(x, y, ground_z, foot) {
+    let blocked_by_prop = if def.kind == GroundcoverKind::Shrub {
+        ctx.prop_index.blocks_shrub(x, y, ground_z, foot)
+    } else {
+        ctx.prop_index.blocks(x, y, ground_z, foot)
+    };
+    if blocked_by_prop || (is_stone && ctx.rock_index.blocks(x, y, ground_z, foot)) {
         return;
     }
     let yaw_deg = f64::from(hash_unit(ctx.seed ^ 0xC3)) * 360.0;
@@ -6942,6 +7650,7 @@ pub fn generate_splat_groundcover_extras(
 
 fn extra_expected_count(
     grid: &SplatGrassGrid<'_>,
+    region: FoliageRegion,
     roster: &[GroundcoverSpeciesDef],
     stone_mult: f32,
     non_med_verge_suppress_m: Option<f32>,
@@ -6961,6 +7670,9 @@ fn extra_expected_count(
             non_med_verge_suppress_m,
         );
         for def in roster {
+            if !allows_extra_on_layer(region, def.id, flags) {
+                continue;
+            }
             expected += f64::from(
                 splat_extra_density_with_verge(
                     def,
@@ -7000,7 +7712,7 @@ pub fn generate_splat_groundcover_extras_with_options(
         non_med_gravel_clear.then_some(non_med_gravel_verge_suppress_m(region));
     let cell_area = grid.cell_m * grid.cell_m;
     let stone_mult = extra_stone_density_mult(region);
-    let expected = extra_expected_count(grid, roster, stone_mult, non_med_verge_suppress_m);
+    let expected = extra_expected_count(grid, region, roster, stone_mult, non_med_verge_suppress_m);
     let budget = SPLAT_GROUNDCOVER_EXTRAS_BUDGET.max(1);
     let budget_scale = if expected > budget as f64 * 0.97 {
         (budget as f64 * 0.97 / expected) as f32
@@ -7008,54 +7720,68 @@ pub fn generate_splat_groundcover_extras_with_options(
         1.0
     };
     let prop_index = PropObstacleIndex::build(grid.prop_obstacles);
+    let rock_index = PropObstacleIndex::build(grid.rock_obstacles);
     let start_len = out.len();
-    for gy in 0..height {
-        for gx in 0..width {
-            let idx = gy * width + gx;
-            let cls = grid.layer_classes[idx];
-            let flags = cell_layer_flags(grid, idx);
-            let rd = grid.route_dist_m[idx];
-            let dr = grid.road_dist_m[idx];
-            let cell_suppress_m =
-                cell_non_med_verge_suppress_m(grid, gx, gy, dr, non_med_verge_suppress_m);
-            let slope = splat_cell_slope_deg(grid.heights_m, width, height, gx, gy, grid.cell_m);
-            for (si, def) in roster.iter().enumerate() {
-                let p = splat_extra_density_with_verge(
-                    def,
-                    cls,
-                    flags,
-                    rd,
-                    dr,
-                    stone_mult,
-                    cell_suppress_m,
-                ) * cell_area
-                    * budget_scale;
-                if p <= 0.0 {
-                    continue;
-                }
-                let seed = hash_u32(
-                    (gx as u32).wrapping_mul(73_856_093)
-                        ^ (gy as u32).wrapping_mul(19_349_663)
-                        ^ ((si + 64) as u32).wrapping_mul(83_492_791),
-                );
-                let count = sample_poisson(p, seed);
-                for k in 0..count {
-                    emit_splat_extra_instance(
-                        &ExtraEmitCtx {
-                            grid,
-                            prop_index: &prop_index,
-                            def,
-                            seed: seed.wrapping_add((k as u32 + 1).wrapping_mul(0x9E37_79B9)),
-                            gx,
-                            gy,
-                            slope,
-                            non_med_gravel_road_clear_m: non_med_clear_m,
-                        },
-                        out,
+    let rows: Vec<Vec<FoliageInstance>> = (0..height)
+        .into_par_iter()
+        .map(|gy| {
+            let mut row_out = Vec::new();
+            for gx in 0..width {
+                let idx = gy * width + gx;
+                let cls = grid.layer_classes[idx];
+                let flags = cell_layer_flags(grid, idx);
+                let rd = grid.route_dist_m[idx];
+                let dr = grid.road_dist_m[idx];
+                let cell_suppress_m =
+                    cell_non_med_verge_suppress_m(grid, gx, gy, dr, non_med_verge_suppress_m);
+                let slope =
+                    splat_cell_slope_deg(grid.heights_m, width, height, gx, gy, grid.cell_m);
+                for (si, def) in roster.iter().enumerate() {
+                    if !allows_extra_on_layer(region, def.id, flags) {
+                        continue;
+                    }
+                    let p = splat_extra_density_with_verge(
+                        def,
+                        cls,
+                        flags,
+                        rd,
+                        dr,
+                        stone_mult,
+                        cell_suppress_m,
+                    ) * cell_area
+                        * budget_scale;
+                    if p <= 0.0 {
+                        continue;
+                    }
+                    let seed = hash_u32(
+                        (gx as u32).wrapping_mul(73_856_093)
+                            ^ (gy as u32).wrapping_mul(19_349_663)
+                            ^ ((si + 64) as u32).wrapping_mul(83_492_791),
                     );
+                    let count = sample_poisson(p, seed);
+                    for k in 0..count {
+                        emit_splat_extra_instance(
+                            &ExtraEmitCtx {
+                                grid,
+                                prop_index: &prop_index,
+                                rock_index: &rock_index,
+                                def,
+                                seed: seed.wrapping_add((k as u32 + 1).wrapping_mul(0x9E37_79B9)),
+                                gx,
+                                gy,
+                                slope,
+                                non_med_gravel_road_clear_m: non_med_clear_m,
+                            },
+                            &mut row_out,
+                        );
+                    }
                 }
             }
-        }
+            row_out
+        })
+        .collect();
+    for row in rows {
+        out.extend(row);
     }
     out.len() - start_len
 }
@@ -7283,6 +8009,7 @@ mod tests {
             has_road_collision,
             road_clearance: None,
             prop_obstacles: &[],
+            rock_obstacles: &[],
             surface_sampler: None,
             shift_m: [0.0; 3],
             budget: 200_000,
@@ -8168,7 +8895,12 @@ mod tests {
         let (w, h) = (120usize, 16usize);
         let (route_dist, road_dist, heights, field) = verge_test_fixture(w, h);
         let classes = vec![GroundcoverClass::Bare; w * h];
-        let flags = vec![GroundcoverLayerFlags::from_bits(GroundcoverLayerFlags::STONY); w * h];
+        let flags = vec![
+            GroundcoverLayerFlags::from_bits(
+                GroundcoverLayerFlags::STONY | GroundcoverLayerFlags::BARE_VERGE,
+            );
+            w * h
+        ];
         let mut grid = grass_grid(&route_dist, &road_dist, &classes, &heights, w, h, true);
         grid.layer_flags = Some(&flags);
         grid.road_clearance = Some(&field);
@@ -8662,18 +9394,21 @@ mod tests {
         grouped.insert(
             ("oak".into(), 0),
             vec![
-                mat(1_000.0, -800.0, 200.0, 1.2), // near route -> INCLUDED
+                mat(1_000.0, -800.0, 200.0, 1.2), // 8 m from route -> INCLUDED (<= 15 m)
                 mat(2_000.0, 150.0, 100.0, 1.0),  // on route (< 3 m + r) -> EXCLUDED
-                mat(5_000.0, 11_000.0, 0.0, 1.0), // 110 m from route, 10 m from Road_* -> INCLUDED
+                mat(2_500.0, 1_000.0, 100.0, 1.0), // 10 m from route -> INCLUDED (<= 15 m)
+                mat(2_500.0, 2_500.0, 100.0, 1.0), // 25 m from route -> EXCLUDED (> 15 m)
+                mat(5_000.0, 11_000.0, 0.0, 1.0), // 110 m from route, 10 m from Road_* -> INCLUDED (<= 12 m)
+                mat(5_000.0, 11_500.0, 0.0, 1.0), // 115 m from route, 15 m from Road_* -> EXCLUDED (> 12 m)
                 mat(5_000.0, 10_100.0, 0.0, 1.0), // 1 m from Road_* -> EXCLUDED
-                mat(4_500.0, 9_500.0, 0.0, 1.0),  // 95 m from route, 5 m from Road_* -> INCLUDED
+                mat(4_500.0, 9_500.0, 0.0, 1.0), // 95 m from route, 5 m from Road_* -> INCLUDED (<= 12 m)
             ],
         );
         grouped.insert(
             ("far_maple".into(), 0),
             vec![
-                mat(2_500.0, 3_500.0, 100.0, 1.0), // 35 m from route -> INCLUDED (<= 45 m)
-                mat(2_500.0, 5_500.0, 100.0, 1.0), // 55 m from route -> EXCLUDED (> 45 m)
+                mat(2_500.0, 1_000.0, 100.0, 1.0), // 10 m from route, far_* impostor -> EXCLUDED
+                mat(2_500.0, 3_500.0, 100.0, 1.0), // 35 m from route, far_* impostor -> EXCLUDED
             ],
         );
         for (sp, x_cm, y_cm, z_cm, sc) in [
@@ -8722,7 +9457,7 @@ mod tests {
         let total_capsules: usize = capsule_batches.iter().map(|b| b.capsules.len()).sum();
         assert_eq!(
             total_capsules, 7,
-            "expected 3 oaks + 1 far_maple + MESQUITE_03 + CACTUS_MX_01_01 + BANANATREE"
+            "expected 4 oaks (<= 15 m route / <= 12 m road; 25 m route & 15 m road rejected) + 0 far_maple + MESQUITE_03 + CACTUS_MX_01_01 + BANANATREE"
         );
         let total_rocks: usize = rock_batches.iter().map(|b| b.boxes.len()).sum();
         assert_eq!(total_rocks, 3, "expected 2 gc_rock + 1 large gc_stone");
@@ -9366,8 +10101,8 @@ mod tests {
             "matrix scale must remain orthonormal"
         );
         assert!(
-            sloped_grass[8] > 0.35,
-            "30 deg +X slope grass up-vector must tilt strongly toward +X, got {}",
+            sloped_grass[8] > 0.03 && sloped_grass[8] <= 1.5 * 20.0_f64.to_radians().sin() + 1e-4,
+            "30 deg +X slope grass up-vector must tilt subtly (<= 20 deg) toward +X, got {}",
             sloped_grass[8]
         );
         assert!(
@@ -9377,7 +10112,7 @@ mod tests {
         );
         assert!(
             sloped_grass[14] >= 200.0 - f64::from(SHORT_GRASS_MAX_SLOPE_SINK_M * 100.0) - 1e-4,
-            "short grass slope sink must stay capped at 2 cm, got {}",
+            "short grass slope sink must stay capped at 12 cm, got {}",
             sloped_grass[14]
         );
         let tall_grass =
@@ -9385,16 +10120,16 @@ mod tests {
         assert!(
             (tall_grass[14] - (200.0 - f64::from(TALL_GROUNDCOVER_MAX_SLOPE_SINK_M * 100.0))).abs()
                 < 1e-4,
-            "tall groundcover slope sink must cap at 4 cm, got {}",
+            "tall groundcover slope sink must cap at 20 cm, got {}",
             tall_grass[14]
         );
 
         let cliff_grass =
             foliage_instance_matrix_on_slope(&inst, Some([0.985, 0.0, 0.174]), 0.7, 0.37, true);
+        let cliff_tilt_deg = (cliff_grass[10] / 1.5).clamp(-1.0, 1.0).acos().to_degrees();
         assert!(
-            cliff_grass[10] / 1.5 > 0.75,
-            "80 deg cliff tilt must stay capped upright, got up.z={}",
-            cliff_grass[10] / 1.5
+            cliff_tilt_deg <= 20.0 + 1e-3,
+            "80 deg cliff tilt must stay capped <= 20 deg upright, got {cliff_tilt_deg:.2} deg"
         );
     }
 
@@ -9438,8 +10173,8 @@ mod tests {
         let visible_fraction =
             (f64::from(tuft_height_m) * 100.0 - total_sink_cm) / (f64::from(tuft_height_m) * 100.0);
         assert!(
-            visible_fraction >= 0.89,
-            "0.35 m grass tuft on 40 deg slope must keep >= 89% above ground, got {:.1}%",
+            visible_fraction >= 0.55,
+            "0.35 m grass tuft on 40 deg slope must keep >= 55% above ground (crown clamp), got {:.1}%",
             visible_fraction * 100.0
         );
 
@@ -9530,18 +10265,18 @@ mod tests {
             "zero groundcover extras may overhang retaining-wall rim"
         );
 
-        // Moderate hillside (drop = 0.96 m over 1.0 m <= 1.0 m) must still emit grass.
+        // Moderate hillside (drop = 0.55 m over 1.0 m ≈ 28.8 deg <= 32 deg) must still emit grass.
         let mut hill_heights = vec![0.0f32; w * h];
         for gy in 0..h {
             for gx in 0..w {
-                hill_heights[gy * w + gx] = gx as f32 * 0.96;
+                hill_heights[gy * w + gx] = gx as f32 * 0.55;
             }
         }
         let hill_grid = grass_grid(&route_dist, &road_dist, &classes, &hill_heights, w, h, true);
         let mut hill_out = Vec::new();
         assert!(
             generate_splat_grass(&hill_grid, FoliageRegion::EastAsia, &mut hill_out) > 0,
-            "hillside with <= 1.0 m drop per 1.0 m must survive cliff-rim guard"
+            "moderate 28.8 deg hillside must survive cliff-rim guard"
         );
     }
 
@@ -9963,6 +10698,7 @@ mod tests {
             min_z_m: 9.6,
             max_z_m: 11.5,
             is_building: false,
+            is_vehicle: false,
         };
         let high_arch_obb = PropObstacleObb {
             center_xy_m: [2.0, 2.0],
@@ -9972,6 +10708,7 @@ mod tests {
             min_z_m: 11.2, // > ground (10.0) + 1.0
             max_z_m: 14.0,
             is_building: false,
+            is_vehicle: false,
         };
         let buried_obb = PropObstacleObb {
             center_xy_m: [14.0, 2.0],
@@ -9981,6 +10718,7 @@ mod tests {
             min_z_m: 7.0,
             max_z_m: 9.3, // < ground (10.0) - 0.5
             is_building: false,
+            is_vehicle: false,
         };
         let obs = [rock_obb, high_arch_obb, buried_obb];
         let mut grid = grass_grid(&route_dist, &road_dist, &classes, &heights, w, h, true);
@@ -10025,7 +10763,7 @@ mod tests {
         let mut steep_heights = vec![10.0f32; w * h];
         for gy in 0..h {
             for gx in 0..w {
-                steep_heights[gy * w + gx] = gx as f32 * 0.7; // interior atan(0.7) = 35 deg > 28 deg
+                steep_heights[gy * w + gx] = gx as f32 * 0.58; // interior atan(0.58) = 30.1 deg (in (28, 32])
             }
         }
         let mossy_flags = classify_layer_flags("Rock_Mossy");
@@ -10050,7 +10788,7 @@ mod tests {
             steep_out
                 .iter()
                 .all(|i| !(1.0..=15.0).contains(&(i.position_cm[0] / 100.0))),
-            "steep (35 deg > 28 deg) interior Rock_Mossy cells must suppress splat grass"
+            "steep (30.1 deg > 28 deg) interior Rock_Mossy cells must suppress splat grass"
         );
         let steep_grass_flags = vec![grass_flags; w * h];
         steep_grid.layer_flags = Some(&steep_grass_flags);
@@ -10060,7 +10798,7 @@ mod tests {
             steep_grass_out
                 .iter()
                 .any(|i| (1.0..=15.0).contains(&(i.position_cm[0] / 100.0))),
-            "non-rocky Grass cells at 35 deg must still emit grass"
+            "non-rocky Grass cells at 30.1 deg must still emit grass"
         );
         let mut flat_rock_grid =
             grass_grid(&route_dist, &road_dist, &classes, &heights, w, h, true);
@@ -10183,7 +10921,8 @@ mod tests {
             ([8.0, 0.0, 10.0], [12.0, 16.0, 14.0], [8.0, 16.0, 10.0]),
         ];
 
-        // Baseline: without wall exclusion, nz = 0.707 passes GRASS_MIN_NORMAL_Z and spawns grass.
+        // Baseline: with GRASS_MIN_NORMAL_Z = 0.80 (36.87 deg), the 45 deg wall face (nz = 0.707)
+        // is already rejected by the slope guard even without wall_tris exclusion.
         let mut baseline_grid = grass_grid(&route_dist, &road_dist, &classes, &heights, w, h, true);
         baseline_grid.surface_sampler = Some(&sampler);
         let mut baseline_out = Vec::new();
@@ -10191,8 +10930,8 @@ mod tests {
         assert!(
             baseline_out
                 .iter()
-                .any(|i| (8.0..=12.0).contains(&(i.position_cm[0] / 100.0))),
-            "baseline 45 deg wall face should pass GRASS_MIN_NORMAL_Z without wall_tris exclusion"
+                .all(|i| !(8.0..=12.0).contains(&(i.position_cm[0] / 100.0))),
+            "45 deg wall face (nz=0.707) must be rejected by GRASS_MIN_NORMAL_Z=0.80"
         );
 
         // With apply_wall_and_curb_exclusions: 0 grass tufts on face or within 0.65 m, meadow 2 m
@@ -10569,6 +11308,7 @@ mod tests {
             min_z_m: 9.5,
             max_z_m: 22.0,
             is_building: true,
+            is_vehicle: false,
         };
         let cliff_rock = PropObstacleObb {
             center_xy_m: [120.0, 250.0],
@@ -10578,6 +11318,7 @@ mod tests {
             min_z_m: 9.5,
             max_z_m: 35.0,
             is_building: false,
+            is_vehicle: false,
         };
         let mut unfiltered = Vec::new();
         generate_far_forest_instances(
@@ -10929,6 +11670,29 @@ mod tests {
             nordic_birch
                 .iter()
                 .any(|(pkg, _)| pkg.contains("BirchBareSweden"))
+        );
+        // Summer Finland (`FI2_FINLAND`) maps to CentralEurope and receives leafy silver birches.
+        assert_eq!(
+            FoliageRegion::from_stage_id("FI2_FINLAND"),
+            FoliageRegion::CentralEurope
+        );
+        assert!(
+            regional_tree_pool(FoliageRegion::from_stage_id("FI2_FINLAND"), "birch")
+                .iter()
+                .all(|(pkg, obj)| pkg.contains("Silverbirch") && obj.starts_with("SM_Silverbirch"))
+        );
+        // Generic stems (`TREE`, `BUSH`, `PLANT`) qualify with their parent directory name.
+        assert_eq!(
+            native_flora_species_key("DATA:/VEG/TREE/BIRCH/TREE.PSI"),
+            "native_flora:BIRCH_TREE"
+        );
+        assert_eq!(
+            native_flora_species_key("DATA:/VEG/TREE/EUROPEANASPEN/TREE.PSI"),
+            "native_flora:EUROPEANASPEN_TREE"
+        );
+        assert_eq!(
+            native_flora_species_key("DATA:/VEG/TREE/SIBERIANPINE/TREE.PSI"),
+            "native_flora:SIBERIANPINE_TREE"
         );
     }
 
@@ -11292,6 +12056,99 @@ mod tests {
                 .count(),
             0,
             "gc_stone and gc_rock must be rejected on steep surface_sampler walls (normal_z = 0.55)"
+        );
+    }
+
+    #[test]
+    fn central_europe_gc_rock_requires_rocky_scarp_or_bare_verge_and_respects_fence_obbs() {
+        let (w, h) = (64usize, 24usize);
+        let route_dist = vec![6.0f32; w * h];
+        let road_dist = vec![3.0f32; w * h];
+        let heights = vec![10.0f32; w * h];
+        let grass_classes = vec![GroundcoverClass::Grass; w * h];
+        let plain_stony =
+            vec![GroundcoverLayerFlags::from_bits(GroundcoverLayerFlags::STONY); w * h];
+        let mut lawn_grid = grass_grid(
+            &route_dist,
+            &road_dist,
+            &grass_classes,
+            &heights,
+            w,
+            h,
+            true,
+        );
+        lawn_grid.layer_flags = Some(&plain_stony);
+        let mut lawn_out = Vec::new();
+        generate_splat_groundcover_extras(&lawn_grid, FoliageRegion::CentralEurope, &mut lawn_out);
+        assert_eq!(
+            lawn_out.iter().filter(|i| i.species == "gc_rock").count(),
+            0,
+            "CentralEurope must not spawn gc_rock boulders on manicured flat grass lawns"
+        );
+        assert!(lawn_out.iter().any(|i| i.species == "gc_stone"));
+
+        let rocky_flags = vec![
+            GroundcoverLayerFlags::from_bits(
+                GroundcoverLayerFlags::STONY | GroundcoverLayerFlags::ROCKY,
+            );
+            w * h
+        ];
+        let mut rocky_grid = grass_grid(
+            &route_dist,
+            &road_dist,
+            &grass_classes,
+            &heights,
+            w,
+            h,
+            true,
+        );
+        rocky_grid.layer_flags = Some(&rocky_flags);
+        let mut rocky_out = Vec::new();
+        generate_splat_groundcover_extras(
+            &rocky_grid,
+            FoliageRegion::CentralEurope,
+            &mut rocky_out,
+        );
+        assert!(rocky_out.iter().any(|i| i.species == "gc_rock"));
+
+        // Cloth fence segment covering the entire strip suppresses 100% of gc_rock and gc_stone.
+        let fences: Vec<wrcg_formats::stage_extract::ClothFenceIr> = (0..=h)
+            .map(|y| wrcg_formats::stage_extract::ClothFenceIr {
+                name: format!("Fence_{y}"),
+                kind: "NetCloth".to_string(),
+                material_pma: "DE_FENCE.PMA".to_string(),
+                points_wrcg_m: vec![[0.0, y as f32, 10.0], [w as f32, y as f32, 10.0]],
+                height_m: 1.5,
+                panel_width_m: 2.0,
+                panel_count: 1,
+                material: None,
+            })
+            .collect();
+        let fence_obbs = build_cloth_fence_rock_obstacles(&fences);
+        let mut fenced_grid = grass_grid(
+            &route_dist,
+            &road_dist,
+            &grass_classes,
+            &heights,
+            w,
+            h,
+            true,
+        );
+        fenced_grid.layer_flags = Some(&rocky_flags);
+        fenced_grid.rock_obstacles = &fence_obbs;
+        let mut fenced_out = Vec::new();
+        generate_splat_groundcover_extras(
+            &fenced_grid,
+            FoliageRegion::CentralEurope,
+            &mut fenced_out,
+        );
+        assert_eq!(
+            fenced_out
+                .iter()
+                .filter(|i| matches!(i.species.as_str(), "gc_stone" | "gc_rock"))
+                .count(),
+            0,
+            "ClothFenceIr exclusion OBBs must block gc_rock and gc_stone from clipping fences"
         );
     }
 
@@ -12254,6 +13111,7 @@ mod tests {
             min_z_m: 10.0,
             max_z_m: 11.2,
             is_building: false,
+            is_vehicle: false,
         };
         let obs = [banner_obb];
         let mut grid = grass_grid(&route, &road, &classes, &heights, w, h, true);
@@ -12283,6 +13141,26 @@ mod tests {
                 inst.species
             );
         }
+    }
+
+    #[test]
+    fn vehicle_obstacle_clears_procedural_shrubs_within_3m_while_keeping_grass() {
+        let ambulance = PropObstacleObb {
+            center_xy_m: [10.0, 10.0],
+            axis_x_xy: [1.0, 0.0],
+            axis_y_xy: [0.0, 1.0],
+            half_extents_m: [2.88, 1.26],
+            min_z_m: 10.0,
+            max_z_m: 12.52,
+            is_building: false,
+            is_vehicle: true,
+        };
+        let obs = [ambulance];
+        let idx = PropObstacleIndex::build(&obs);
+        // 2.70 m in front of bumper (x = 12.88 + 2.70 = 15.58): shrub cleared, grass kept.
+        assert!(idx.blocks_shrub(15.58, 10.0, 10.0, 0.25));
+        assert!(!idx.blocks_shrub(16.10, 10.0, 10.0, 0.25));
+        assert!(!idx.blocks_grass(15.58, 10.0, 10.0, GRASS_OBSTACLE_PAD_M));
     }
 
     #[test]
@@ -12435,5 +13313,515 @@ mod tests {
         );
         assert_eq!(bank_grass.len(), base_grass.len());
         assert_eq!(bank_extras.len(), base_extras.len());
+    }
+
+    #[test]
+    fn wide_grass_rejected_at_30deg_while_short_tufts_stay_upright_and_sink_on_25deg() {
+        let (w, h) = (32usize, 32usize);
+        let slope_30_tan = 30.0_f32.to_radians().tan();
+        let heights_30: Vec<f32> = (0..h)
+            .flat_map(|gy| {
+                (0..w).map(move |gx| 10.0 + (gx as f32 + 0.5) * slope_30_tan + (gy as f32) * 0.0)
+            })
+            .collect();
+        let route_dist = vec![20.0_f32; w * h];
+        let road_dist = vec![20.0_f32; w * h];
+        let classes = vec![GroundcoverClass::Grass; w * h];
+        let grid_30 = grass_grid(&route_dist, &road_dist, &classes, &heights_30, w, h, true);
+        let mut out_30 = Vec::new();
+        generate_splat_grass(&grid_30, FoliageRegion::Mediterranean, &mut out_30);
+        assert!(
+            out_30.iter().all(|inst| {
+                let is_wide = inst.species.starts_with("gc_ext_") || inst.species == "gc_wild";
+                !is_wide
+            }),
+            "wide grass patches (radius_m > 0.80) must be rejected on 30 deg slopes"
+        );
+        assert!(
+            out_30.iter().any(|inst| regional_groundcover_def(
+                FoliageRegion::Mediterranean,
+                &inst.species
+            )
+            .is_some_and(|d| d.radius_m <= 0.80)),
+            "compact short tufts (radius_m <= 0.80) must still populate 30 deg grassy banks"
+        );
+
+        let slope_25_rad = 25.0_f32.to_radians();
+        let (sin25, cos25) = slope_25_rad.sin_cos();
+        let inst = FoliageInstance {
+            species: "gc_straw".to_string(),
+            mesh_index: 0,
+            position_cm: [0.0, 0.0, 500.0],
+            yaw_deg: 0.0,
+            scale: 1.0,
+        };
+        let mat_25 =
+            foliage_instance_matrix_on_slope(&inst, Some([sin25, 0.0, cos25]), 0.5, 0.5, true);
+        let tilt_deg = mat_25[10].clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            tilt_deg <= 20.0 + 1e-3,
+            "upright tuft on 25 deg bank must stay within <= 20 deg tilt, got {tilt_deg:.2}"
+        );
+        assert!(
+            mat_25[14] < 500.0
+                && mat_25[14] >= 500.0 - f64::from(SHORT_GRASS_MAX_SLOPE_SINK_M * 100.0) - 1e-3,
+            "upright tuft on 25 deg bank must sink smoothly within (0, 12] cm, got {}",
+            500.0 - mat_25[14]
+        );
+    }
+
+    fn make_horizon_skirt_test_terrain() -> ExtractedTerrain {
+        use wrcg_formats::terrain_extract::{PwsNode, PwsSplatTile};
+
+        let dim = 129usize;
+        let cell_m = 16.0_f32;
+        let origin = [-1024.0_f32, -1024.0_f32];
+        let mut heights = vec![100.0_f32; dim * dim];
+        for gy in 0..dim {
+            let y = origin[1] + gy as f32 * cell_m;
+            for gx in 0..dim {
+                let x = origin[0] + gx as f32 * cell_m;
+                heights[gy * dim + gx] = if y < -256.0 {
+                    100.0 + (x + 1024.0) * 55.0_f32.to_radians().tan()
+                } else {
+                    100.0 + (y + 1024.0) * 0.08
+                };
+            }
+        }
+        ExtractedTerrain {
+            level: "IT_SKIRT_TEST".to_string(),
+            pws_path: String::new(),
+            origin_xy_m: origin,
+            height_2m_cell_m: cell_m,
+            height_2m_width: dim,
+            height_2m_height: dim,
+            heights_2m: heights,
+            positions: vec![[-256.0, -256.0, 100.0], [256.0, 256.0, 100.0]],
+            triangles: Vec::new(),
+            tri_layers: Vec::new(),
+            mesh_window_m: [-256.0, -256.0, 512.0],
+            mesh_cell_m: 2.0,
+            decoded_tile_count: 1,
+            macro_color_tiles: Vec::new(),
+            splat_tiles: vec![PwsSplatTile {
+                node: PwsNode {
+                    index: 0,
+                    level: 0,
+                    x0_m: -1024.0,
+                    y0_m: -1024.0,
+                    size_m: 2048.0,
+                    offset: 0,
+                    compressed_size: 1,
+                },
+                splat: vec![[1u8, 1u8, 255u8]; 68 * 68],
+            }],
+            vegetation_trees: Vec::new(),
+            vegetation_ground: Vec::new(),
+            fine_tiles_05m: wrcg_formats::terrain_extract::PwsFineHeightMap::default(),
+        }
+    }
+
+    #[test]
+    fn horizon_skirt_forest_plants_outside_active_window_and_skips_cliffs() {
+        let terrain = make_horizon_skirt_test_terrain();
+        let layers = vec![PlmTerrainLayer {
+            index: 1,
+            name: "gravel_forest".to_string(),
+            diffuse_map: None,
+            normal_map: None,
+            physics_material: None,
+            roughness: 0.9,
+            tint_rgba: [1.0; 4],
+            specular: 0.1,
+        }];
+        let route = vec![RoutePoint {
+            s_m: 0.0,
+            pos: glam::DVec3::new(0.0, 0.0, 100.0),
+        }];
+        let mut out = Vec::new();
+        generate_far_forest_instances_with_obstacles(
+            &FarForestRequest {
+                terrain: &terrain,
+                terrain_layers: &layers,
+                route: &route,
+                shift_m: [0.0; 3],
+                region: FoliageRegion::Mediterranean,
+                surface_sampler: None,
+                prop_obstacles: &[],
+            },
+            &mut out,
+        );
+        let horizon_trees: Vec<&FoliageInstance> = out
+            .iter()
+            .filter(|i| i.species.starts_with("far_horizon_"))
+            .collect();
+        assert!(
+            !horizon_trees.is_empty(),
+            "expected sparse distant-skirt trees outside small mesh_window_m"
+        );
+        assert!(horizon_trees.len() <= FAR_HORIZON_FOREST_MAX_INSTANCES);
+        for inst in &horizon_trees {
+            let wx = (inst.position_cm[0] * 0.01) as f32;
+            let wy = (-inst.position_cm[1] * 0.01) as f32;
+            let wz = (inst.position_cm[2] * 0.01) as f32;
+            assert!(
+                !inside_xy_bounds(wx, wy, [-256.0, 256.0, -256.0, 256.0]),
+                "horizon-skirt tree must never spawn inside active mesh_window_m: ({wx}, {wy})"
+            );
+            assert!(
+                !((-1024.0..=1024.0).contains(&wx) && wy > -1024.0 && wy < -272.0),
+                "horizon-skirt tree must never spawn on 55 deg south cliff: ({wx}, {wy})"
+            );
+            let (skirt_z, slope_deg) =
+                sample_horizon_skirt_height_and_slope(&terrain, HORIZON_SKIRT_MARGIN_M, wx, wy)
+                    .expect("tree must lie on HorizonSkirt grid");
+            assert!(slope_deg <= FAR_HORIZON_FOREST_MAX_SLOPE_DEG + 1e-3);
+            assert!(
+                (wz - (skirt_z - FAR_HORIZON_FOREST_ROOT_SINK_M)).abs() < 1e-2,
+                "horizon-skirt tree root must sit -1.5 m into HorizonSkirt ({skirt_z}), got {wz}"
+            );
+            assert!((1.2..=1.6).contains(&inst.scale));
+        }
+    }
+
+    #[test]
+    fn horizon_skirt_forest_reaches_summits_past_2200m_up_to_3400m() {
+        use wrcg_formats::terrain_extract::{PwsNode, PwsSplatTile};
+
+        let dim = 257usize;
+        let cell_m = 32.0_f32;
+        let origin = [-4096.0_f32, -4096.0_f32];
+        let heights = vec![500.0_f32; dim * dim];
+        let terrain = ExtractedTerrain {
+            level: "IT_SUMMIT_TEST".to_string(),
+            pws_path: String::new(),
+            origin_xy_m: origin,
+            height_2m_cell_m: cell_m,
+            height_2m_width: dim,
+            height_2m_height: dim,
+            heights_2m: heights,
+            positions: vec![[-256.0, -256.0, 500.0], [256.0, 256.0, 500.0]],
+            triangles: Vec::new(),
+            tri_layers: Vec::new(),
+            mesh_window_m: [-256.0, -256.0, 512.0],
+            mesh_cell_m: 2.0,
+            decoded_tile_count: 1,
+            macro_color_tiles: Vec::new(),
+            splat_tiles: vec![PwsSplatTile {
+                node: PwsNode {
+                    index: 0,
+                    level: 0,
+                    x0_m: -4096.0,
+                    y0_m: -4096.0,
+                    size_m: 8192.0,
+                    offset: 0,
+                    compressed_size: 1,
+                },
+                splat: vec![[1u8, 1u8, 255u8]; 68 * 68],
+            }],
+            vegetation_trees: Vec::new(),
+            vegetation_ground: Vec::new(),
+            fine_tiles_05m: wrcg_formats::terrain_extract::PwsFineHeightMap::default(),
+        };
+        let layers = vec![PlmTerrainLayer {
+            index: 1,
+            name: "gravel_forest".to_string(),
+            diffuse_map: None,
+            normal_map: None,
+            physics_material: None,
+            roughness: 0.9,
+            tint_rgba: [1.0; 4],
+            specular: 0.1,
+        }];
+        let route = vec![RoutePoint {
+            s_m: 0.0,
+            pos: glam::DVec3::new(0.0, 0.0, 500.0),
+        }];
+        let mut out = Vec::new();
+        generate_far_forest_instances_with_obstacles(
+            &FarForestRequest {
+                terrain: &terrain,
+                terrain_layers: &layers,
+                route: &route,
+                shift_m: [0.0; 3],
+                region: FoliageRegion::Mediterranean,
+                surface_sampler: None,
+                prop_obstacles: &[],
+            },
+            &mut out,
+        );
+        let horizon_dists: Vec<f32> = out
+            .iter()
+            .filter(|i| i.species.starts_with("far_horizon_"))
+            .map(|i| {
+                let wx = (i.position_cm[0] * 0.01) as f32;
+                let wy = (-i.position_cm[1] * 0.01) as f32;
+                wx.hypot(wy)
+            })
+            .collect();
+        assert!(
+            horizon_dists
+                .iter()
+                .any(|&d| (2_500.0..=3_400.0).contains(&d)),
+            "expected grounded summit trees in the 2,500..3,400 m band"
+        );
+        assert!(
+            horizon_dists
+                .iter()
+                .all(|&d| d <= FAR_HORIZON_FOREST_MAX_DIST_M + 32.0),
+            "no horizon tree should exceed FAR_HORIZON_FOREST_MAX_DIST_M"
+        );
+        assert!(horizon_dists.len() <= FAR_HORIZON_FOREST_MAX_INSTANCES);
+    }
+
+    fn it_cone_test_terrain() -> ExtractedTerrain {
+        use wrcg_formats::terrain_extract::{PwsNode, PwsSplatTile};
+
+        // Mimic it_ss1: heights_2m stops at X = +1024 m while HorizonSkirt extends to +4024 m.
+        let dim = 65usize;
+        let cell_m = 32.0_f32;
+        let origin = [-1024.0_f32, -1024.0_f32];
+        ExtractedTerrain {
+            level: "IT_CONE_TEST".to_string(),
+            pws_path: String::new(),
+            origin_xy_m: origin,
+            height_2m_cell_m: cell_m,
+            height_2m_width: dim,
+            height_2m_height: dim,
+            heights_2m: vec![300.0_f32; dim * dim],
+            positions: vec![[-256.0, -256.0, 300.0], [256.0, 256.0, 300.0]],
+            triangles: Vec::new(),
+            tri_layers: Vec::new(),
+            mesh_window_m: [-256.0, -256.0, 512.0],
+            mesh_cell_m: 2.0,
+            decoded_tile_count: 1,
+            macro_color_tiles: Vec::new(),
+            splat_tiles: vec![PwsSplatTile {
+                node: PwsNode {
+                    index: 0,
+                    level: 0,
+                    x0_m: -1024.0,
+                    y0_m: -1024.0,
+                    size_m: 2048.0,
+                    offset: 0,
+                    compressed_size: 1,
+                },
+                splat: vec![[1u8, 1u8, 255u8]; 68 * 68],
+            }],
+            vegetation_trees: Vec::new(),
+            vegetation_ground: Vec::new(),
+            fine_tiles_05m: wrcg_formats::terrain_extract::PwsFineHeightMap::default(),
+        }
+    }
+
+    #[test]
+    fn horizon_skirt_outer_band_extends_beyond_heightmap_edge() {
+        let terrain = it_cone_test_terrain();
+        let layers = vec![PlmTerrainLayer {
+            index: 1,
+            name: "forest_soil".to_string(),
+            diffuse_map: None,
+            normal_map: None,
+            physics_material: None,
+            roughness: 0.9,
+            tint_rgba: [1.0; 4],
+            specular: 0.1,
+        }];
+        let route = vec![RoutePoint {
+            s_m: 0.0,
+            pos: glam::DVec3::new(0.0, 0.0, 300.0),
+        }];
+        let mut skirt_out = Vec::new();
+        generate_far_forest_instances_with_obstacles(
+            &FarForestRequest {
+                terrain: &terrain,
+                terrain_layers: &layers,
+                route: &route,
+                shift_m: [0.0; 3],
+                region: FoliageRegion::Mediterranean,
+                surface_sampler: None,
+                prop_obstacles: &[],
+            },
+            &mut skirt_out,
+        );
+        assert!(
+            skirt_out.iter().any(|i| {
+                i.species.starts_with("far_horizon_") && (i.position_cm[0] * 0.01) > 1_100.0
+            }),
+            "HorizonSkirt trees must extend beyond heights_2m X=+1024 m edge via clamped border splat"
+        );
+    }
+
+    #[test]
+    fn far_mesh_cone_receives_grounded_trees_on_forested_biomes_only() {
+        let terrain = it_cone_test_terrain();
+        let route = vec![RoutePoint {
+            s_m: 0.0,
+            pos: glam::DVec3::new(0.0, 0.0, 300.0),
+        }];
+        // Distant gentle cone on IT_REMO_FAR_MESH (slope ~22 deg, z = 400..500 m, X = 1800..2050 m).
+        let cone_tris = vec![
+            [
+                [1800.0, 0.0, 400.0],
+                [2050.0, -120.0, 500.0],
+                [2050.0, 120.0, 500.0],
+            ],
+            [
+                [1800.0, 0.0, 400.0],
+                [2050.0, 120.0, 500.0],
+                [1800.0, 240.0, 400.0],
+            ],
+            // Steep 65 deg cliff (must be skipped).
+            [
+                [1800.0, 400.0, 400.0],
+                [1850.0, 400.0, 520.0],
+                [1800.0, 600.0, 400.0],
+            ],
+        ];
+        let mut med_out = Vec::new();
+        let med_n = generate_far_backdrop_mesh_forest_instances(
+            &cone_tris,
+            &terrain,
+            &route,
+            [0.0; 3],
+            FoliageRegion::Mediterranean,
+            Some(350.0),
+            &mut med_out,
+        );
+        assert!(
+            med_n > 0,
+            "forested Mediterranean FAR_MESH cone must receive trees"
+        );
+        for inst in &med_out {
+            let wy = -inst.position_cm[1] * 0.01;
+            let wz = inst.position_cm[2] * 0.01;
+            assert!(
+                wy < 300.0,
+                "65 deg cliff triangle must be skipped, got y={wy}"
+            );
+            assert!(
+                (398.0..=499.0).contains(&wz),
+                "tree root must be seated on cone -1.5 m, got z={wz}"
+            );
+        }
+        // Arid, savanna, and snow biomes must never receive FAR_MESH backdrop trees.
+        for skip_region in [
+            FoliageRegion::AridDesert,
+            FoliageRegion::Savanna,
+            FoliageRegion::NordicSnow,
+        ] {
+            let mut skipped = Vec::new();
+            assert_eq!(
+                generate_far_backdrop_mesh_forest_instances(
+                    &cone_tris,
+                    &terrain,
+                    &route,
+                    [0.0; 3],
+                    skip_region,
+                    None,
+                    &mut skipped,
+                ),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn wide_grass_clears_road_edge_with_compact_fallback() {
+        let (w, h) = (32usize, 32usize);
+        let route_dist = vec![10.0_f32; w * h];
+        let classes = vec![GroundcoverClass::Grass; w * h];
+        let flat_heights = vec![100.0_f32; w * h];
+        let near_road = vec![2.0_f32; w * h];
+        let near_grid = grass_grid(&route_dist, &near_road, &classes, &flat_heights, w, h, true);
+        let mut near_out = Vec::new();
+        generate_splat_grass(&near_grid, FoliageRegion::CentralEurope, &mut near_out);
+        assert!(
+            near_out.iter().all(|i| {
+                let def = regional_groundcover_def(FoliageRegion::CentralEurope, &i.species)
+                    .expect("valid species");
+                def.radius_m * (i.scale as f32) <= 2.0 - SPLAT_GRASS_ROAD_CLEAR_M + 1e-3
+                    && !i.species.starts_with("gc_ext_")
+            }),
+            "wide gc_ext_* sheets must not overhang the 2.0 m road edge"
+        );
+        assert!(
+            near_out.iter().any(|i| {
+                let def = regional_groundcover_def(FoliageRegion::CentralEurope, &i.species)
+                    .expect("valid species");
+                def.radius_m <= COMPACT_TUFT_FALLBACK_MAX_RADIUS_M
+            }),
+            "compact grass tufts must still populate the road verge"
+        );
+    }
+
+    #[test]
+    fn wide_grass_rejects_convex_drops_and_keeps_flat_meadows() {
+        let (w, h) = (32usize, 32usize);
+        let route_dist = vec![10.0_f32; w * h];
+        let classes = vec![GroundcoverClass::Grass; w * h];
+        let flat_heights = vec![100.0_f32; w * h];
+        let mut crest_heights = vec![100.0_f32; w * h];
+        for gy in 0..h {
+            for gx in 14..w {
+                crest_heights[gy * w + gx] = 99.65;
+            }
+        }
+        let far_road = vec![25.0_f32; w * h];
+        let crest_grid = grass_grid(&route_dist, &far_road, &classes, &crest_heights, w, h, true);
+        let mut crest_out = Vec::new();
+        generate_splat_grass(&crest_grid, FoliageRegion::CentralEurope, &mut crest_out);
+        assert!(
+            crest_out.iter().all(|i| !i.species.starts_with("gc_ext_")
+                || !(12.5..14.0).contains(&((i.position_cm[0] * 0.01) as f32))),
+            "wide gc_ext_* must not perch on a convex crest whose outer radius drops 0.35 m"
+        );
+        for inst in crest_out
+            .iter()
+            .filter(|i| i.species.starts_with("gc_ext_"))
+        {
+            let x = (inst.position_cm[0] * 0.01) as f32;
+            let y = (-inst.position_cm[1] * 0.01) as f32;
+            let def = regional_groundcover_def(FoliageRegion::CentralEurope, &inst.species)
+                .expect("valid species");
+            let cz = sample_grid_height_bilinear(&crest_grid, x, y).unwrap_or(100.0);
+            let max_drop_m = (WIDE_GRASS_MAX_POST_SINK_DROP_M
+                + grass_root_sink_cm(def.mesh_object, def.height_m) * 0.01)
+                .min(WIDE_GRASS_MAX_RAW_DROP_M);
+            assert!(!has_wide_groundcover_perimeter_drop(
+                &crest_grid,
+                x,
+                y,
+                cz,
+                def.radius_m * inst.scale as f32,
+                max_drop_m,
+            ));
+        }
+        assert!(
+            crest_out.iter().any(|i| {
+                let x = (i.position_cm[0] * 0.01) as f32;
+                let def = regional_groundcover_def(FoliageRegion::CentralEurope, &i.species)
+                    .expect("valid species");
+                (11.5..13.0).contains(&x) && def.radius_m <= COMPACT_TUFT_FALLBACK_MAX_RADIUS_M
+            }),
+            "compact tufts should still cover the crest shoulder without wide overhang shelves"
+        );
+        let flat_grid = grass_grid(&route_dist, &far_road, &classes, &flat_heights, w, h, true);
+        let mut flat_out = Vec::new();
+        generate_splat_grass(&flat_grid, FoliageRegion::CentralEurope, &mut flat_out);
+        assert!(flat_out.iter().any(|i| i.species.starts_with("gc_ext_")));
+        let mut diag_heights = vec![100.0_f32; w * h];
+        for gy in 17..h {
+            for gx in 17..w {
+                diag_heights[gy * w + gx] = 99.70;
+            }
+        }
+        let diag_grid = grass_grid(&route_dist, &far_road, &classes, &diag_heights, w, h, true);
+        assert!(has_wide_groundcover_perimeter_drop(
+            &diag_grid, 16.0, 16.0, 100.0, 3.0, 0.21
+        ));
+        assert!(!has_wide_groundcover_perimeter_drop(
+            &flat_grid, 16.0, 16.0, 100.0, 3.0, 0.21
+        ));
     }
 }

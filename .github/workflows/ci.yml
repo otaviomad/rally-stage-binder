@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-core:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        # Schema tests run against tracked bin/acr_stage.usmap.
+        # Tests referencing untracked work/, bin/retoc/, or local Steam installs self-skip when absent.
+        # Skip the 3 unguarded tests that assert on untracked _internal/ or work/acr/acr07-donors:
+        #   - parse_real_shipped_usmaps_and_roundtrip (ue-asset/src/usmap.rs)
+        #   - donor_pool_discovers_foliage_two_sided_and_glass_donors_from_repo (acr-builder/src/prop_cook.rs)
+        #   - spline_cable_without_textures_emits_solid_pma_mic_instead_of_road_fallback (acr-builder/src/pipeline_pkg.rs)
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --workspace -- `
+            --skip parse_real_shipped_usmaps_and_roundtrip `
+            --skip donor_pool_discovers_foliage_two_sided_and_glass_donors_from_repo `
+            --skip spline_cable_without_textures_emits_solid_pma_mic_instead_of_road_fallback
+
+  rust-ui:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/stage-studio-ui -> target"
+
+      - name: Locate Windows SDK fxc.exe
+        # rust/stage-studio-ui/.cargo/config.toml points GPUI_FXC_PATH at gitignored tools/fxc-shim.exe
+        # for local GNU builds; override it with the runner's Windows SDK x64 fxc.exe.
+        run: |
+          $fxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter fxc.exe -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\fxc\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $fxc) {
+            $cmd = Get-Command fxc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $fxc = $cmd.Source }
+          }
+          if (-not $fxc) {
+            Write-Error "Could not locate Windows SDK x64 fxc.exe for GPUI_FXC_PATH."
+            exit 1
+          }
+          Write-Host "Using GPUI_FXC_PATH=$fxc"
+          Add-Content -Path $env:GITHUB_ENV -Value "GPUI_FXC_PATH=$fxc"
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path rust/stage-studio-ui/Cargo.toml -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path rust/stage-studio-ui/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run UI tests
+        run: cargo test --manifest-path rust/stage-studio-ui/Cargo.toml
+
+  website:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build website
+        run: npm run build

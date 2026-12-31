@@ -64,6 +64,10 @@ pub(crate) const SHRUB_END_CULL_CM: i32 = 80_000;
 pub(crate) const HERBACEOUS_START_CULL_CM: i32 = 26_000;
 /// Herbaceous tuft and native wildflower HISM end cull distance in cm (`400 m`).
 pub(crate) const HERBACEOUS_END_CULL_CM: i32 = 40_000;
+/// Sparse distant `HorizonSkirt` / `*_FAR_MESH` macro forest start cull distance in cm (`4,200 m`).
+pub(crate) const FAR_HORIZON_START_CULL_CM: i32 = 420_000;
+/// Sparse distant `HorizonSkirt` / `*_FAR_MESH` macro forest end cull distance in cm (`4,800 m`).
+pub(crate) const FAR_HORIZON_END_CULL_CM: i32 = 480_000;
 /// Maximum instances allowed in a single non-grass HISM component before spatial chunking
 /// (matches stock `SwedenS1Vargasen`'s `<= 2,675` instances/component).
 pub(crate) const HISM_MAX_INSTANCES_PER_COMPONENT: usize = 2_500;
@@ -742,6 +746,9 @@ pub(crate) struct WorldPartitionComposeInput<'a> {
     pub road_material_mode: ActorMaterialMode,
     pub hism_groups: &'a [CookedHismGroup],
     pub native_flora_meshes: &'a HashMap<String, CookedNativeFloraMesh>,
+    /// Optional cooked `MI_Wrcg<Stage>BirchWhiteBark` MIC overriding `Bark_Mat` (slot 0) and
+    /// `Bark_Mat_Transition` (slot 2) on `SILVER_BIRCH_TREES` HISMs while keeping leaves intact.
+    pub birch_white_bark_mat: Option<&'a (String, String)>,
     pub atmosphere: &'a StageAtmospherePlan,
     pub plm_lights: &'a [PlacedLightInstance],
     pub crowd_plan: &'a StageCrowdPlan,
@@ -774,12 +781,7 @@ pub(crate) fn compose_world_partition_stage(
 
     let mut wp = WorldPartitionBuilder::new(input.stage_name);
     add_wp_static_meshes(&mut wp, input);
-    add_wp_hisms(
-        &mut wp,
-        input.hism_groups,
-        input.foliage_region,
-        input.native_flora_meshes,
-    );
+    add_wp_hisms(&mut wp, input);
     add_wp_atmosphere_and_svt(&mut wp, input);
     let mut gameplay_data = if input.route.len() >= 2 {
         let mut data = build_gameplay_stage_data(
@@ -1846,13 +1848,15 @@ fn resolve_hism_actor_routing(
             start_cull,
             end_cull,
             actor_prefix: "WrcgVeg",
-            render_flags: if cooked.is_large_tree {
+            render_flags: (if cooked.is_large_tree {
                 HismRenderFlags::tree()
             } else {
                 HismRenderFlags::grass_or_shrub()
-            },
+            })
+            .without_wpo(),
         };
     }
+    let is_far_horizon = lower.starts_with("far_horizon_");
     let is_far = lower.starts_with("far_");
     let is_grass = is_grass_groundcover_species(lower);
     let extra_def = is_groundcover_extra_species(lower)
@@ -1860,7 +1864,14 @@ fn resolve_hism_actor_routing(
         .flatten();
     let is_tuft = lower.contains("tuft");
     let is_shrub = lower.contains("shrub") || lower.contains("bush") || lower.contains("scrub");
-    if is_far {
+    if is_far_horizon {
+        HismActorRouting {
+            start_cull: FAR_HORIZON_START_CULL_CM,
+            end_cull: FAR_HORIZON_END_CULL_CM,
+            actor_prefix: "WrcgFarVeg",
+            render_flags: HismRenderFlags::tree(),
+        }
+    } else if is_far {
         HismActorRouting {
             start_cull: 0,
             end_cull: 0,
@@ -1906,11 +1917,27 @@ fn resolve_hism_actor_routing(
     }
 }
 
+/// True for stock ACR silver-birch meshes whose dark brown `Bark_Mat` (slot 0) and
+/// `Bark_Mat_Transition` (slot 2) can be overridden with papery white `BirchBareSweden` bark
+/// while leaving summer leaf slots (`1`, `3..6`) untouched.
+pub(crate) fn is_silver_birch_mesh(mesh_obj: &str) -> bool {
+    matches!(
+        mesh_obj,
+        "SM_Silverbirch03"
+            | "SM_Silverbirch06"
+            | "SM_Silverbirch12"
+            | "SM_Silverbirch14"
+            | "SM_SilverbirchWales07"
+            | "SM_SilverbirchWales08"
+    )
+}
+
 fn resolve_hism_visual(
     group: &CookedHismGroup,
     foliage_region: FoliageRegion,
     lower: &str,
     native_flora_meshes: &HashMap<String, CookedNativeFloraMesh>,
+    birch_white_bark_mat: Option<&(String, String)>,
 ) -> HismVisualSpec {
     if is_native_flora_species(&group.species)
         && let Some(cooked) = native_flora_meshes.get(&group.species)
@@ -1954,10 +1981,23 @@ fn resolve_hism_visual(
     }
     let (mesh_pkg, mesh_obj) = regional_tree_mesh(foliage_region, &group.species, variant_hash);
     let (origin, extent, radius) = stock_foliage_mesh_bounds_cm(mesh_obj);
+    let override_materials = if is_silver_birch_mesh(mesh_obj)
+        && let Some(white_bark) = birch_white_bark_mat
+    {
+        // Verified slot layout across all 6 SM_Silverbirch* meshes:
+        // [0] = Bark_Mat, [1] = Leaf_Mat (null keeps green crown), [2] = Bark_Mat_Transition.
+        vec![
+            white_bark.clone(),
+            (String::new(), String::new()),
+            white_bark.clone(),
+        ]
+    } else {
+        Vec::new()
+    };
     HismVisualSpec {
         mesh_pkg: mesh_pkg.to_string(),
         mesh_obj: mesh_obj.to_string(),
-        override_materials: Vec::new(),
+        override_materials,
         origin,
         extent,
         radius,
@@ -2100,6 +2140,7 @@ fn build_hism_actor_specs(
     hism_groups: &[CookedHismGroup],
     foliage_region: FoliageRegion,
     native_flora_meshes: &HashMap<String, CookedNativeFloraMesh>,
+    birch_white_bark_mat: Option<&(String, String)>,
 ) -> Vec<HismActorSpec> {
     let mut specs = Vec::new();
     for group in hism_groups {
@@ -2107,7 +2148,13 @@ fn build_hism_actor_specs(
             continue;
         }
         let lower = group.species.to_ascii_lowercase();
-        let visual = resolve_hism_visual(group, foliage_region, &lower, native_flora_meshes);
+        let visual = resolve_hism_visual(
+            group,
+            foliage_region,
+            &lower,
+            native_flora_meshes,
+            birch_white_bark_mat,
+        );
         let routing =
             resolve_hism_actor_routing(&group.species, foliage_region, &lower, native_flora_meshes);
         let clean_key: String = group
@@ -2166,13 +2213,13 @@ fn build_hism_actor_specs(
     specs
 }
 
-fn add_wp_hisms(
-    wp: &mut WorldPartitionBuilder,
-    hism_groups: &[CookedHismGroup],
-    foliage_region: FoliageRegion,
-    native_flora_meshes: &HashMap<String, CookedNativeFloraMesh>,
-) {
-    for spec in build_hism_actor_specs(hism_groups, foliage_region, native_flora_meshes) {
+fn add_wp_hisms(wp: &mut WorldPartitionBuilder, input: &WorldPartitionComposeInput<'_>) {
+    for spec in build_hism_actor_specs(
+        input.hism_groups,
+        input.foliage_region,
+        input.native_flora_meshes,
+        input.birch_white_bark_mat,
+    ) {
         wp.add_hism(spec);
     }
 }
@@ -2694,6 +2741,7 @@ mod tests {
             road_material_mode: ActorMaterialMode::UseMeshStaticMaterials,
             hism_groups: &[],
             native_flora_meshes: &empty_native,
+            birch_white_bark_mat: None,
             atmosphere: &atmo,
             plm_lights: &[],
             crowd_plan: &crowd,
@@ -2879,7 +2927,7 @@ mod tests {
                 },
                 extras_bytes: Vec::new(),
             };
-            let visual = resolve_hism_visual(&group, region, species, &empty_native);
+            let visual = resolve_hism_visual(&group, region, species, &empty_native, None);
             assert_eq!(visual.mesh_obj, exp_mesh, "{species} variant {mesh_index}");
         }
     }
@@ -2961,6 +3009,7 @@ mod tests {
             FoliageRegion::Savanna,
             "native_flora:baobab",
             &native_meshes,
+            None,
         );
         let tree_routing = resolve_hism_actor_routing(
             tree_key,
@@ -2973,13 +3022,17 @@ mod tests {
         assert_eq!(tree_visual.origin, [0.0, 0.0, 600.0]);
         assert_eq!((tree_routing.start_cull, tree_routing.end_cull), (0, 0));
         assert_eq!(tree_routing.actor_prefix, "WrcgVeg");
-        assert_eq!(tree_routing.render_flags, HismRenderFlags::tree());
+        assert_eq!(
+            tree_routing.render_flags,
+            HismRenderFlags::tree().without_wpo()
+        );
 
         let aloe_visual = resolve_hism_visual(
             &mk_empty_hism_group(aloe_key),
             FoliageRegion::AridDesert,
             "native_flora:aloeverra",
             &native_meshes,
+            None,
         );
         let aloe_routing = resolve_hism_actor_routing(
             aloe_key,
@@ -2993,13 +3046,17 @@ mod tests {
             (aloe_routing.start_cull, aloe_routing.end_cull),
             (32_000, 48_000)
         );
-        assert_eq!(aloe_routing.render_flags, HismRenderFlags::grass_or_shrub());
+        assert_eq!(
+            aloe_routing.render_flags,
+            HismRenderFlags::grass_or_shrub().without_wpo()
+        );
 
         let fallback = resolve_hism_visual(
             &mk_empty_hism_group("native_flora:MISSING_CACTUS"),
             FoliageRegion::AridDesert,
             "native_flora:missing_cactus",
             &native_meshes,
+            None,
         );
         assert!(
             fallback.mesh_pkg.contains("Olivetree") || fallback.mesh_pkg.contains("Smoketree"),
@@ -3134,6 +3191,56 @@ mod tests {
     }
 
     #[test]
+    fn far_horizon_hism_routing_covers_distant_summits() {
+        let empty_native = HashMap::new();
+        for far_h_species in ["far_horizon_maple", "far_horizon_spruce"] {
+            let far_h = resolve_hism_actor_routing(
+                far_h_species,
+                FoliageRegion::Mediterranean,
+                far_h_species,
+                &empty_native,
+            );
+            assert_eq!(far_h.actor_prefix, "WrcgFarVeg");
+            assert_eq!((far_h.start_cull, far_h.end_cull), (420_000, 480_000));
+            assert_eq!(far_h.render_flags, HismRenderFlags::tree());
+        }
+    }
+
+    #[test]
+    fn silver_birch_hism_applies_white_bark_override_to_slots_0_and_2_only() {
+        let birch_mat = (
+            "/Game/Environments/Finland/Materials/MI_WrcgFinlandBirchWhiteBark".to_string(),
+            "MI_WrcgFinlandBirchWhiteBark".to_string(),
+        );
+        let visual = resolve_hism_visual(
+            &mk_empty_hism_group("birch"),
+            FoliageRegion::CentralEurope,
+            "birch",
+            &HashMap::new(),
+            Some(&birch_mat),
+        );
+        assert!(is_silver_birch_mesh(&visual.mesh_obj));
+        assert_eq!(
+            visual.override_materials,
+            vec![birch_mat.clone(), (String::new(), String::new()), birch_mat,]
+        );
+        let pine_visual = resolve_hism_visual(
+            &mk_empty_hism_group("pine"),
+            FoliageRegion::CentralEurope,
+            "pine",
+            &HashMap::new(),
+            Some(&(
+                "/Game/Environments/Finland/Materials/MI_WrcgFinlandBirchWhiteBark".into(),
+                "MI_WrcgFinlandBirchWhiteBark".into(),
+            )),
+        );
+        assert_eq!(
+            pine_visual.override_materials,
+            Vec::<(String, String)>::new()
+        );
+    }
+
+    #[test]
     fn native_flower_hism_routing_uses_herbaceous_cull_and_flags() {
         let mut flower_native = HashMap::new();
         flower_native.insert(
@@ -3147,7 +3254,10 @@ mod tests {
                 is_large_tree: false,
             },
         );
-        for sp in ["native_flora:FLOWER", "native_flora:DANDELION"] {
+        for (sp, expect_no_wpo) in [
+            ("native_flora:FLOWER", true),
+            ("native_flora:DANDELION", false),
+        ] {
             let lower = sp.to_ascii_lowercase();
             let r = resolve_hism_actor_routing(
                 sp,
@@ -3157,7 +3267,12 @@ mod tests {
             );
             assert_eq!(r.actor_prefix, "WrcgVeg");
             assert_eq!((r.start_cull, r.end_cull), (26_000, 40_000));
-            assert_eq!(r.render_flags, HismRenderFlags::grass_or_shrub());
+            let expected = if expect_no_wpo {
+                HismRenderFlags::grass_or_shrub().without_wpo()
+            } else {
+                HismRenderFlags::grass_or_shrub()
+            };
+            assert_eq!(r.render_flags, expected);
         }
     }
 
@@ -3184,7 +3299,8 @@ mod tests {
             extras_bytes: built.to_extras(Vec::new()).to_bytes(),
             built,
         };
-        let specs = build_hism_actor_specs(&[group], FoliageRegion::NordicSnow, &HashMap::new());
+        let specs =
+            build_hism_actor_specs(&[group], FoliageRegion::NordicSnow, &HashMap::new(), None);
         assert_eq!(
             specs.len(),
             16,
@@ -3232,8 +3348,12 @@ mod tests {
             extras_bytes: dense_built.to_extras(Vec::new()).to_bytes(),
             built: dense_built,
         };
-        let dense_specs =
-            build_hism_actor_specs(&[dense_group], FoliageRegion::NordicSnow, &HashMap::new());
+        let dense_specs = build_hism_actor_specs(
+            &[dense_group],
+            FoliageRegion::NordicSnow,
+            &HashMap::new(),
+            None,
+        );
         let dense_counts: Vec<i32> = dense_specs.iter().map(|s| s.num_built_instances).collect();
         assert_eq!(dense_counts, vec![2_500, 1_500]);
     }
@@ -3284,7 +3404,7 @@ mod tests {
             extras_bytes: built.to_extras(Vec::new()).to_bytes(),
             built,
         };
-        let specs = build_hism_actor_specs(&[group], FoliageRegion::AridDesert, &native_map);
+        let specs = build_hism_actor_specs(&[group], FoliageRegion::AridDesert, &native_map, None);
         assert_eq!(specs.len(), 1);
         let parsed = crate::hism::HismExtras::parse(&specs[0].hism_extras)
             .expect("jittered HISM extras must remain valid binary");
@@ -3391,6 +3511,7 @@ mod tests {
                 road_material_mode: ActorMaterialMode::UseMeshStaticMaterials,
                 hism_groups: &[],
                 native_flora_meshes: &empty_native,
+                birch_white_bark_mat: None,
                 atmosphere: &atmo,
                 plm_lights: &[],
                 crowd_plan: &crowd,
@@ -3469,6 +3590,7 @@ mod tests {
             road_material_mode: ActorMaterialMode::UseMeshStaticMaterials,
             hism_groups: &[],
             native_flora_meshes: &empty_native,
+            birch_white_bark_mat: None,
             atmosphere: &atmo,
             plm_lights: &[],
             crowd_plan: &crowd,

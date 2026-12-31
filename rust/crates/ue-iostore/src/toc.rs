@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use byteorder::{ByteOrder, LittleEndian};
-use flate2::read::ZlibDecoder;
+use flate2::{Decompress, FlushDecompress, Status};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -265,24 +265,40 @@ impl IoStoreToc {
         self.path.with_extension("ucas")
     }
 
-    /// Read and decompress a single compression block from an open `.ucas` handle.
-    pub fn read_block(
+    /// Read the raw (possibly compressed) bytes of a single compression block, reusing `out`.
+    pub(crate) fn read_raw_block(
         &self,
         ucas: &mut File,
         index: usize,
-        oodle: Option<&OodleDecoder>,
-    ) -> Result<Vec<u8>> {
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let blk = self.blocks[index];
         ucas.seek(SeekFrom::Start(blk.offset))?;
-        let mut buf = vec![0u8; blk.compressed_size as usize];
-        ucas.read_exact(&mut buf)
+        let need = blk.compressed_size as usize;
+        out.resize(need, 0);
+        ucas.read_exact(out)
             .with_context(|| format!("Truncated .ucas reading block {index}"))?;
+        Ok(())
+    }
 
+    /// Decompress a raw block read by [`Self::read_raw_block`] into `out`.
+    pub(crate) fn decompress_raw_block(
+        &self,
+        index: usize,
+        raw: &[u8],
+        out: &mut Vec<u8>,
+        oodle: Option<&OodleDecoder>,
+        zlib: Option<&mut Decompress>,
+    ) -> Result<()> {
+        let blk = self.blocks[index];
+        let expected = blk.uncompressed_size as usize;
         if blk.method_index == 0 {
-            if buf.len() != blk.uncompressed_size as usize {
+            if raw.len() != expected {
                 bail!("Uncompressed block {index} length mismatch");
             }
-            return Ok(buf);
+            out.clear();
+            out.extend_from_slice(raw);
+            return Ok(());
         }
 
         let method = self
@@ -291,24 +307,57 @@ impl IoStoreToc {
             .map_or("", String::as_str);
         match method {
             "Zlib" => {
-                let mut dec = ZlibDecoder::new(&buf[..]);
-                let mut out = Vec::with_capacity(blk.uncompressed_size as usize);
-                dec.read_to_end(&mut out)?;
-                if out.len() != blk.uncompressed_size as usize {
+                out.clear();
+                out.reserve(expected);
+                let mut owned_dec;
+                let dec = if let Some(d) = zlib {
+                    d.reset(true);
+                    d
+                } else {
+                    owned_dec = Decompress::new(true);
+                    &mut owned_dec
+                };
+                let status = dec
+                    .decompress_vec(raw, out, FlushDecompress::Finish)
+                    .with_context(|| format!("Failed to decompress Zlib block {index}"))?;
+                if !matches!(status, Status::StreamEnd) || out.len() != expected {
                     bail!(
-                        "Zlib block {index} length mismatch (got {}, expected {})",
-                        out.len(),
-                        blk.uncompressed_size
+                        "Zlib block {index} length mismatch (status={status:?}, got {}, expected {expected})",
+                        out.len()
                     );
                 }
-                Ok(out)
+                Ok(())
             }
             "Oodle" => {
                 let decoder = oodle.copied().unwrap_or_default();
-                decoder.decompress(&buf, blk.uncompressed_size as usize)
+                let decoded = decoder.decompress(raw, expected)?;
+                out.clear();
+                out.extend_from_slice(&decoded);
+                Ok(())
             }
             other => bail!("Unsupported IoStore compression method '{other}' on block {index}"),
         }
+    }
+
+    /// Read and decompress a single compression block from an open `.ucas` handle.
+    pub fn read_block(
+        &self,
+        ucas: &mut File,
+        index: usize,
+        oodle: Option<&OodleDecoder>,
+    ) -> Result<Vec<u8>> {
+        let blk = self.blocks[index];
+        let mut raw = Vec::with_capacity(blk.compressed_size as usize);
+        self.read_raw_block(ucas, index, &mut raw)?;
+        if blk.method_index == 0 {
+            if raw.len() != blk.uncompressed_size as usize {
+                bail!("Uncompressed block {index} length mismatch");
+            }
+            return Ok(raw);
+        }
+        let mut out = Vec::with_capacity(blk.uncompressed_size as usize);
+        self.decompress_raw_block(index, &raw, &mut out, oodle, None)?;
+        Ok(out)
     }
 
     /// Read the full decompressed bytes of chunk `chunk_index` from `.ucas`.

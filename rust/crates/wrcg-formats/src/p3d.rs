@@ -211,18 +211,10 @@ impl PmaMaterial {
             .unwrap_or([1.0, 1.0, 1.0, 1.0])
     }
 
-    /// UV scale and offset `(su, sv, ou, ov)` from `TileUV` or `Tiling`.
+    /// UV scale and offset `(su, sv, ou, ov)` from `TileUV` (never world-space `Tiling`).
     #[must_use]
     pub fn uv_tiling(&self) -> [f32; 4] {
         if let Some(val) = self.params.get("TileUV") {
-            match *val {
-                PmaParam::Vec4(v) => return v,
-                PmaParam::Vec2([su, sv]) => return [su, sv, 0.0, 0.0],
-                PmaParam::Float(s) => return [s, s, 0.0, 0.0],
-                _ => {}
-            }
-        }
-        if let Some(val) = self.params.get("Tiling") {
             match *val {
                 PmaParam::Vec4(v) => return v,
                 PmaParam::Vec2([su, sv]) => return [su, sv, 0.0, 0.0],
@@ -835,7 +827,11 @@ impl P3dModel {
 
 fn is_physics_or_col_node_name(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
-    up.contains("$PHYS") || up.contains("_COL") || up.contains("COLLISION")
+    up.contains("$PHYS")
+        || up.contains("$COL")
+        || up.ends_with("_COL")
+        || up.contains("_COL_")
+        || up.contains("COLLISION")
 }
 
 fn is_aux_non_visual_node_name(name: &str) -> bool {
@@ -2043,7 +2039,33 @@ mod tests {
 
             let road = read_pma(&fs::read(eng.join("PROCEDURALROAD.PMA")).unwrap()).unwrap();
             assert_eq!(road.material_class(), WrcgMaterialClass::RoadAsphalt);
+            assert_eq!(
+                road.uv_tiling(),
+                [1.0, 1.0, 0.0, 0.0],
+                "world-space Tiling on PROCEDURALROAD.PMA must not leak into UV0 uv_tiling"
+            );
         }
+    }
+
+    #[test]
+    fn pma_uv_tiling_ignores_world_space_tiling_and_reads_tile_uv() {
+        let mk = |key: &str, val: PmaParam| PmaMaterial {
+            version: 7,
+            name: "MAT".to_string(),
+            effect: "DATA:/ENGINE/EFFECTS/SURFACES/PBR/GENERIC.PFX".to_string(),
+            has_blend: false,
+            blend_bytes: [0; 5],
+            switches: BTreeMap::new(),
+            params: BTreeMap::from([(key.to_string(), val)]),
+        };
+        assert_eq!(
+            mk("Tiling", PmaParam::Float(0.07)).uv_tiling(),
+            [1.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            mk("TileUV", PmaParam::Vec4([0.155, 1.0, 0.155, 0.0])).uv_tiling(),
+            [0.155, 1.0, 0.155, 0.0]
+        );
     }
 
     #[test]
@@ -2349,5 +2371,17 @@ mod tests {
             assert_eq!(lod0[0].indices.len() / 3, expected_tris, "{psi_path}");
             assert!(lod0[0].pma_path.is_some(), "{psi_path}");
         }
+    }
+
+    #[test]
+    fn physics_or_col_filter_keeps_column_antenna_and_strips_col_nodes() {
+        assert!(!is_physics_or_col_node_name("HR_COLUMN_ANTENNA"));
+        assert!(!is_physics_or_col_node_name("Col_Statue_Base"));
+        assert!(is_physics_or_col_node_name("FOO_COL"));
+        assert!(is_physics_or_col_node_name("FOO_COL_01"));
+        assert!(is_physics_or_col_node_name("foo_col_mesh"));
+        assert!(is_physics_or_col_node_name("FOO$COL"));
+        assert!(is_physics_or_col_node_name("FOO$PHYS"));
+        assert!(is_physics_or_col_node_name("FOO_COLLISION"));
     }
 }

@@ -586,7 +586,7 @@ impl Default for BodySetupAggGeom {
         Self {
             box_elems: Vec::new(),
             sphyl_elems: Vec::new(),
-            collision_profile: "BlockAll".to_string(),
+            collision_profile: "NoCollision".to_string(),
             body_setup_guid: [0x22; 16],
         }
     }
@@ -618,10 +618,11 @@ pub struct StaticMeshMaterialRef {
     pub class_name: MaterialImportClass,
 }
 
-/// Aggressive `FStaticMeshRenderData::ScreenSize[8]` thresholds for high-poly repeated props
-/// so dense geometry steps down to lower LODs earlier than [`StaticMeshAsset::new`]'s default.
+/// Moderated `FStaticMeshRenderData::ScreenSize[8]` thresholds for high-poly repeated props
+/// so roadside stone walls and rocks hold crisp `LOD0` well ahead of the car while still stepping
+/// down earlier than [`StaticMeshAsset::new`]'s default at long range.
 pub const REPEATED_HIGH_POLY_LOD_SCREEN_SIZES: [f32; 8] =
-    [2.0, 0.45, 0.20, 0.08, 0.04, 0.02, 0.01, 0.005];
+    [2.0, 0.18, 0.08, 0.035, 0.018, 0.009, 0.0045, 0.002];
 
 /// Pure-Rust binary UE 5.6 cooked `StaticMesh` asset reader & writer.
 #[derive(Debug, Clone)]

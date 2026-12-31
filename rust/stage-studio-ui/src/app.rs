@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActiveModal {
     None,
+    AlphaNotice,
     Settings,
     Maintenance,
     SettingsMaintenance,
@@ -90,6 +91,7 @@ pub(crate) struct StageStudioApp {
     pub(crate) latest_report: Option<MaintenanceReport>,
     pub(crate) active_job: Option<RunningJob>,
     job_started: Option<Instant>,
+    last_poll_at: Option<Instant>,
     pub(crate) job_elapsed: Duration,
     pub(crate) status_text: String,
     pub(crate) status_tone: StatusTone,
@@ -168,7 +170,7 @@ impl StageStudioApp {
             directions: HashMap::new(),
             details_open: false,
             expanded_metrics: None,
-            active_modal: ActiveModal::None,
+            active_modal: ActiveModal::AlphaNotice,
             system_mode: window.appearance().into(),
             draft: prefs.clone(),
             prefs,
@@ -182,6 +184,7 @@ impl StageStudioApp {
             latest_report: None,
             active_job: None,
             job_started: None,
+            last_poll_at: None,
             job_elapsed: Duration::ZERO,
             status_text: String::new(),
             status_tone: StatusTone::Normal,
@@ -382,6 +385,20 @@ impl StageStudioApp {
             self.open_settings_modal(window, cx);
             return;
         }
+        let lengths: Vec<(String, Option<f64>)> = self
+            .queue
+            .variants()
+            .map(|v| {
+                let km = self
+                    .catalog
+                    .stage(&v.slug)
+                    .and_then(|s| s.route.length_km());
+                (v.slug.clone(), km)
+            })
+            .collect();
+        for (slug, km) in lengths {
+            self.queue.set_variant_length(&slug, km);
+        }
         self.queue.begin();
         self.expanded_metrics = None;
         let items = self
@@ -420,7 +437,9 @@ impl StageStudioApp {
         self.status_text = req.initial_phase();
         self.maintenance_notice = None;
         self.status_tone = StatusTone::Normal;
-        self.job_started = Some(Instant::now());
+        let now = Instant::now();
+        self.job_started = Some(now);
+        self.last_poll_at = Some(now);
         self.job_elapsed = Duration::ZERO;
         self.logs.clear();
         self.log_open = false;
@@ -431,7 +450,7 @@ impl StageStudioApp {
         cx.spawn_in(window, async move |view, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(120))
+                    .timer(Duration::from_millis(40))
                     .await;
                 if !matches!(
                     view.update_in(cx, |this, _, cx| this.poll_job(cx)),
@@ -452,6 +471,12 @@ impl StageStudioApp {
         let Some(job) = &self.active_job else {
             return false;
         };
+        let now = Instant::now();
+        let dt_secs = self
+            .last_poll_at
+            .replace(now)
+            .map_or(0.0, |prev| now.duration_since(prev).as_secs_f64());
+        let reduce_motion = cx.reduce_motion();
         let before = self.job_elapsed.as_secs();
         if let Some(started) = self.job_started {
             self.job_elapsed = started.elapsed();
@@ -461,6 +486,9 @@ impl StageStudioApp {
             match job.rx.try_recv() {
                 Ok(JobEvent::Log(line)) => self.logs.push(line),
                 Ok(JobEvent::Phase(phase)) => self.status_text = phase,
+                Ok(JobEvent::Progress { slug, event }) => {
+                    self.queue.apply_progress(&slug, event, now);
+                }
                 Ok(JobEvent::Report(report)) => self.latest_report = Some(report),
                 Ok(JobEvent::Variant { slug, outcome }) => self.queue.update(&slug, outcome),
                 Ok(JobEvent::Finished { outcome, message }) => break (outcome, message),
@@ -468,6 +496,9 @@ impl StageStudioApp {
                     break (JobOutcome::Failed, "Worker stopped unexpectedly.".into());
                 }
                 Err(TryRecvError::Empty) => {
+                    if self.queue.phase == Phase::Running {
+                        changed |= self.queue.tick_progress(now, dt_secs, reduce_motion);
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -478,6 +509,7 @@ impl StageStudioApp {
         };
         self.active_job = None;
         self.job_started = None;
+        self.last_poll_at = None;
         let exporting = self.queue.phase == Phase::Running;
         if exporting {
             self.queue.finish(&message);
@@ -592,6 +624,7 @@ impl Render for StageStudioApp {
             );
         let dialog = match self.active_modal {
             ActiveModal::None => return root,
+            ActiveModal::AlphaNotice => self.render_alpha_notice(cx).into_any_element(),
             ActiveModal::Settings => self.render_settings_modal(cx).into_any_element(),
             ActiveModal::Maintenance | ActiveModal::SettingsMaintenance => {
                 self.render_maintenance_modal(cx).into_any_element()

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a zero-dependency offline HTML viewer for full-res ACR vs WRCG comparisons.
 
-Scans `work/autocam/` for all 14 main countries (Set A / Wave 1 / Wave 2 = 140 pairs)
+Scans `work/autocam/` for all 19 main countries (Set A / Wave 1 / Wave 2 / Wave 3 = 190 pairs)
 and Set B (5 core countries = 50 pairs), validates every relative path and PNG dimension,
 checks camera lock deltas across manifests, and emits `work/autocam/compare_viewer.html`.
 
@@ -61,6 +61,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         shotlist_rel_path="set_a/se_ss3.json",
         legacy_rel_dir="set_a_before/se_ss3",
         acr_candidates=(
+            CandidateSource("iter41b_verify/se_ss3", "v0.1 (Iter 41b)", "iter41b", "v0.1 Final"),
             CandidateSource("iter32_verify/se_ss3", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter19_verify/se_ss3", "Iter 19", "iter19", "Iter 19 (Fresh)"),
             CandidateSource("iter18_verify/se_ss3", "Iter 18", "iter18", "Iter 18 (Fresh)"),
@@ -88,6 +89,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         shotlist_rel_path="set_a/mx_mexico.json",
         legacy_rel_dir="set_a_before/mx_mexico",
         acr_candidates=(
+            CandidateSource("iter42_verify/mx_mexico", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
             CandidateSource("iter32_verify/mx_mexico", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter21_verify/mx_mexico", "Iter 21", "iter21", "Iter 21 (Fresh)"),
             CandidateSource("iter20_verify/mx_mexico", "Iter 20", "iter20", "Iter 20 (Fresh)"),
@@ -115,6 +117,8 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         shotlist_rel_path="set_a/ke_kenya.json",
         legacy_rel_dir="set_a_before/ke_kenya",
         acr_candidates=(
+            CandidateSource("iter42_verify/ke_kenya", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
+            CandidateSource("iter34_verify/ke_kenya", "Iter 34", "iter34", "Iter 34 (Final)"),
             CandidateSource("iter32_verify/ke_kenya", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter24_verify/ke_kenya", "Iter 24", "iter24", "Iter 24 (Fresh)"),
             CandidateSource("iter19_verify/ke_kenya", "Iter 19", "iter19", "Iter 19 (Fresh)"),
@@ -137,8 +141,9 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         stage_title="France — SS1 (Corse)",
         set_id="set_a",
         wrcg_rel_dir="wrcg_new_maps_w1_trial1/fr_ss1",
-        shotlist_rel_path="new_maps_w1/fr_ss1.json",
+        shotlist_rel_path="iter38_verify/new_maps_w1/fr_ss1.json",
         acr_candidates=(
+            CandidateSource("iter42_verify/fr_ss1", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
             CandidateSource("iter32_verify/fr_ss1", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter19_verify/fr_ss1", "Iter 19", "iter19", "Iter 19 (Fresh)"),
             CandidateSource("iter18_verify/fr_ss1", "Iter 18", "iter18", "Iter 18 (Fresh)"),
@@ -165,6 +170,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         wrcg_rel_dir="wrcg_new_maps_w2_trial1/ee_ss2",
         shotlist_rel_path="new_maps_w2/ee_ss2/shotlist.json",
         acr_candidates=(
+            CandidateSource("iter42_verify/ee_ss2", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
             CandidateSource("iter32_verify/ee_ss2", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter24_verify/ee_ss2", "Iter 24", "iter24", "Iter 24 (Fresh)"),
             CandidateSource("iter23_verify/ee_ss2", "Iter 23", "iter23", "Iter 23 (Fresh)"),
@@ -194,6 +200,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         shotlist_rel_path="set_a/de_panzerplatte.json",
         legacy_rel_dir="set_a_before/de_panzerplatte",
         acr_candidates=(
+            CandidateSource("iter42_verify/de_panzerplatte", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
             CandidateSource("iter32_verify/de_panzerplatte", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter24_verify/de_panzerplatte", "Iter 24", "iter24", "Iter 24 (Fresh)"),
             CandidateSource("iter19_verify/de_panzerplatte", "Iter 19", "iter19", "Iter 19 (Fresh)"),
@@ -217,6 +224,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         shotlist_rel_path="set_a/jp_japan.json",
         legacy_rel_dir="set_a_before/jp_japan",
         acr_candidates=(
+            CandidateSource("iter42_verify/jp_japan", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
             CandidateSource("iter32_verify/jp_japan", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter19_verify/jp_japan", "Iter 19", "iter19", "Iter 19 (Fresh)"),
             CandidateSource("iter18_verify/jp_japan", "Iter 18", "iter18", "Iter 18 (Fresh)"),
@@ -235,8 +243,9 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         stage_title="Greece — SS3 (Acropolis)",
         set_id="set_a",
         wrcg_rel_dir="wrcg_new_maps_w1_trial1/gr_ss3",
-        shotlist_rel_path="new_maps_w1/gr_ss3.json",
+        shotlist_rel_path="iter38_verify/new_maps_w1/gr_ss3.json",
         acr_candidates=(
+            CandidateSource("iter42_verify/gr_ss3", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
             CandidateSource("iter32_verify/gr_ss3", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter19_verify/gr_ss3", "Iter 19", "iter19", "Iter 19 (Fresh)"),
             CandidateSource("iter18_verify/gr_ss3", "Iter 18", "iter18", "Iter 18 (Fresh)"),
@@ -256,8 +265,10 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         stage_title="Italy — SS1 (Sanremo)",
         set_id="set_a",
         wrcg_rel_dir="wrcg_new_maps_w1_trial1/it_ss1",
-        shotlist_rel_path="new_maps_w1/it_ss1.json",
+        shotlist_rel_path="iter38_verify/new_maps_w1/it_ss1.json",
         acr_candidates=(
+            CandidateSource("iter42_verify/it_ss1", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
+            CandidateSource("iter34_verify/it_ss1", "Iter 34", "iter34", "Iter 34 (Final)"),
             CandidateSource("iter32_verify/it_ss1", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter19_verify/it_ss1", "Iter 19", "iter19", "Iter 19 (Fresh)"),
             CandidateSource("iter18_verify/it_ss1", "Iter 18", "iter18", "Iter 18 (Fresh)"),
@@ -275,8 +286,9 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         stage_title="Portugal — SS4",
         set_id="set_a",
         wrcg_rel_dir="wrcg_new_maps_w1_trial1/pt_ss4",
-        shotlist_rel_path="new_maps_w1/pt_ss4.json",
+        shotlist_rel_path="iter38_verify/new_maps_w1/pt_ss4.json",
         acr_candidates=(
+            CandidateSource("iter42_verify/pt_ss4", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
             CandidateSource("iter33_verify/pt_ss4", "Iter 33", "iter33", "Iter 33 (Final)"),
             CandidateSource("iter32_verify/pt_ss4", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter23_verify/pt_ss4", "Iter 23", "iter23", "Iter 23 (Fresh)"),
@@ -308,6 +320,8 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         wrcg_rel_dir="wrcg_new_maps_w2_trial1/ar_ss2",
         shotlist_rel_path="new_maps_w2/ar_ss2/shotlist.json",
         acr_candidates=(
+            CandidateSource("iter42_verify/ar_ss2", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
+            CandidateSource("iter34_verify/ar_ss2", "Iter 34", "iter34", "Iter 34 (Final)"),
             CandidateSource("iter32_verify/ar_ss2", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter19_verify/ar_ss2", "Iter 19", "iter19", "Iter 19 (Fresh)"),
             CandidateSource("iter18_verify/ar_ss2", "Iter 18", "iter18", "Iter 18 (Fresh)"),
@@ -330,6 +344,8 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         wrcg_rel_dir="wrcg_new_maps_w2_trial1/es_ss1",
         shotlist_rel_path="new_maps_w2/es_ss1/shotlist.json",
         acr_candidates=(
+            CandidateSource("iter42_verify/es_ss1", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
+            CandidateSource("iter34_verify/es_ss1", "Iter 34", "iter34", "Iter 34 (Final)"),
             CandidateSource("iter32_verify/es_ss1", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter20_verify/es_ss1", "Iter 20", "iter20", "Iter 20 (Fresh)"),
             CandidateSource("iter19_verify/es_ss1", "Iter 19", "iter19", "Iter 19 (Fresh)"),
@@ -352,6 +368,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         wrcg_rel_dir="wrcg_new_maps_w2_trial1/mc_ss3",
         shotlist_rel_path="new_maps_w2/mc_ss3/shotlist.json",
         acr_candidates=(
+            CandidateSource("iter42_verify/mc_ss3", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
             CandidateSource("iter32_verify/mc_ss3", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter20_verify/mc_ss3", "Iter 20", "iter20", "Iter 20 (Fresh)"),
             CandidateSource("iter19_verify/mc_ss3", "Iter 19", "iter19", "Iter 19 (Fresh)"),
@@ -370,6 +387,7 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
         wrcg_rel_dir="wrcg_new_maps_w2_trial1/nz_ss2",
         shotlist_rel_path="new_maps_w2/nz_ss2/shotlist.json",
         acr_candidates=(
+            CandidateSource("iter42_verify/nz_ss2", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
             CandidateSource("iter33_verify/nz_ss2", "Iter 33", "iter33", "Iter 33 (Final)"),
             CandidateSource("iter32_verify/nz_ss2", "Iter 32", "iter32", "Iter 32 (Final)"),
             CandidateSource("iter24_verify/nz_ss2", "Iter 24", "iter24", "Iter 24 (Fresh)"),
@@ -382,6 +400,71 @@ MAIN_STAGES: tuple[StageSpec, ...] = (
             CandidateSource("iter9_verify/nz_ss2", "Iter 9", "iter9", "Iter 9 (Fresh)"),
             CandidateSource("iter8_verify/nz_ss2", "Iter 8", "iter8", "Iter 8 (Fresh)"),
             CandidateSource("new_maps_w2/nz_ss2", "W2", "w2", "W2 (Pre-Iter 8)"),
+        ),
+    ),
+    StageSpec(
+        slug="tk_ss1",
+        code="TK",
+        country="Turkey",
+        stage_title="Turkey — SS1 (Datça)",
+        set_id="set_a",
+        wrcg_rel_dir="wrcg_new_maps_w3_trial1/tk_ss1",
+        shotlist_rel_path="new_maps_w3/tk_ss1/shotlist.json",
+        acr_candidates=(
+            CandidateSource("iter41b_verify/tk_ss1", "v0.1 (Iter 41b)", "iter41b", "v0.1 Final"),
+            CandidateSource("iter34_verify/tk_ss1", "Iter 34", "iter34", "Iter 34 (Final)"),
+        ),
+    ),
+    StageSpec(
+        slug="yp_ss1",
+        code="BE",
+        country="Belgium",
+        stage_title="Belgium — SS1 (Dikkebus)",
+        set_id="set_a",
+        wrcg_rel_dir="wrcg_new_maps_w3_trial1/yp_ss1",
+        shotlist_rel_path="new_maps_w3/yp_ss1/shotlist.json",
+        acr_candidates=(
+            CandidateSource("iter42_verify/yp_ss1", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
+            CandidateSource("iter34_verify/yp_ss1", "Iter 34", "iter34", "Iter 34 (Final)"),
+        ),
+    ),
+    StageSpec(
+        slug="cr_ss1",
+        code="HR",
+        country="Croatia",
+        stage_title="Croatia — SS1 (Grdanjci)",
+        set_id="set_a",
+        wrcg_rel_dir="wrcg_new_maps_w3_trial1/cr_ss1",
+        shotlist_rel_path="new_maps_w3/cr_ss1/shotlist.json",
+        acr_candidates=(
+            CandidateSource("iter41b_verify/cr_ss1", "v0.1 (Iter 41b)", "iter41b", "v0.1 Final"),
+            CandidateSource("iter34_verify/cr_ss1", "Iter 34", "iter34", "Iter 34 (Final)"),
+        ),
+    ),
+    StageSpec(
+        slug="fi_ss3",
+        code="FI",
+        country="Finland",
+        stage_title="Finland — SS3 (Arvaja)",
+        set_id="set_a",
+        wrcg_rel_dir="wrcg_new_maps_w3_trial1/fi_ss3",
+        shotlist_rel_path="new_maps_w3/fi_ss3/shotlist.json",
+        acr_candidates=(
+            CandidateSource("iter42_verify/fi_ss3", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
+            CandidateSource("iter34_verify/fi_ss3", "Iter 34", "iter34", "Iter 34 (Final)"),
+        ),
+    ),
+    StageSpec(
+        slug="gb_ss1",
+        code="GB",
+        country="Wales",
+        stage_title="Wales — SS1 (Hafren)",
+        set_id="set_a",
+        wrcg_rel_dir="wrcg_new_maps_w3_trial1/gb_ss1",
+        shotlist_rel_path="new_maps_w3/gb_ss1/shotlist.json",
+        acr_candidates=(
+            CandidateSource("iter42_verify/gb_ss1", "v0.1 (Iter 43)", "iter43", "v0.1 Final"),
+            CandidateSource("iter34_verify/gb_ss1", "Iter 34", "iter34", "Iter 34 (Final)"),
         ),
     ),
 )
@@ -642,7 +725,7 @@ def build_stage_payload(root: Path, spec: StageSpec) -> dict[str, Any]:
         )
 
     note = spec.note
-    if spec.slug == "jp_japan" and spec.set_id == "set_a" and acr_src.build_key in ("iter33", "iter32", "iter19", "iter18", "iter17b", "iter12", "iter11", "iter8"):
+    if spec.slug == "jp_japan" and spec.set_id == "set_a" and acr_src.build_key in ("iter43", "iter41b", "iter34", "iter33", "iter32", "iter19", "iter18", "iter17b", "iter12", "iter11", "iter8"):
         note = "WRCG trial1 capture is 2560×1414 (aspect preserved via letterbox)."
 
     return {
@@ -916,6 +999,11 @@ HTML_TEMPLATE = r"""<!doctype html>
     white-space: nowrap;
     flex: 0 0 auto;
     border: 1px solid transparent;
+  }
+  .b-iter34 {
+    background: rgba(16, 185, 129, 0.48);
+    color: #ffffff;
+    border-color: rgba(209, 250, 229, 0.99);
   }
   .b-iter33 {
     background: rgba(16, 185, 129, 0.42);
@@ -1265,6 +1353,7 @@ HTML_TEMPLATE = r"""<!doctype html>
     border-radius: 50%;
     background: var(--accent);
   }
+  .label-dot.iter34 { background: #a7f3d0; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.99); }
   .label-dot.iter33 { background: #6ee7b7; box-shadow: 0 0 0 1px rgba(236, 253, 245, 0.98); }
   .label-dot.iter32 { background: #10b981; box-shadow: 0 0 0 1px rgba(209, 250, 229, 0.96); }
   .label-dot.iter24 { background: #34d399; box-shadow: 0 0 0 1px rgba(236, 253, 245, 0.95); }
@@ -1585,7 +1674,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       </div>
       <div class="stage-heading">
         <span id="topStageTitle" class="stage-title"></span>
-        <span id="topBuildBadge" class="badge b-iter32"></span>
+        <span id="topBuildBadge" class="badge b-iter34"></span>
       </div>
     </div>
 
@@ -2101,6 +2190,7 @@ const DATA = __VIEWER_DATA_JSON__;
   }
 
   function buildBadgeClass(key) {
+    if (key === "iter34") return "b-iter34";
     if (key === "iter33") return "b-iter33";
     if (key === "iter32") return "b-iter32";
     if (key === "iter24") return "b-iter24";
@@ -2125,6 +2215,7 @@ const DATA = __VIEWER_DATA_JSON__;
   }
 
   function buildDotClass(key) {
+    if (key === "iter34") return "iter34";
     if (key === "iter33") return "iter33";
     if (key === "iter32") return "iter32";
     if (key === "iter24") return "iter24";
@@ -2829,6 +2920,7 @@ def main() -> int:
 
     main_stages = [s for s in stages if s["set_id"] == "set_a"]
     set_b_stages = [s for s in stages if s["set_id"] == "set_b"]
+    iter34_stages = [s["slug"] for s in main_stages if s["build_key"] == "iter34"]
     iter33_stages = [s["slug"] for s in main_stages if s["build_key"] == "iter33"]
     iter32_stages = [s["slug"] for s in main_stages if s["build_key"] == "iter32"]
     iter24_stages = [s["slug"] for s in main_stages if s["build_key"] == "iter24"]
@@ -2852,7 +2944,7 @@ def main() -> int:
     earlier_stages = [
         (s["slug"], s["build_label"])
         for s in main_stages
-        if s["build_key"] not in ("iter33", "iter32", "iter24", "iter23", "iter22", "iter21", "iter20", "iter19", "iter18", "iter17b", "iter17", "iter16", "iter15", "iter14", "iter13", "iter12", "iter11", "iter10", "iter9", "iter8")
+        if s["build_key"] not in ("iter34", "iter33", "iter32", "iter24", "iter23", "iter22", "iter21", "iter20", "iter19", "iter18", "iter17b", "iter17", "iter16", "iter15", "iter14", "iter13", "iter12", "iter11", "iter10", "iter9", "iter8")
     ]
     legacy_stages = [s["slug"] for s in main_stages if s["has_legacy"]]
 
@@ -2881,6 +2973,7 @@ def main() -> int:
     print(f"Main stages : {len(main_stages)} ({main_pairs} pairs)")
     print(f"Set B stages: {len(set_b_stages)} ({set_b_pairs} pairs)")
     print(f"Total pairs : {total_pairs} | Verified file refs: {total_refs} | missing: {missing}")
+    print(f"Iter 34 ({len(iter34_stages)}): {', '.join(iter34_stages)}")
     print(f"Iter 33 ({len(iter33_stages)}): {', '.join(iter33_stages)}")
     print(f"Iter 32 ({len(iter32_stages)}): {', '.join(iter32_stages)}")
     print(f"Iter 24 ({len(iter24_stages)}): {', '.join(iter24_stages)}")

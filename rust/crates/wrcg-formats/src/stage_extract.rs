@@ -677,11 +677,16 @@ pub fn extract_stage_from_wrcg_with_stage_mask(
     let scene = read_plm(&raw_plm).with_context(|| format!("Failed to parse PLM '{plm_rel}'"))?;
 
     let (route_info, route_centerline, spline_mask) =
-        extract_route_centerline(&scene, spline_hint)?;
+        extract_route_centerline(&scene, spline_hint, stage_mask)?;
     let effective_mask = resolve_effective_stage_mask(stage_mask, spline_mask);
     let prm_assets = extract_level_prms(fs, pkgs.as_ref(), &level_upper, &scene, effective_mask)?;
-    let (prop_catalog, prop_instances) =
-        extract_placed_props(fs, pkgs.as_ref(), &scene, effective_mask);
+    let (prop_catalog, prop_instances) = extract_placed_props_for_stage(
+        fs,
+        pkgs.as_ref(),
+        &scene,
+        effective_mask,
+        Some(&route_info.spline_name),
+    );
     let prop_physics = extract_prop_physics(&scene, effective_mask);
     let wrcg_spectators =
         extract_wrcg_spectators(&scene, &prop_instances, &level_upper, effective_mask);
@@ -748,13 +753,18 @@ fn resolve_effective_stage_mask(explicit: Option<u32>, spline_mask: Option<u32>)
 fn extract_route_centerline(
     scene: &PlmScene,
     spline_hint: Option<&str>,
+    stage_mask: Option<u32>,
 ) -> Result<(RouteWindowInfo, Vec<RoutePoint>, Option<u32>)> {
     let candidates = collect_route_spline_candidates(scene);
     if candidates.is_empty() {
         bail!("No route spline found in .PLM scene");
     }
 
-    let selected = select_route_spline(&candidates, spline_hint)?;
+    let explicit_mask = stage_mask
+        .filter(|&m| m != u32::MAX)
+        .map(|m| m & STAGE_SELECTIVE_LOAD_BITS)
+        .filter(|&m| m != 0);
+    let selected = select_route_spline(scene, &candidates, spline_hint, explicit_mask)?;
     let spline_mask = scene.stage_mask_for_node(selected.node_id);
     let control: Vec<DVec3> = selected
         .control_points
@@ -807,39 +817,121 @@ fn collect_route_spline_candidates(scene: &PlmScene) -> Vec<PlmSpline> {
         .collect()
 }
 
+fn is_forward_stage_token(tok_up: &str) -> bool {
+    (tok_up.starts_with("SS") || tok_up.starts_with("ES"))
+        && tok_up.len() > 2
+        && tok_up[2..].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn match_spline_by_hint<'a>(pool: &[&'a PlmSpline], hint: &str) -> Option<&'a PlmSpline> {
+    if let Some(&exact) = pool.iter().find(|s| s.name.eq_ignore_ascii_case(hint)) {
+        return Some(exact);
+    }
+    let hint_up = hint.to_ascii_uppercase();
+    // Prefer an exact `_`-delimited stage token match so `"SS1"` selects `SS1_TrackSpline`
+    // rather than `SS1R_TrackSpline` when both exist in the same `.PLM`.
+    if let Some(&tok) = pool
+        .iter()
+        .filter(|s| s.name.to_ascii_uppercase().split('_').any(|t| t == hint_up))
+        .max_by(|a, b| spline_polyline_len(a).total_cmp(&spline_polyline_len(b)))
+    {
+        return Some(tok);
+    }
+    let forward = is_forward_stage_token(&hint_up);
+    let rev_tok = format!("{hint_up}R");
+    if let Some(&sub) = pool
+        .iter()
+        .filter(|s| {
+            let name_up = s.name.to_ascii_uppercase();
+            name_up.contains(&hint_up) && (!forward || !name_up.split('_').any(|t| t == rev_tok))
+        })
+        .max_by(|a, b| spline_polyline_len(a).total_cmp(&spline_polyline_len(b)))
+    {
+        return Some(sub);
+    }
+    // On `GB_WALESGB`, `DE_DEUTSCHLAND`, and `IT_ITALIASARDEGNA`, forward `ES1` uses the bare
+    // `ES_TrackSpline` name while reverse uses `ES1R_TrackSpline`.
+    if hint_up == "ES1"
+        && let Some(&bare) = pool
+            .iter()
+            .filter(|s| s.name.to_ascii_uppercase().split('_').any(|t| t == "ES"))
+            .max_by(|a, b| spline_polyline_len(a).total_cmp(&spline_polyline_len(b)))
+    {
+        return Some(bare);
+    }
+    // On Super Special Stages (`SSS_*`), inventory discovery supplies `"SSS"` / `"SSSR"` while
+    // the `.PLM` names its spline `SS1_TrackSpline` / `ES1_TrackSpline` (or reverse `*R`), or
+    // contains a single `TrackSpline`.
+    if matches!(hint_up.as_str(), "SSS" | "SSSR") {
+        let aliases: &[&str] = if hint_up == "SSSR" {
+            &["SS1R", "ES1R"]
+        } else {
+            &["SS1", "ES1"]
+        };
+        for alias in aliases {
+            if let Some(&sp) = pool
+                .iter()
+                .filter(|s| s.name.to_ascii_uppercase().split('_').any(|t| t == *alias))
+                .max_by(|a, b| spline_polyline_len(a).total_cmp(&spline_polyline_len(b)))
+            {
+                return Some(sp);
+            }
+        }
+        if pool.len() == 1 {
+            return Some(pool[0]);
+        }
+    }
+    None
+}
+
 fn select_route_spline<'a>(
+    scene: &PlmScene,
     candidates: &'a [PlmSpline],
     spline_hint: Option<&str>,
+    explicit_mask: Option<u32>,
 ) -> Result<&'a PlmSpline> {
+    let mask_pool: Vec<&'a PlmSpline> = if let Some(mask) = explicit_mask {
+        let matched: Vec<&'a PlmSpline> = candidates
+            .iter()
+            .filter(|s| {
+                scene
+                    .stage_mask_for_node(s.node_id)
+                    .is_some_and(|bits| (bits & mask) != 0)
+            })
+            .collect();
+        if matched.is_empty() {
+            candidates.iter().collect()
+        } else {
+            matched
+        }
+    } else {
+        candidates.iter().collect()
+    };
+
     if let Some(hint) = spline_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(exact) = candidates
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(hint))
-        {
-            return Ok(exact);
+        let exact_mask_narrowed = explicit_mask.is_some() && mask_pool.len() < candidates.len();
+        if let Some(sp) = match_spline_by_hint(&mask_pool, hint) {
+            return Ok(sp);
         }
-        let hint_up = hint.to_ascii_uppercase();
-        // Prefer an exact `_`-delimited stage token match so `"SS1"` selects `SS1_TrackSpline`
-        // rather than `SS1R_TrackSpline` when both exist in the same `.PLM`.
-        if let Some(tok) = candidates
-            .iter()
-            .filter(|s| s.name.to_ascii_uppercase().split('_').any(|t| t == hint_up))
-            .max_by(|a, b| spline_polyline_len(a).total_cmp(&spline_polyline_len(b)))
+        if exact_mask_narrowed
+            && let Some(sp) = mask_pool
+                .iter()
+                .copied()
+                .max_by(|a, b| spline_polyline_len(a).total_cmp(&spline_polyline_len(b)))
         {
-            return Ok(tok);
+            return Ok(sp);
         }
-        if let Some(sub) = candidates
-            .iter()
-            .filter(|s| s.name.to_ascii_uppercase().contains(&hint_up))
-            .max_by(|a, b| spline_polyline_len(a).total_cmp(&spline_polyline_len(b)))
-        {
-            return Ok(sub);
+        if mask_pool.len() < candidates.len() {
+            let all: Vec<&'a PlmSpline> = candidates.iter().collect();
+            if let Some(sp) = match_spline_by_hint(&all, hint) {
+                return Ok(sp);
+            }
         }
         bail!("Spline hint '{hint}' did not match any .PLM TrackSpline");
     }
 
-    candidates
-        .iter()
+    mask_pool
+        .into_iter()
         .max_by(|a, b| spline_polyline_len(a).total_cmp(&spline_polyline_len(b)))
         .ok_or_else(|| anyhow::anyhow!("No valid route spline candidate"))
 }
@@ -1174,17 +1266,73 @@ fn is_night_only_mesh_node(scene: &PlmScene, node: &PlmNode, norm_uri: &str) -> 
     false
 }
 
-fn extract_placed_props(
-    fs: &WrcgFs,
-    pkgs: Option<&PkgCollection>,
+/// True when a `Mesh` node references a world-origin-anchored horizon backdrop
+/// (`FAR_MESH` / `FAR_MOUNTAIN`, e.g. `FI2_FINLAND_FAR_MESH.PSI`, `HR_CROATIA_FAR_MESH.PSI`)
+/// placed at `(0, 0, 0)` by design rather than being an unplaced template pool.
+fn is_world_origin_far_backdrop(node_name: &str, norm_uri: &str) -> bool {
+    if norm_uri.contains("FAR_MESH") || norm_uri.contains("FAR_MOUNTAIN") {
+        return true;
+    }
+    let name_upper = node_name.to_ascii_uppercase();
+    name_upper.contains("FAR_MESH") || name_upper.contains("FAR_MOUNTAIN")
+}
+
+fn is_stage_prefix_token(tok_up: &str) -> bool {
+    let base = tok_up.strip_suffix('R').unwrap_or(tok_up);
+    if matches!(base, "ES" | "SSS") {
+        return true;
+    }
+    (base.starts_with("SS") || base.starts_with("ES"))
+        && base.len() > 2
+        && base[2..].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn normalize_stage_prefix_token(tok: &str) -> String {
+    let up = tok.trim().to_ascii_uppercase();
+    if up == "ES" {
+        "ES1".to_string()
+    } else if up == "ESR" {
+        "ES1R".to_string()
+    } else {
+        up
+    }
+}
+
+fn extract_active_stage_token(spline_name: &str) -> Option<String> {
+    spline_name
+        .split('_')
+        .map(normalize_stage_prefix_token)
+        .find(|tok| is_stage_prefix_token(tok))
+}
+
+/// True when a stage-prefixed marketing arch node (e.g. `ES1_Arch_Marketing_Wolf`,
+/// `SS1R_Arch_Marketing_Wolf`, `SS2R_Arch_Marketing_Wolf`) belongs to a sibling stage variant
+/// rather than the active route spline (e.g. `SS2_TrackSpline`).
+fn is_inactive_stage_prefixed_marketing_arch(
+    node_name: &str,
+    norm_uri: &str,
+    active_stage_token: Option<&str>,
+) -> bool {
+    let Some(active) = active_stage_token else {
+        return false;
+    };
+    let name_up = node_name.to_ascii_uppercase();
+    let Some(prefix) = name_up.split('_').next() else {
+        return false;
+    };
+    let norm_prefix = normalize_stage_prefix_token(prefix);
+    if !is_stage_prefix_token(&norm_prefix) || norm_prefix == active {
+        return false;
+    }
+    name_up.contains("ARCH") || norm_uri.contains("ARCH_MARKETING")
+}
+
+fn collect_scene_mesh_placements(
     scene: &PlmScene,
     stage_mask: Option<u32>,
-) -> (
-    BTreeMap<String, ExtractedPropAsset>,
-    Vec<PlacedPropInstance>,
+    active_stage_token: Option<&str>,
+    placements: &mut Vec<RawPropPlacement>,
 ) {
-    let mut placements: Vec<RawPropPlacement> = Vec::new();
-
     // 1a. Scene-node `Mesh` components (dynamic/breakable props, signs, flags, arches).
     for comp in &scene.components {
         if !comp.class_name.ends_with("::Mesh") && comp.class_name != "Mesh" {
@@ -1203,11 +1351,15 @@ fn extract_placed_props(
             continue;
         }
         let norm_uri = resolve_data_uri(raw_uri).to_ascii_uppercase();
-        if is_night_only_mesh_node(scene, node, &norm_uri) {
+        if is_night_only_mesh_node(scene, node, &norm_uri)
+            || is_inactive_stage_prefixed_marketing_arch(&node.name, &norm_uri, active_stage_token)
+        {
             continue;
         }
         let world_transform = scene.node_world_matrix(node.index);
-        if world_transform.w_axis.truncate().length() < 1e-2 {
+        if world_transform.w_axis.truncate().length() < 1e-2
+            && !is_world_origin_far_backdrop(&node.name, &norm_uri)
+        {
             continue;
         }
         placements.push(RawPropPlacement {
@@ -1220,6 +1372,39 @@ fn extract_placed_props(
             custom_color: parse_custom_vector4_tint(comp.fields.get("Custom Vector4")),
         });
     }
+}
+
+#[cfg(test)]
+fn extract_placed_props(
+    fs: &WrcgFs,
+    pkgs: Option<&PkgCollection>,
+    scene: &PlmScene,
+    stage_mask: Option<u32>,
+) -> (
+    BTreeMap<String, ExtractedPropAsset>,
+    Vec<PlacedPropInstance>,
+) {
+    extract_placed_props_for_stage(fs, pkgs, scene, stage_mask, None)
+}
+
+fn extract_placed_props_for_stage(
+    fs: &WrcgFs,
+    pkgs: Option<&PkgCollection>,
+    scene: &PlmScene,
+    stage_mask: Option<u32>,
+    spline_name: Option<&str>,
+) -> (
+    BTreeMap<String, ExtractedPropAsset>,
+    Vec<PlacedPropInstance>,
+) {
+    let active_stage_token = spline_name.and_then(extract_active_stage_token);
+    let mut placements: Vec<RawPropPlacement> = Vec::new();
+    collect_scene_mesh_placements(
+        scene,
+        stage_mask,
+        active_stage_token.as_deref(),
+        &mut placements,
+    );
 
     // 1b. Trailing SoA baked static `Mesh` components (arches, tents, stone walls, boulders, fences).
     for comp in &scene.static_components {
@@ -1239,6 +1424,13 @@ fn extract_placed_props(
             continue;
         }
         let norm_uri = resolve_data_uri(raw_uri).to_ascii_uppercase();
+        if is_inactive_stage_prefixed_marketing_arch(
+            &inst.name,
+            &norm_uri,
+            active_stage_token.as_deref(),
+        ) {
+            continue;
+        }
         placements.push(RawPropPlacement {
             node_id: 0x8000_0000 | (inst.index as u32),
             node_name: inst.name.clone(),
@@ -2059,7 +2251,7 @@ fn extract_plm_pacenotes(
     centerline: &[RoutePoint],
     stage_mask: Option<u32>,
 ) -> Vec<WrcgPacenote> {
-    let mut out = Vec::new();
+    let mut candidates: Vec<(Option<u32>, WrcgPacenote)> = Vec::new();
     for comp in &scene.components {
         if comp.class_name != "WrcPaceNote" {
             continue;
@@ -2067,7 +2259,23 @@ fn extract_plm_pacenotes(
         let Some(node) = scene.node_by_id(comp.node_id) else {
             continue;
         };
-        if !selective_load_mask_matches(node.unk16, stage_mask) {
+        // Resolve owning `WrcSplineTrackPart` first: 29/139 WRCG stages leave `WrcPaceNote.unk16`
+        // as `-1` while `"Spline Track Part"` carries the exact per-stage selective-load mask.
+        let stp_id = comp
+            .fields
+            .get("Spline Track Part")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&id| id != 0);
+        let owner_matches = if let Some(stp_node) = stp_id.and_then(|id| scene.node_by_id(id)) {
+            if stp_node.unk16 == -1 && node.unk16 != -1 {
+                selective_load_mask_matches(node.unk16, stage_mask)
+            } else {
+                selective_load_mask_matches(stp_node.unk16, stage_mask)
+            }
+        } else {
+            selective_load_mask_matches(node.unk16, stage_mask)
+        };
+        if !owner_matches {
             continue;
         }
         let world = scene.node_world_matrix(node.index);
@@ -2092,22 +2300,114 @@ fn extract_plm_pacenotes(
             .get("Show Distances")
             .is_none_or(|s| s.trim() != "0");
 
-        out.push(WrcgPacenote {
-            name: node.name.clone(),
-            s_m,
-            off_route_m,
-            world_pos: pos.to_array(),
-            rot_deg: node.rot_deg.to_array(),
-            tokens,
-            additional,
-            additional_dist_m,
-            switch_dist_m,
-            layer_index,
-            show_distances,
-        });
+        candidates.push((
+            stp_id,
+            WrcgPacenote {
+                name: node.name.clone(),
+                s_m,
+                off_route_m,
+                world_pos: pos.to_array(),
+                rot_deg: node.rot_deg.to_array(),
+                tokens,
+                additional,
+                additional_dist_m,
+                switch_dist_m,
+                layer_index,
+                show_distances,
+            },
+        ));
     }
+    let mut out = select_best_pacenote_track_part(candidates, centerline);
     out.sort_by(|a, b| a.s_m.total_cmp(&b.s_m));
     out
+}
+
+fn select_best_pacenote_track_part(
+    candidates: Vec<(Option<u32>, WrcgPacenote)>,
+    centerline: &[RoutePoint],
+) -> Vec<WrcgPacenote> {
+    if centerline.is_empty() {
+        return candidates.into_iter().map(|(_, pn)| pn).collect();
+    }
+    let mut groups: BTreeMap<u32, Vec<WrcgPacenote>> = BTreeMap::new();
+    let mut unowned: Vec<WrcgPacenote> = Vec::new();
+    for (stp_id, pn) in candidates {
+        if let Some(id) = stp_id {
+            groups.entry(id).or_default().push(pn);
+        } else {
+            unowned.push(pn);
+        }
+    }
+    if groups.len() <= 1 {
+        let mut out: Vec<WrcgPacenote> = groups.into_values().flatten().collect();
+        out.extend(unowned);
+        return out;
+    }
+
+    // Check whether distinct `WrcSplineTrackPart` groups overlap in `s_m` or carry competing
+    // `FINISH` notes (dual-lane SSS / shared selective-load bit). Keep all disjoint segments.
+    let ranges: Vec<(f64, f64, bool)> = groups
+        .values()
+        .map(|g| {
+            let lo = g.iter().map(|n| n.s_m).fold(f64::INFINITY, f64::min);
+            let hi = g.iter().map(|n| n.s_m).fold(f64::NEG_INFINITY, f64::max);
+            let has_fin = g
+                .iter()
+                .any(|n| n.tokens.iter().any(|t| t.eq_ignore_ascii_case("FINISH")));
+            (lo, hi, has_fin)
+        })
+        .collect();
+    let competing_finish = ranges.iter().filter(|r| r.2).count() > 1;
+    let has_overlap = ranges.iter().enumerate().any(|(i, a)| {
+        ranges[i + 1..]
+            .iter()
+            .any(|b| a.1.min(b.1) - a.0.max(b.0) > 100.0)
+    });
+    if !competing_finish && !has_overlap {
+        let mut out: Vec<WrcgPacenote> = groups.into_values().flatten().collect();
+        out.extend(unowned);
+        return out;
+    }
+
+    let route_len_m = centerline.last().map_or(0.0, |p| p.s_m);
+    let best_id = groups
+        .iter()
+        .max_by(|(_, a), (_, b)| {
+            score_track_part_group(a, route_len_m)
+                .partial_cmp(&score_track_part_group(b, route_len_m))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(&id, _)| id);
+    let mut out = best_id
+        .and_then(|id| groups.remove(&id))
+        .unwrap_or_default();
+    out.extend(unowned);
+    out
+}
+
+fn score_track_part_group(notes: &[WrcgPacenote], route_len_m: f64) -> (u8, usize, i64, i64) {
+    let finish_s = notes
+        .iter()
+        .filter(|n| n.tokens.iter().any(|t| t.eq_ignore_ascii_case("FINISH")))
+        .map(|n| n.s_m)
+        .fold(None::<f64>, |acc, s| {
+            Some(acc.map_or(s, |prev| {
+                if (s - route_len_m).abs() < (prev - route_len_m).abs() {
+                    s
+                } else {
+                    prev
+                }
+            }))
+        });
+    let fin_near_end = u8::from(finish_s.is_some_and(|s| (s - route_len_m).abs() <= 250.0));
+    let on_route_count = notes.iter().filter(|n| n.off_route_m <= 25.0).count();
+    let fin_err_neg = finish_s.map_or(-1_000_000, |s| -((s - route_len_m).abs() * 10.0) as i64);
+    let mut offs: Vec<f64> = notes.iter().map(|n| n.off_route_m).collect();
+    offs.sort_by(f64::total_cmp);
+    let med_off_neg = offs
+        .get(offs.len() / 2)
+        .map_or(-1_000_000, |&d| -(d * 100.0) as i64);
+    (fin_near_end, on_route_count, fin_err_neg, med_off_neg)
 }
 
 fn project_point_onto_route(pos: Vec3, centerline: &[RoutePoint]) -> (f64, f64) {
@@ -4041,6 +4341,143 @@ mod tests {
     }
 
     #[test]
+    fn pacenote_ownership_uses_spline_track_part_and_forward_es1_avoids_es1r() {
+        use crate::plm::{PlmComponent, PlmNode, PlmSpline};
+
+        let mk_node = |index: usize, node_id: u32, name: &str, unk16: i32| PlmNode {
+            index,
+            node_id,
+            parent_id: 0,
+            parent_index: None,
+            name: name.into(),
+            pos: Vec3::new(index as f32 * 10.0, 0.0, 0.0),
+            rot_deg: Vec3::ZERO,
+            scale: Vec3::ONE,
+            unk16,
+            child_count: 0,
+            comp_count: 1,
+            depth: 0,
+            flags: 0,
+        };
+        let mk_comp = |class_name: &str, node_id: u32, fields: &[(&str, &str)]| PlmComponent {
+            class_name: class_name.into(),
+            bank_mask: 0xFFFF_FFFF,
+            node_id,
+            fields: fields.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+            sub_records: Vec::new(),
+        };
+        let nodes = vec![
+            mk_node(0, 100, "ES_TrackSpline", 0x01),
+            mk_node(1, 200, "ES1R_TrackSpline", 0x02),
+            mk_node(2, 300, "SS3_MainPart", 0x10),
+            mk_node(3, 400, "SS3R_MainPart", 0x20),
+            // Both notes carry `unk16 = -1` (exact pattern on 29/139 WRCG stages).
+            mk_node(4, 500, "SS3_PN_01", -1),
+            mk_node(5, 600, "SS3R_PN_01", -1),
+        ];
+        let comps = vec![
+            mk_comp("WrcSplineTrackPart", 300, &[]),
+            mk_comp("WrcSplineTrackPart", 400, &[]),
+            mk_comp(
+                "WrcPaceNote",
+                500,
+                &[("Pace Notes", "{LEFT_3}"), ("Spline Track Part", "300")],
+            ),
+            mk_comp(
+                "WrcPaceNote",
+                600,
+                &[("Pace Notes", "{RIGHT_3}"), ("Spline Track Part", "400")],
+            ),
+        ];
+        let scene = PlmScene::from_parts_for_test(nodes, comps);
+        let ss3_notes = extract_plm_pacenotes(&scene, &[], Some(0x10));
+        assert_eq!(ss3_notes.len(), 1);
+        assert_eq!(ss3_notes[0].name, "SS3_PN_01");
+
+        let ss3r_notes = extract_plm_pacenotes(&scene, &[], Some(0x20));
+        assert_eq!(ss3r_notes.len(), 1);
+        assert_eq!(ss3r_notes[0].name, "SS3R_PN_01");
+
+        let splines = vec![
+            PlmSpline {
+                node_index: 1,
+                node_id: 200,
+                name: "ES1R_TrackSpline".into(),
+                closed: false,
+                control_points: vec![Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0)],
+            },
+            PlmSpline {
+                node_index: 0,
+                node_id: 100,
+                name: "ES_TrackSpline".into(),
+                closed: false,
+                control_points: vec![Vec3::ZERO, Vec3::new(90.0, 0.0, 0.0)],
+            },
+        ];
+        let with_mask = select_route_spline(&scene, &splines, Some("ES1"), Some(0x01)).unwrap();
+        assert_eq!(with_mask.name, "ES_TrackSpline");
+        let without_mask = select_route_spline(&scene, &splines, Some("ES1"), None).unwrap();
+        assert_eq!(without_mask.name, "ES_TrackSpline");
+    }
+
+    #[test]
+    fn sss_hint_resolves_ss1_es1_or_sole_spline_without_affecting_standard_hints() {
+        use crate::plm::PlmSpline;
+
+        let mk_spline = |node_index: usize, node_id: u32, name: &str, len: f32| PlmSpline {
+            node_index,
+            node_id,
+            name: name.into(),
+            closed: false,
+            control_points: vec![Vec3::ZERO, Vec3::new(len, 0.0, 0.0)],
+        };
+        let scene = PlmScene::from_parts_for_test(Vec::new(), Vec::new());
+
+        // Forward + reverse SS1 pair: SSS -> SS1_TrackSpline, SSSR -> SS1R_TrackSpline.
+        let pair = vec![
+            mk_spline(0, 1, "SS1R_TrackSpline", 120.0),
+            mk_spline(1, 2, "SS1_TrackSpline", 100.0),
+        ];
+        assert_eq!(
+            select_route_spline(&scene, &pair, Some("SSS"), None)
+                .unwrap()
+                .name,
+            "SS1_TrackSpline"
+        );
+        assert_eq!(
+            select_route_spline(&scene, &pair, Some("SSSR"), None)
+                .unwrap()
+                .name,
+            "SS1R_TrackSpline"
+        );
+        // Normal hints remain exact and reject missing tokens.
+        assert_eq!(
+            select_route_spline(&scene, &pair, Some("SS1"), None)
+                .unwrap()
+                .name,
+            "SS1_TrackSpline"
+        );
+        assert!(select_route_spline(&scene, &pair, Some("SS2"), None).is_err());
+
+        // ES1 fallback and sole-spline fallback for SSS.
+        let es1 = vec![mk_spline(0, 1, "ES1_TrackSpline", 80.0)];
+        assert_eq!(
+            select_route_spline(&scene, &es1, Some("SSS"), None)
+                .unwrap()
+                .name,
+            "ES1_TrackSpline"
+        );
+        let sole = vec![mk_spline(0, 1, "ArenaLoop_TrackSpline", 60.0)];
+        assert_eq!(
+            select_route_spline(&scene, &sole, Some("SSS"), None)
+                .unwrap()
+                .name,
+            "ArenaLoop_TrackSpline"
+        );
+        assert!(select_route_spline(&scene, &sole, Some("SS1"), None).is_err());
+    }
+
+    #[test]
     fn selective_load_filtering_drops_wrong_stage_soa_blockers() {
         use crate::plm::{PlmStaticComponent, PlmStaticInstance};
 
@@ -4910,6 +5347,116 @@ mod tests {
                 "Stage_StreetLamp",
                 "Shared_Combined_Mask",
                 "Global_Barrier",
+            ])
+        );
+    }
+
+    #[test]
+    fn extract_placed_props_keeps_world_origin_far_backdrop_meshes() {
+        use crate::plm::PlmNode;
+
+        let mk_node = |index: usize, node_id: u32, name: &str, pos: Vec3| PlmNode {
+            index,
+            node_id,
+            parent_id: 0,
+            parent_index: None,
+            name: name.into(),
+            pos,
+            rot_deg: Vec3::ZERO,
+            scale: Vec3::ONE,
+            unk16: 0,
+            child_count: 0,
+            comp_count: 1,
+            depth: 0,
+            flags: 0,
+        };
+        let mesh = "PlayAll::GameServices::Mesh";
+        let nodes = vec![
+            mk_node(0, 200, "FinlandBackdrop", Vec3::ZERO),
+            mk_node(1, 201, "CroatiaBackdrop", Vec3::ZERO),
+            mk_node(2, 202, "MountainBackdrop", Vec3::ZERO),
+            mk_node(3, 203, "origin_far_mesh_node", Vec3::ZERO),
+            mk_node(4, 204, "UnplacedTemplateProp", Vec3::ZERO),
+            mk_node(5, 205, "PlacedRegularProp", Vec3::new(10.0, 0.0, 0.0)),
+        ];
+        let components = vec![
+            test_plm_comp(
+                mesh,
+                200,
+                &[("ResourceID", "DATA:/FI2_FINLAND_FAR_MESH.PSI")],
+            ),
+            test_plm_comp(
+                mesh,
+                201,
+                &[("ResourceID", "DATA:/HR_CROATIA_FAR_MESH.PSI")],
+            ),
+            test_plm_comp(mesh, 202, &[("ResourceID", "DATA:/FR_FAR_MOUNTAIN_02.PSI")]),
+            test_plm_comp(mesh, 203, &[("ResourceID", "DATA:/BACKDROP.PSI")]),
+            test_plm_comp(mesh, 204, &[("ResourceID", "DATA:/REGULAR_BARREL.PSI")]),
+            test_plm_comp(mesh, 205, &[("ResourceID", "DATA:/REGULAR_SIGN.PSI")]),
+        ];
+        let scene = PlmScene::from_parts_for_test(nodes, components);
+        let fs = WrcgFs::new(PathBuf::from("__no_inst__"), PathBuf::from("__no_cache__"));
+        let (_, props) = extract_placed_props(&fs, None, &scene, Some(0x10));
+        let kept: BTreeSet<&str> = props.iter().map(|p| p.node_name.as_str()).collect();
+        assert_eq!(
+            kept,
+            BTreeSet::from([
+                "FinlandBackdrop",
+                "CroatiaBackdrop",
+                "MountainBackdrop",
+                "origin_far_mesh_node",
+                "PlacedRegularProp",
+            ])
+        );
+    }
+
+    #[test]
+    fn inactive_stage_prefixed_marketing_arches_are_filtered_for_active_spline() {
+        let mk_node = |index: usize, node_id: u32, name: &str| PlmNode {
+            index,
+            node_id,
+            parent_index: None,
+            parent_id: 0,
+            name: name.to_string(),
+            pos: Vec3::new(10.0 + index as f32, 0.0, 0.0),
+            rot_deg: Vec3::ZERO,
+            scale: Vec3::ONE,
+            unk16: -1,
+            child_count: 0,
+            comp_count: 1,
+            depth: 0,
+            flags: 0,
+        };
+        let mesh = "Scene::Mesh";
+        let nodes = vec![
+            mk_node(0, 1, "ES1_Arch_Marketing_Wolf"),
+            mk_node(1, 2, "SS1R_Arch_Marketing_Wolf"),
+            mk_node(2, 3, "SS2_Arch_Marketing_Wolf"),
+            mk_node(3, 4, "SS2R_Arch_Marketing_Wolf"),
+            mk_node(4, 5, "Arch_Marketing_Generic"),
+            mk_node(5, 6, "ES1_Roadside_House"),
+        ];
+        let components = (1u32..=6)
+            .map(|id| {
+                test_plm_comp(
+                    mesh,
+                    id,
+                    &[("ResourceID", "DATA:/GRAPH/MARKETING/ARCH_WOLF.PSI")],
+                )
+            })
+            .collect();
+        let scene = PlmScene::from_parts_for_test(nodes, components);
+        let fs = WrcgFs::new(PathBuf::from("__no_inst__"), PathBuf::from("__no_cache__"));
+        let (_, props) =
+            extract_placed_props_for_stage(&fs, None, &scene, Some(0x10), Some("SS2_TrackSpline"));
+        let kept: BTreeSet<&str> = props.iter().map(|p| p.node_name.as_str()).collect();
+        assert_eq!(
+            kept,
+            BTreeSet::from([
+                "SS2_Arch_Marketing_Wolf",
+                "Arch_Marketing_Generic",
+                "ES1_Roadside_House",
             ])
         );
     }

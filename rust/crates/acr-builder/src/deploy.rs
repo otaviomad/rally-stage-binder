@@ -600,13 +600,24 @@ pub fn compute_next_deploy_priority(
 /// and optional menu triplet into `opts.acr_profile` with monotonic patch priority and automatic
 /// rollback on any error.
 pub fn deploy_stage_and_menu(spec: &DeployStageSpec, opts: &DeployOptions) -> Result<DeployReport> {
-    deploy_stage_and_menu_inner(spec, opts, false)
+    deploy_stage_and_menu_inner(spec, opts, false, &|_| {})
+}
+
+/// Variant of [`deploy_stage_and_menu`] reporting `waiting_for_game` state transitions while
+/// waiting for Assetto Corsa Rally to close.
+pub fn deploy_stage_and_menu_with_game_wait_cb(
+    spec: &DeployStageSpec,
+    opts: &DeployOptions,
+    on_waiting_for_game: &(dyn Fn(bool) + Sync),
+) -> Result<DeployReport> {
+    deploy_stage_and_menu_inner(spec, opts, false, on_waiting_for_game)
 }
 
 fn deploy_stage_and_menu_inner(
     spec: &DeployStageSpec,
     opts: &DeployOptions,
     fail_after_stage_install: bool,
+    on_waiting_for_game: &(dyn Fn(bool) + Sync),
 ) -> Result<DeployReport> {
     if spec.slug.trim().is_empty() {
         bail!("DeployStageSpec.slug must not be empty");
@@ -625,7 +636,7 @@ fn deploy_stage_and_menu_inner(
 
     let _lock = acquire_deploy_lock(&opts.acr_profile)?;
     if opts.wait_for_game_exit {
-        wait_for_acr_exit();
+        wait_for_acr_exit(on_waiting_for_game);
     }
 
     let deploy_id = format!("deploy-{}", random_hex(8));
@@ -1227,10 +1238,18 @@ fn acquire_deploy_lock(profile: &Path) -> Result<PidLock> {
     PidLock::acquire(parent.join(".wrcg-deploy.lock"))
 }
 
-fn wait_for_acr_exit() {
+fn wait_for_acr_exit(on_waiting_for_game: &(dyn Fn(bool) + Sync)) {
+    let mut waited = false;
     while is_acr_running() {
+        if !waited {
+            on_waiting_for_game(true);
+            waited = true;
+        }
         eprintln!("Waiting for Assetto Corsa Rally to close before deploying...");
         thread::sleep(Duration::from_secs(2));
+    }
+    if waited {
+        on_waiting_for_game(false);
     }
 }
 
@@ -1354,7 +1373,7 @@ mod tests {
             wait_for_game_exit: false,
         };
 
-        let err = deploy_stage_and_menu_inner(&spec, &opts, true).unwrap_err();
+        let err = deploy_stage_and_menu_inner(&spec, &opts, true, &|_| {}).unwrap_err();
         assert!(
             err.to_string()
                 .contains("Simulated mid-transaction failure")

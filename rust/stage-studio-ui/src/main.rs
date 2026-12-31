@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod alpha_modal;
 mod app;
 mod detail_panel;
 mod export_modal;

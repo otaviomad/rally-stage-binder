@@ -5,28 +5,41 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub(crate) const ISSUES_URL: &str = "https://github.com/otaviomad/rally-stage-binder/issues";
+
+fn is_tool_root(dir: &Path) -> bool {
+    dir.join("bin").join("acr_stage.usmap").is_file()
+        || (dir.join("custom").is_dir() && dir.join("bin").is_dir())
+}
+
+fn find_tool_root_from(explicit: Option<&Path>, exe: Option<&Path>, cwd: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit
+        && p.is_dir()
+    {
+        return p.to_path_buf();
+    }
+    if let Some(exe_path) = exe {
+        for ancestor in exe_path.ancestors() {
+            if is_tool_root(ancestor) {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    if let Some(cwd_path) = cwd {
+        for ancestor in cwd_path.ancestors() {
+            if is_tool_root(ancestor) {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    cwd.map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
 pub(crate) fn find_tool_root() -> PathBuf {
-    if let Ok(explicit) = env::var("STAGE_STUDIO_ROOT") {
-        let p = PathBuf::from(explicit);
-        if p.is_dir() {
-            return p;
-        }
-    }
-    if let Ok(cwd) = env::current_dir() {
-        for ancestor in cwd.ancestors() {
-            if ancestor.join("custom").is_dir() && ancestor.join("bin").is_dir() {
-                return ancestor.to_path_buf();
-            }
-        }
-    }
-    if let Ok(exe) = env::current_exe() {
-        for ancestor in exe.ancestors() {
-            if ancestor.join("custom").is_dir() && ancestor.join("bin").is_dir() {
-                return ancestor.to_path_buf();
-            }
-        }
-    }
-    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    let explicit = env::var_os("STAGE_STUDIO_ROOT").map(PathBuf::from);
+    let exe = env::current_exe().ok();
+    let cwd = env::current_dir().ok();
+    find_tool_root_from(explicit.as_deref(), exe.as_deref(), cwd.as_deref())
 }
 
 pub(crate) fn default_acr_profile() -> PathBuf {
@@ -79,5 +92,42 @@ mod tests {
         assert_eq!(format_elapsed(Duration::from_secs(42)), "42 s");
         assert_eq!(format_elapsed(Duration::from_secs(65)), "1 min 05 s");
         assert_eq!(format_elapsed(Duration::from_secs(130)), "2 min 10 s");
+    }
+
+    #[test]
+    fn find_tool_root_prefers_explicit_then_exe_then_cwd() {
+        let base = env::temp_dir().join(format!(
+            "rsb_ui_root_{}_{}",
+            std::process::id(),
+            stage_core::fs_ops::random_hex(4)
+        ));
+        let explicit = base.join("explicit");
+        let exe_root = base.join("portable");
+        let cwd_root = base.join("other_cwd");
+        fs::create_dir_all(&explicit).unwrap();
+        fs::create_dir_all(exe_root.join("bin")).unwrap();
+        fs::write(exe_root.join("bin/acr_stage.usmap"), b"usmap").unwrap();
+        fs::create_dir_all(cwd_root.join("bin")).unwrap();
+        fs::create_dir_all(cwd_root.join("custom")).unwrap();
+        let exe = exe_root.join("RallyStageBinder.exe");
+
+        assert_eq!(
+            find_tool_root_from(Some(&explicit), Some(&exe), Some(&cwd_root)),
+            explicit
+        );
+        assert_eq!(
+            find_tool_root_from(None, Some(&exe), Some(&cwd_root)),
+            exe_root
+        );
+        assert_eq!(
+            find_tool_root_from(
+                None,
+                Some(&base.join("missing/RallyStageBinder.exe")),
+                Some(&cwd_root)
+            ),
+            cwd_root
+        );
+
+        stage_core::remove_dir_retry(&base).unwrap();
     }
 }

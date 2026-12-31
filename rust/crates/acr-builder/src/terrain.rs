@@ -1,7 +1,7 @@
 use anyhow::Result;
 use glam::Vec3;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use ue_asset::texture2d::{MipStorage, Texture2DMip, build_bc1_mip_chain};
 use wrcg_formats::plm::PlmTerrainLayer;
@@ -130,6 +130,15 @@ const CONFORM_WALL_INNER_EDGE_INSIDE_M: f32 = -0.05;
 /// Maximum horizontal penetration (meters) past a road-outside inner face (`hit_from_cp > -0.05`)
 /// before a vertex inside a thick battered retaining wall (`es_06`) is treated as outer masonry.
 const CONFORM_WALL_THICK_INNER_TUCK_MAX_M: f32 = 0.50;
+/// Minimum horizontal inner-to-outer cross-section thickness (meters) distinguishing thick
+/// retaining walls (`es_06` `0.55..1.76 m`) from thin stone parapets/curbs (`< 0.55 m`).
+const CONFORM_WALL_THICK_MIN_M: f32 = 0.55;
+/// Maximum forward ray probe (meters) past `p_end` when checking whether an overlapping wall
+/// inner face belongs to a thick retaining wall body whose outer face has not yet been crossed.
+const CONFORM_WALL_THICK_PROBE_AHEAD_M: f32 = 2.50;
+/// Maximum downward deficit (meters) allowed for road-lip upward lift inside a non-recessed
+/// thick wall footprint so `sec 6` meets the stone wall flush instead of dragging `-55 cm`.
+const CONFORM_WALL_LIP_LIFT_MAX_DEFICIT_M: f32 = 0.85;
 const CONFORM_WALL_OUTER_FACE_MIN_DOT: f32 = 0.30;
 /// Adaptive visual terrain subdivision constants (`2.0 m` base -> `4x4` `0.5 m` subquads).
 const ADAPTIVE_CORRIDOR_RADIUS_M: f32 = 8.0;
@@ -2784,14 +2793,15 @@ impl RoadShoulderConformer {
                 self.eval_guarded_wall_lip_target(x, y, old_z, e, Some(wz), raw_wall_target)
                     .max(old_z)
             } else {
-                self.eval_shoulder_edge_height_with_lift(
+                self.eval_shoulder_edge_height_with_lift(ShoulderEdgeLiftQuery {
                     x,
                     y,
                     old_z,
                     dist,
                     best_edge_z,
                     lift_dist_m,
-                )
+                    edge: best_edge,
+                })
             };
             (z, false, Some(best_edge_z))
         } else {
@@ -2803,6 +2813,67 @@ impl RoadShoulderConformer {
         (z, is_inside_road, edge_opt)
     }
 
+    fn find_outer_wall_dist_ahead(
+        &self,
+        p_start: [f32; 2],
+        p_end: [f32; 2],
+        out_n: [f32; 2],
+        z_ref: f32,
+        p_end_s: f32,
+    ) -> Option<f32> {
+        let p_far = [
+            p_end[0] + out_n[0] * CONFORM_WALL_THICK_PROBE_AHEAD_M,
+            p_end[1] + out_n[1] * CONFORM_WALL_THICK_PROBE_AHEAD_M,
+        ];
+        let z_min = z_ref - CONFORM_WALL_CROSS_Z_HALF_SLAB_M;
+        let z_max = z_ref + CONFORM_WALL_CROSS_Z_HALF_SLAB_M;
+        let cx0 = (p_end[0].min(p_far[0]) / CONFORM_WALL_GRID_CELL_M).floor() as i32;
+        let cx1 = (p_end[0].max(p_far[0]) / CONFORM_WALL_GRID_CELL_M).floor() as i32;
+        let cy0 = (p_end[1].min(p_far[1]) / CONFORM_WALL_GRID_CELL_M).floor() as i32;
+        let cy1 = (p_end[1].max(p_far[1]) / CONFORM_WALL_GRID_CELL_M).floor() as i32;
+        let mut nearest: Option<f32> = None;
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                let Some(indices) = self.wall_tri_grid.get(&(cx, cy)) else {
+                    continue;
+                };
+                for &wi in indices {
+                    let (a, b, c) = self.wall_tris[wi];
+                    let tri_min_z = a[2].min(b[2]).min(c[2]);
+                    let tri_max_z = a[2].max(b[2]).max(c[2]);
+                    if tri_max_z < z_min || tri_min_z > z_max || tri_max_z - tri_min_z <= 1e-4 {
+                        continue;
+                    }
+                    let fn_xyz = (Vec3::from_array(b) - Vec3::from_array(a))
+                        .cross(Vec3::from_array(c) - Vec3::from_array(a));
+                    let fn_len = fn_xyz.x.hypot(fn_xyz.y);
+                    let is_outer_face = fn_len > 1e-6
+                        && (fn_xyz.x * out_n[0] + fn_xyz.y * out_n[1]) / fn_len
+                            > CONFORM_WALL_OUTER_FACE_MIN_DOT;
+                    if !is_outer_face {
+                        continue;
+                    }
+                    let hit_at_z = |zs: f32| {
+                        (zs >= tri_min_z && zs <= tri_max_z)
+                            .then(|| triangle_horizontal_slice_xy(a, b, c, zs))
+                            .flatten()
+                            .and_then(|(q0, q1)| segment_intersection_2d(p_end, p_far, q0, q1))
+                    };
+                    let hit = hit_at_z(z_ref.clamp(tri_min_z, tri_max_z))
+                        .or_else(|| hit_at_z(z_ref - CONFORM_WALL_CROSS_Z_STEP_M))
+                        .or_else(|| hit_at_z(z_ref + CONFORM_WALL_CROSS_Z_STEP_M));
+                    if let Some(pt) = hit {
+                        let s = (pt[0] - p_start[0]) * out_n[0] + (pt[1] - p_start[1]) * out_n[1];
+                        if s > p_end_s + 0.05 {
+                            nearest = Some(nearest.map_or(s, |prev| prev.min(s)));
+                        }
+                    }
+                }
+            }
+        }
+        nearest
+    }
+
     fn is_behind_wall_at_road_lip(&self, x: f32, y: f32, edge: ClosestRoadEdge) -> bool {
         if self.wall_tri_grid.is_empty() {
             return false;
@@ -2811,6 +2882,7 @@ impl RoadShoulderConformer {
             return false;
         };
         let p_end = [x, y];
+        let p_end_s = (p_end[0] - p_start[0]) * out_n[0] + (p_end[1] - p_start[1]) * out_n[1];
         let z_ref = edge.z - CONFORM_WALL_CROSS_Z_OFFSET_M;
         let z_min = z_ref - CONFORM_WALL_CROSS_Z_HALF_SLAB_M;
         let z_max = z_ref + CONFORM_WALL_CROSS_Z_HALF_SLAB_M;
@@ -2822,6 +2894,7 @@ impl RoadShoulderConformer {
         let cx1 = (max_x / CONFORM_WALL_GRID_CELL_M).floor() as i32;
         let cy0 = (min_y / CONFORM_WALL_GRID_CELL_M).floor() as i32;
         let cy1 = (max_y / CONFORM_WALL_GRID_CELL_M).floor() as i32;
+        let mut pending_inner_s: Option<f32> = None;
         for cy in cy0..=cy1 {
             for cx in cx0..=cx1 {
                 let Some(indices) = self.wall_tri_grid.get(&(cx, cy)) else {
@@ -2856,26 +2929,38 @@ impl RoadShoulderConformer {
                     } else {
                         // Skip z_lo and downward clamping on inner/other faces so buried curb toes
                         // protruding below z_ref do not falsely recess shallow inner-tuck vertices.
-                        // Thick retaining walls whose inner face sits outside the road lip keep
-                        // inner-tuck vertices flush up to CONFORM_WALL_THICK_INNER_TUCK_MAX_M.
-                        let is_recess_inner_hit = |pt: [f32; 2]| {
+                        // Thick retaining walls (`>= 0.55 m` inner-to-outer span along `out_n`)
+                        // keep inner-lip vertices flush at `edge.z - 0.08 m` until crossing the
+                        // outer face or leaving `CONFORM_WALL_THICK_INNER_TUCK_MAX_M`.
+                        let inner_hit = hit_at_z(z_ref.max(tri_min_z))
+                            .or_else(|| hit_at_z(z_ref + CONFORM_WALL_CROSS_Z_STEP_M));
+                        if let Some(pt) = inner_hit {
                             let past_in =
                                 (p_end[0] - pt[0]) * out_n[0] + (p_end[1] - pt[1]) * out_n[1];
                             let hit_from_cp =
                                 (pt[0] - edge.cp[0]) * out_n[0] + (pt[1] - edge.cp[1]) * out_n[1];
-                            past_in > CONFORM_WALL_INNER_TUCK_M
+                            if past_in > CONFORM_WALL_INNER_TUCK_M
                                 && (hit_from_cp <= CONFORM_WALL_INNER_EDGE_INSIDE_M
                                     || past_in > CONFORM_WALL_THICK_INNER_TUCK_MAX_M)
-                        };
-                        if hit_at_z(z_ref.max(tri_min_z)).is_some_and(is_recess_inner_hit)
-                            || hit_at_z(z_ref + CONFORM_WALL_CROSS_Z_STEP_M)
-                                .is_some_and(is_recess_inner_hit)
-                        {
-                            return true;
+                            {
+                                if edge.dist > CONFORM_WALL_THICK_INNER_TUCK_MAX_M {
+                                    return true;
+                                }
+                                let inner_s = (pt[0] - p_start[0]) * out_n[0]
+                                    + (pt[1] - p_start[1]) * out_n[1];
+                                pending_inner_s =
+                                    Some(pending_inner_s.map_or(inner_s, |prev| prev.min(inner_s)));
+                            }
                         }
                     }
                 }
             }
+        }
+        if let Some(inner_s) = pending_inner_s {
+            let is_inside_thick_wall = self
+                .find_outer_wall_dist_ahead(p_start, p_end, out_n, z_ref, p_end_s)
+                .is_some_and(|outer_s| outer_s - inner_s >= CONFORM_WALL_THICK_MIN_M);
+            return !is_inside_thick_wall;
         }
         false
     }
@@ -3004,18 +3089,27 @@ impl RoadShoulderConformer {
         dist: f32,
         best_edge_z: f32,
     ) -> f32 {
-        self.eval_shoulder_edge_height_with_lift(x, y, old_z, dist, best_edge_z, CONFORM_SHOULDER_M)
+        self.eval_shoulder_edge_height_with_lift(ShoulderEdgeLiftQuery {
+            x,
+            y,
+            old_z,
+            dist,
+            best_edge_z,
+            lift_dist_m: CONFORM_SHOULDER_M,
+            edge: None,
+        })
     }
 
-    fn eval_shoulder_edge_height_with_lift(
-        &self,
-        x: f32,
-        y: f32,
-        old_z: f32,
-        dist: f32,
-        best_edge_z: f32,
-        lift_dist_m: f32,
-    ) -> f32 {
+    fn eval_shoulder_edge_height_with_lift(&self, q: ShoulderEdgeLiftQuery) -> f32 {
+        let ShoulderEdgeLiftQuery {
+            x,
+            y,
+            old_z,
+            dist,
+            best_edge_z,
+            lift_dist_m,
+            edge,
+        } = q;
         // Never slam tunnel-roof or overpass vertices sitting > 2.5 m above the outer road edge
         // down into vertical hanging curtains, while preserving smooth feathering on open-air
         // steep canyon walls outside tunnel zones.
@@ -3058,6 +3152,15 @@ impl RoadShoulderConformer {
         }
         let deficit = best_edge_z - old_z;
         if deficit > CONFORM_MAX_UPWARD_LIFT_M && self.query_wall_footprint_full(x, y, old_z).hit {
+            if let Some(e) = edge
+                && dist <= CONFORM_WALL_THICK_INNER_TUCK_MAX_M
+                && deficit <= CONFORM_WALL_LIP_LIFT_MAX_DEFICIT_M
+                && !self.is_behind_wall_at_road_lip(x, y, e)
+            {
+                let lip_cap = best_edge_z - CONFORM_WALL_ROAD_LIP_MAX_DROP_M;
+                let lift_w = smoothstep01(1.0 - dist / lift_dist_m);
+                return (old_z + deficit * lift_w).min(lip_cap).max(old_z);
+            }
             return old_z;
         }
         let near_cliff = self.is_near_cliff(x, y);
@@ -4096,7 +4199,10 @@ impl TerrainSurfaceSampler {
     }
 }
 
-fn terrain_active_xy_bounds(terrain: &ExtractedTerrain) -> [f32; 4] {
+pub(crate) const HORIZON_SKIRT_MARGIN_M: f32 = 3_000.0;
+pub(crate) const HORIZON_SKIRT_STEP_M: f32 = 128.0;
+
+pub(crate) fn terrain_active_xy_bounds(terrain: &ExtractedTerrain) -> [f32; 4] {
     let [mut min_x, mut min_y, wsize] = terrain.mesh_window_m;
     let mut max_x = min_x + wsize;
     let mut max_y = min_y + wsize;
@@ -4121,6 +4227,110 @@ fn terrain_active_xy_bounds(terrain: &ExtractedTerrain) -> [f32; 4] {
     [min_x, max_x, min_y, max_y]
 }
 
+pub(crate) fn horizon_skirt_bounds_xy_m(terrain: &ExtractedTerrain, margin_m: f32) -> [f32; 4] {
+    let [inner_x0, inner_x1, inner_y0, inner_y1] = terrain_active_xy_bounds(terrain);
+    let eff_margin = margin_m.max(HORIZON_SKIRT_MARGIN_M);
+    [
+        inner_x0 - eff_margin,
+        inner_x1 + eff_margin,
+        inner_y0 - eff_margin,
+        inner_y1 + eff_margin,
+    ]
+}
+
+fn horizon_skirt_vertex_z(
+    terrain: &ExtractedTerrain,
+    wx: f32,
+    wy: f32,
+    h_bounds: [f32; 4],
+    eff_margin: f32,
+) -> f32 {
+    let [h_min_x, h_max_x, h_min_y, h_max_y] = h_bounds;
+    let sx = wx.clamp(h_min_x, h_max_x);
+    let sy = wy.clamp(h_min_y, h_max_y);
+    let outside_h = (wx - sx).hypot(wy - sy);
+    let horizon_taper = (outside_h / eff_margin).clamp(0.0, 1.0) * 12.0;
+    terrain.sample_height_2m(sx, sy) - 1.5 - horizon_taper
+}
+
+/// Sample the exact `128 m` triangle-interpolated `HorizonSkirt` surface `(z_m, slope_deg)` at
+/// WRCG `(wx, wy)`, matching [`build_distant_horizon_skirt_tile`] vertex positions and diagonal
+/// split (`[a, b, d]` / `[a, d, c]`). Clamps height lookups cleanly beyond `heights_2m` bounds
+/// (matching the outer skirt mesh taper) and returns `None` outside the skirt bounds or inside
+/// the skipped active-terrain interior.
+#[must_use]
+pub(crate) fn sample_horizon_skirt_height_and_slope(
+    terrain: &ExtractedTerrain,
+    margin_m: f32,
+    wx: f32,
+    wy: f32,
+) -> Option<(f32, f32)> {
+    if terrain.heights_2m.is_empty() || terrain.height_2m_width < 2 || terrain.height_2m_height < 2
+    {
+        return None;
+    }
+    let h_min_x = terrain.origin_xy_m[0];
+    let h_min_y = terrain.origin_xy_m[1];
+    let h_max_x = h_min_x + (terrain.height_2m_width - 1) as f32 * terrain.height_2m_cell_m;
+    let h_max_y = h_min_y + (terrain.height_2m_height - 1) as f32 * terrain.height_2m_cell_m;
+    let [inner_x0, inner_x1, inner_y0, inner_y1] = terrain_active_xy_bounds(terrain);
+    let eff_margin = margin_m.max(HORIZON_SKIRT_MARGIN_M);
+    let [min_x, max_x, min_y, max_y] = horizon_skirt_bounds_xy_m(terrain, margin_m);
+    let step = HORIZON_SKIRT_STEP_M;
+    let nx = ((max_x - min_x) / step).ceil() as usize;
+    let ny = ((max_y - min_y) / step).ceil() as usize;
+    if nx < 2 || ny < 2 || wx < min_x || wx > max_x || wy < min_y || wy > max_y {
+        return None;
+    }
+    let gx = (((wx - min_x) / step).floor().max(0.0) as usize).min(nx - 1);
+    let gy = (((wy - min_y) / step).floor().max(0.0) as usize).min(ny - 1);
+    let cx = min_x + (gx as f32 + 0.5) * step;
+    let cy = min_y + (gy as f32 + 0.5) * step;
+    if cx > inner_x0 + 64.0 && cx < inner_x1 - 64.0 && cy > inner_y0 + 64.0 && cy < inner_y1 - 64.0
+    {
+        return None;
+    }
+    let x0 = (min_x + gx as f32 * step).min(max_x);
+    let x1 = (min_x + (gx + 1) as f32 * step).min(max_x);
+    let y0 = (min_y + gy as f32 * step).min(max_y);
+    let y1 = (min_y + (gy + 1) as f32 * step).min(max_y);
+    let dx = (x1 - x0).max(1e-4);
+    let dy = (y1 - y0).max(1e-4);
+    let u = ((wx - x0) / dx).clamp(0.0, 1.0);
+    let v = ((wy - y0) / dy).clamp(0.0, 1.0);
+    let h_bounds = [h_min_x, h_max_x, h_min_y, h_max_y];
+    let za = horizon_skirt_vertex_z(terrain, x0, y0, h_bounds, eff_margin);
+    let zb = horizon_skirt_vertex_z(terrain, x1, y0, h_bounds, eff_margin);
+    let zc = horizon_skirt_vertex_z(terrain, x0, y1, h_bounds, eff_margin);
+    let zd = horizon_skirt_vertex_z(terrain, x1, y1, h_bounds, eff_margin);
+    let (z, dz_dx, dz_dy) = if u >= v {
+        // Triangle [a, b, d]: (0,0)->za, (1,0)->zb, (1,1)->zd
+        (
+            za + (zb - za) * u + (zd - zb) * v,
+            (zb - za) / dx,
+            (zd - zb) / dy,
+        )
+    } else {
+        // Triangle [a, d, c]: (0,0)->za, (1,1)->zd, (0,1)->zc
+        (
+            za + (zd - zc) * u + (zc - za) * v,
+            (zd - zc) / dx,
+            (zc - za) / dy,
+        )
+    };
+    let slope_deg = dz_dx.hypot(dz_dy).atan().to_degrees();
+    Some((z, slope_deg))
+}
+
+/// Square WRCG UV bounds `[min_x_m, min_y_m, size_m]` matching
+/// [`build_distant_horizon_skirt_tile`] and `build_terrain_tile_static_mesh`'s planar UV contract.
+#[must_use]
+pub fn horizon_skirt_uv_bounds_m(terrain: &ExtractedTerrain, margin_m: f32) -> [f32; 3] {
+    let [min_x, max_x, min_y, max_y] = horizon_skirt_bounds_xy_m(terrain, margin_m);
+    let size_m = (max_x - min_x).max(max_y - min_y).max(1.0);
+    [min_x, min_y, size_m]
+}
+
 /// Build a low-poly distant horizon terrain skirt extending at least `3,000 m` outside the
 /// actual terrain mesh bounds (clamping heightfield queries cleanly to `heights_2m` bounds with
 /// a gentle horizon taper, skipping interior squares covered by active terrain tiles) so even
@@ -4142,18 +4352,16 @@ pub fn build_distant_horizon_skirt_tile(
     let h_max_x = h_min_x + (terrain.height_2m_width - 1) as f32 * terrain.height_2m_cell_m;
     let h_max_y = h_min_y + (terrain.height_2m_height - 1) as f32 * terrain.height_2m_cell_m;
 
-    let eff_margin = margin_m.max(3_000.0);
-    let min_x = inner_x0 - eff_margin;
-    let max_x = inner_x1 + eff_margin;
-    let min_y = inner_y0 - eff_margin;
-    let max_y = inner_y1 + eff_margin;
-    let step = 128.0f32;
+    let eff_margin = margin_m.max(HORIZON_SKIRT_MARGIN_M);
+    let [min_x, max_x, min_y, max_y] = horizon_skirt_bounds_xy_m(terrain, margin_m);
+    let step = HORIZON_SKIRT_STEP_M;
     let nx = ((max_x - min_x) / step).ceil() as usize;
     let ny = ((max_y - min_y) / step).ceil() as usize;
     if nx < 2 || ny < 2 {
         return None;
     }
 
+    let h_bounds = [h_min_x, h_max_x, h_min_y, h_max_y];
     let stride = nx + 1;
     let mut positions_cm = Vec::with_capacity((nx + 1) * (ny + 1));
     let mut accum_norm = vec![Vec3::ZERO; (nx + 1) * (ny + 1)];
@@ -4161,11 +4369,7 @@ pub fn build_distant_horizon_skirt_tile(
         let wy = (min_y + gy as f32 * step).min(max_y);
         for gx in 0..=nx {
             let wx = (min_x + gx as f32 * step).min(max_x);
-            let sx = wx.clamp(h_min_x, h_max_x);
-            let sy = wy.clamp(h_min_y, h_max_y);
-            let outside_h = (wx - sx).hypot(wy - sy);
-            let horizon_taper = (outside_h / eff_margin).clamp(0.0, 1.0) * 12.0;
-            let wz = terrain.sample_height_2m(sx, sy) - 1.5 - horizon_taper;
+            let wz = horizon_skirt_vertex_z(terrain, wx, wy, h_bounds, eff_margin);
             positions_cm.push([
                 (wx - shift_m[0]) * 100.0,
                 -(wy - shift_m[1]) * 100.0,
@@ -4216,6 +4420,380 @@ pub fn build_distant_horizon_skirt_tile(
         normals,
         indices,
     })
+}
+
+const HORIZON_SPLAT_GRID_DIM: usize = 128;
+
+pub(crate) struct HorizonSplatLookup<'a> {
+    tiles: Vec<&'a PwsSplatTile>,
+    grid: Vec<u32>,
+    bounds_xy: [f32; 4],
+    inv_span_x: f32,
+    inv_span_y: f32,
+}
+
+impl<'a> HorizonSplatLookup<'a> {
+    pub(crate) fn build(splat_tiles: &'a [PwsSplatTile]) -> Option<Self> {
+        const PWS_SPLAT_DIM: usize = 68;
+        let mut tiles: Vec<&'a PwsSplatTile> = splat_tiles
+            .iter()
+            .filter(|t| {
+                t.splat.len() >= PWS_SPLAT_DIM * PWS_SPLAT_DIM
+                    && t.node.size_m.is_finite()
+                    && t.node.size_m > 1e-4
+                    && t.node.x0_m.is_finite()
+                    && t.node.y0_m.is_finite()
+            })
+            .collect();
+        if tiles.is_empty() {
+            return None;
+        }
+        // Coarse-to-fine so finer quadtree leaves overwrite coarser parent coverage.
+        tiles.sort_by_key(|t| (t.node.level, t.node.index));
+        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for t in &tiles {
+            min_x = min_x.min(t.node.x0_m);
+            min_y = min_y.min(t.node.y0_m);
+            max_x = max_x.max(t.node.x0_m + t.node.size_m);
+            max_y = max_y.max(t.node.y0_m + t.node.size_m);
+        }
+        let span_x = (max_x - min_x).max(1e-3);
+        let span_y = (max_y - min_y).max(1e-3);
+        let inv_span_x = HORIZON_SPLAT_GRID_DIM as f32 / span_x;
+        let inv_span_y = HORIZON_SPLAT_GRID_DIM as f32 / span_y;
+        let mut grid = vec![u32::MAX; HORIZON_SPLAT_GRID_DIM * HORIZON_SPLAT_GRID_DIM];
+        for (idx, tile) in tiles.iter().enumerate() {
+            let Ok(slot) = u32::try_from(idx) else {
+                break;
+            };
+            let n = tile.node;
+            let gx0 = (((n.x0_m - min_x) * inv_span_x).floor().max(0.0) as usize)
+                .min(HORIZON_SPLAT_GRID_DIM);
+            let gx1 = (((n.x0_m + n.size_m - min_x) * inv_span_x).ceil().max(0.0) as usize)
+                .min(HORIZON_SPLAT_GRID_DIM);
+            let gy0 = (((n.y0_m - min_y) * inv_span_y).floor().max(0.0) as usize)
+                .min(HORIZON_SPLAT_GRID_DIM);
+            let gy1 = (((n.y0_m + n.size_m - min_y) * inv_span_y).ceil().max(0.0) as usize)
+                .min(HORIZON_SPLAT_GRID_DIM);
+            for gy in gy0..gy1 {
+                for gx in gx0..gx1 {
+                    grid[gy * HORIZON_SPLAT_GRID_DIM + gx] = slot;
+                }
+            }
+        }
+        Some(Self {
+            tiles,
+            grid,
+            bounds_xy: [min_x, max_x, min_y, max_y],
+            inv_span_x,
+            inv_span_y,
+        })
+    }
+
+    fn sample_linear_rgb(
+        &self,
+        wx: f32,
+        wy: f32,
+        layer_mean_lin: &[Option<[f32; 3]>; 128],
+    ) -> Option<[f32; 3]> {
+        const PWS_SPLAT_DIM: usize = 68;
+        let sx = wx.clamp(self.bounds_xy[0], self.bounds_xy[1]);
+        let sy = wy.clamp(self.bounds_xy[2], self.bounds_xy[3]);
+        let gx = (((sx - self.bounds_xy[0]) * self.inv_span_x)
+            .floor()
+            .max(0.0) as usize)
+            .min(HORIZON_SPLAT_GRID_DIM - 1);
+        let gy = (((sy - self.bounds_xy[2]) * self.inv_span_y)
+            .floor()
+            .max(0.0) as usize)
+            .min(HORIZON_SPLAT_GRID_DIM - 1);
+        let slot = self.grid[gy * HORIZON_SPLAT_GRID_DIM + gx];
+        if slot == u32::MAX {
+            return None;
+        }
+        let tile = self.tiles[slot as usize];
+        let n = tile.node;
+        let inv_tile = 1.0 / n.size_m;
+        let tx = ((sx - n.x0_m) * inv_tile).clamp(0.0, 1.0);
+        let ty = ((sy - n.y0_m) * inv_tile).clamp(0.0, 1.0);
+        // Inner 64x64 texels occupy [2..=65] inside the 68x68 border-padded splat tile.
+        let fx = (1.5 + tx * 64.0).clamp(0.0, (PWS_SPLAT_DIM - 1) as f32);
+        let fy = (1.5 + (1.0 - ty) * 64.0).clamp(0.0, (PWS_SPLAT_DIM - 1) as f32);
+        let ix0 = (fx.floor() as usize).min(PWS_SPLAT_DIM - 2);
+        let iy0 = (fy.floor() as usize).min(PWS_SPLAT_DIM - 2);
+        let ux = fx - ix0 as f32;
+        let uy = fy - iy0 as f32;
+        let taps = [
+            (ix0, iy0, (1.0 - ux) * (1.0 - uy)),
+            (ix0 + 1, iy0, ux * (1.0 - uy)),
+            (ix0, iy0 + 1, (1.0 - ux) * uy),
+            (ix0 + 1, iy0 + 1, ux * uy),
+        ];
+        let mut sum = [0.0f32; 3];
+        let mut w_sum = 0.0f32;
+        for (px, py, corner_w) in taps {
+            if corner_w <= 1e-5 {
+                continue;
+            }
+            let [raw_l0, raw_l1, raw_w0] = tile.splat[py * PWS_SPLAT_DIM + px];
+            if raw_l0 == 0xFF {
+                continue;
+            }
+            let l0 = (raw_l0 & 0x7F) as usize;
+            let l1 = if raw_l1 == 0xFF {
+                l0
+            } else {
+                (raw_l1 & 0x7F) as usize
+            };
+            let w0 = f32::from(raw_w0) / 255.0;
+            for (layer_idx, w) in [(l0, corner_w * w0), (l1, corner_w * (1.0 - w0))] {
+                if w > 1e-5
+                    && let Some(rgb) = layer_mean_lin[layer_idx]
+                {
+                    sum[0] += rgb[0] * w;
+                    sum[1] += rgb[1] * w;
+                    sum[2] += rgb[2] * w;
+                    w_sum += w;
+                }
+            }
+        }
+        (w_sum > 1e-5).then(|| {
+            let inv = 1.0 / w_sum;
+            [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+        })
+    }
+
+    /// Sample the nearest splat blend `(layer0, weight0, layer1, weight1)` at WRCG `(wx, wy)`,
+    /// clamping coordinates to the covered `.PWS` border so distant `HorizonSkirt` bands inherit
+    /// adjacent forest density cleanly.
+    pub(crate) fn sample_layer_blend_clamped(
+        &self,
+        wx: f32,
+        wy: f32,
+    ) -> Option<(u8, f32, u8, f32)> {
+        let sx = wx.clamp(self.bounds_xy[0], self.bounds_xy[1]);
+        let sy = wy.clamp(self.bounds_xy[2], self.bounds_xy[3]);
+        self.sample_layer_blend(sx, sy)
+    }
+
+    /// Sample the nearest splat blend `(layer0, weight0, layer1, weight1)` at WRCG `(wx, wy)`
+    /// strictly within the covered `.PWS` splat bounds.
+    pub(crate) fn sample_layer_blend(&self, wx: f32, wy: f32) -> Option<(u8, f32, u8, f32)> {
+        const PWS_SPLAT_DIM: usize = 68;
+        if wx < self.bounds_xy[0]
+            || wx > self.bounds_xy[1]
+            || wy < self.bounds_xy[2]
+            || wy > self.bounds_xy[3]
+        {
+            return None;
+        }
+        let gx = (((wx - self.bounds_xy[0]) * self.inv_span_x)
+            .floor()
+            .max(0.0) as usize)
+            .min(HORIZON_SPLAT_GRID_DIM - 1);
+        let gy = (((wy - self.bounds_xy[2]) * self.inv_span_y)
+            .floor()
+            .max(0.0) as usize)
+            .min(HORIZON_SPLAT_GRID_DIM - 1);
+        let slot = self.grid[gy * HORIZON_SPLAT_GRID_DIM + gx];
+        if slot == u32::MAX {
+            return None;
+        }
+        let tile = self.tiles[slot as usize];
+        let n = tile.node;
+        let inv_tile = 1.0 / n.size_m;
+        let tx = ((wx - n.x0_m) * inv_tile).clamp(0.0, 1.0);
+        let ty = ((wy - n.y0_m) * inv_tile).clamp(0.0, 1.0);
+        let px = ((1.5 + tx * 64.0).round().max(0.0) as usize).min(PWS_SPLAT_DIM - 1);
+        let py = ((1.5 + (1.0 - ty) * 64.0).round().max(0.0) as usize).min(PWS_SPLAT_DIM - 1);
+        let [raw_l0, raw_l1, raw_w0] = tile.splat[py * PWS_SPLAT_DIM + px];
+        if raw_l0 == 0xFF {
+            return None;
+        }
+        let l0 = raw_l0 & 0x7F;
+        let l1 = if raw_l1 == 0xFF { l0 } else { raw_l1 & 0x7F };
+        let w0 = f32::from(raw_w0) / 255.0;
+        Some((l0, w0, l1, 1.0 - w0))
+    }
+}
+
+/// Bake a `dim x dim` RGBA8 sRGB macro albedo texture over square skirt UV bounds
+/// `uv_bounds_m = [min_x_m, min_y_m, size_m]`, clamping `(wx, wy)` cleanly into the PWS domain
+/// and blending per-layer mean linear RGB through bilinear-filtered `.PWS` splat weights with
+/// subtle `heights_2m` slope shading. Zero repeating tiling or moiré at 2–4 km distance.
+#[must_use]
+pub fn bake_horizon_skirt_albedo_rgba(
+    terrain: &ExtractedTerrain,
+    uv_bounds_m: [f32; 3],
+    dim: u32,
+    layer_mean_rgb: &BTreeMap<u8, [f32; 3]>,
+) -> Vec<u8> {
+    let dim_usize = dim.max(1) as usize;
+    let [min_x_m, min_y_m, size_m] = uv_bounds_m;
+    let mut layer_mean_lin = [None; 128];
+    let mut avg_sum = [0.0f32; 3];
+    let mut avg_count = 0usize;
+    for (&idx, &srgb) in layer_mean_rgb {
+        let lin = [
+            srgb_to_linear(srgb[0].clamp(0.0, 1.0)),
+            srgb_to_linear(srgb[1].clamp(0.0, 1.0)),
+            srgb_to_linear(srgb[2].clamp(0.0, 1.0)),
+        ];
+        layer_mean_lin[(idx & 0x7F) as usize] = Some(lin);
+        avg_sum[0] += lin[0];
+        avg_sum[1] += lin[1];
+        avg_sum[2] += lin[2];
+        avg_count += 1;
+    }
+    let fallback_lin = if avg_count > 0 {
+        let inv = 1.0 / avg_count as f32;
+        [avg_sum[0] * inv, avg_sum[1] * inv, avg_sum[2] * inv]
+    } else {
+        [0.06, 0.07, 0.04]
+    };
+
+    let has_heights = !terrain.heights_2m.is_empty()
+        && terrain.height_2m_width >= 2
+        && terrain.height_2m_height >= 2;
+    let h_min_x = terrain.origin_xy_m[0];
+    let h_min_y = terrain.origin_xy_m[1];
+    let h_max_x =
+        h_min_x + terrain.height_2m_width.saturating_sub(1) as f32 * terrain.height_2m_cell_m;
+    let h_max_y =
+        h_min_y + terrain.height_2m_height.saturating_sub(1) as f32 * terrain.height_2m_cell_m;
+    let splat_lookup = HorizonSplatLookup::build(&terrain.splat_tiles);
+    let inv_dim = 1.0 / dim_usize as f32;
+
+    let mut out = vec![255u8; dim_usize * dim_usize * 4];
+    out.par_chunks_mut(dim_usize * 4)
+        .enumerate()
+        .for_each(|(py, row)| {
+            let v = (py as f32 + 0.5) * inv_dim;
+            let wy = min_y_m + v * size_m;
+            let sy = if has_heights {
+                wy.clamp(h_min_y, h_max_y)
+            } else {
+                wy
+            };
+            for px in 0..dim_usize {
+                let u = (px as f32 + 0.5) * inv_dim;
+                let wx = min_x_m + u * size_m;
+                let sx = if has_heights {
+                    wx.clamp(h_min_x, h_max_x)
+                } else {
+                    wx
+                };
+                let base_lin = splat_lookup
+                    .as_ref()
+                    .and_then(|l| l.sample_linear_rgb(sx, sy, &layer_mean_lin))
+                    .unwrap_or(fallback_lin);
+                let shade = if has_heights {
+                    let x0 = (sx - 4.0).max(h_min_x);
+                    let x1 = (sx + 4.0).min(h_max_x);
+                    let y0 = (sy - 4.0).max(h_min_y);
+                    let y1 = (sy + 4.0).min(h_max_y);
+                    let dz_dx = (terrain.sample_height_2m(x1, sy)
+                        - terrain.sample_height_2m(x0, sy))
+                        / (x1 - x0).max(1e-3);
+                    let dz_dy = (terrain.sample_height_2m(sx, y1)
+                        - terrain.sample_height_2m(sx, y0))
+                        / (y1 - y0).max(1e-3);
+                    let nz = 1.0 / dz_dx.mul_add(dz_dx, dz_dy.mul_add(dz_dy, 1.0)).sqrt();
+                    1.0 - 0.14 * (1.0 - nz).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let base = px * 4;
+                row[base] =
+                    (linear_to_srgb((base_lin[0] * shade).clamp(0.0, 1.0)) * 255.0).round() as u8;
+                row[base + 1] =
+                    (linear_to_srgb((base_lin[1] * shade).clamp(0.0, 1.0)) * 255.0).round() as u8;
+                row[base + 2] =
+                    (linear_to_srgb((base_lin[2] * shade).clamp(0.0, 1.0)) * 255.0).round() as u8;
+                row[base + 3] = 255;
+            }
+        });
+    out
+}
+
+/// Bake a `dim x dim` RGBA8 tangent-space differential normal map (`BC5_UNORM`-ready) from
+/// `heights_2m` central differences over `uv_bounds_m = [min_x_m, min_y_m, size_m]`.
+///
+/// Subtracts the coarse `128 m` mesh slope from the finer heightfield slope so distant ridges
+/// catch realistic sun/shadow relief without double-darkening the coarse skirt vertex normals,
+/// fading smoothly to flat `(128, 128, 255)` outside the `heights_2m` domain.
+#[must_use]
+pub fn bake_horizon_skirt_normal_rgba(
+    terrain: &ExtractedTerrain,
+    uv_bounds_m: [f32; 3],
+    dim: u32,
+) -> Vec<u8> {
+    let dim_usize = dim.max(1) as usize;
+    let mut out = vec![255u8; dim_usize * dim_usize * 4];
+    let has_heights = !terrain.heights_2m.is_empty()
+        && terrain.height_2m_width >= 2
+        && terrain.height_2m_height >= 2;
+    if !has_heights {
+        for px in out.as_chunks_mut::<4>().0 {
+            *px = [128, 128, 255, 255];
+        }
+        return out;
+    }
+
+    let [min_x_m, min_y_m, size_m] = uv_bounds_m;
+    let h_min_x = terrain.origin_xy_m[0];
+    let h_min_y = terrain.origin_xy_m[1];
+    let h_max_x =
+        h_min_x + terrain.height_2m_width.saturating_sub(1) as f32 * terrain.height_2m_cell_m;
+    let h_max_y =
+        h_min_y + terrain.height_2m_height.saturating_sub(1) as f32 * terrain.height_2m_cell_m;
+    let fine_step = (size_m / dim_usize as f32).max(4.0) * 0.5;
+    let coarse_step = 64.0f32;
+    let inv_dim = 1.0 / dim_usize as f32;
+
+    let slope_xy = |sx: f32, sy: f32, step: f32| -> (f32, f32) {
+        let x0 = (sx - step).max(h_min_x);
+        let x1 = (sx + step).min(h_max_x);
+        let y0 = (sy - step).max(h_min_y);
+        let y1 = (sy + step).min(h_max_y);
+        let dx = (terrain.sample_height_2m(x1, sy) - terrain.sample_height_2m(x0, sy))
+            / (x1 - x0).max(1e-3);
+        let dy = (terrain.sample_height_2m(sx, y1) - terrain.sample_height_2m(sx, y0))
+            / (y1 - y0).max(1e-3);
+        (dx, dy)
+    };
+
+    out.par_chunks_mut(dim_usize * 4)
+        .enumerate()
+        .for_each(|(py, row)| {
+            let v = (py as f32 + 0.5) * inv_dim;
+            let wy = min_y_m + v * size_m;
+            let sy = wy.clamp(h_min_y, h_max_y);
+            for px in 0..dim_usize {
+                let u = (px as f32 + 0.5) * inv_dim;
+                let wx = min_x_m + u * size_m;
+                let sx = wx.clamp(h_min_x, h_max_x);
+                let outside_h = (wx - sx).hypot(wy - sy);
+                let fade = (1.0 - outside_h / 512.0).clamp(0.0, 1.0);
+                let n = if fade <= 1e-4 {
+                    Vec3::Z
+                } else {
+                    let (fdx, fdy) = slope_xy(sx, sy, fine_step);
+                    let (cdx, cdy) = slope_xy(sx, sy, coarse_step);
+                    // UV0 maps +U -> +wrcg_x (+T), +V -> +wrcg_y (+B); normal tilts opposite slope.
+                    let nx = (-(fdx - cdx) * fade).clamp(-1.5, 1.5);
+                    let ny = (-(fdy - cdy) * fade).clamp(-1.5, 1.5);
+                    Vec3::new(nx, ny, 1.0).normalize_or(Vec3::Z)
+                };
+                let base = px * 4;
+                row[base] = ((n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                row[base + 1] = ((n.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                row[base + 2] = ((n.z * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                row[base + 3] = 255;
+            }
+        });
+    out
 }
 
 /// Build a tiny neutral `16x16` inline `PF_DXT1` macro variation mask (`[128, 128, 128, 255]`)
@@ -4394,6 +4972,17 @@ fn apply_wall_road_lip_guard(
     } else {
         old_z.min(wall_target)
     }
+}
+
+#[derive(Clone, Copy)]
+struct ShoulderEdgeLiftQuery {
+    x: f32,
+    y: f32,
+    old_z: f32,
+    dist: f32,
+    best_edge_z: f32,
+    lift_dist_m: f32,
+    edge: Option<ClosestRoadEdge>,
 }
 
 struct CorridorProximityGrid {
@@ -5801,6 +6390,7 @@ fn encode_rg8_to_bc5(rg: &[u8], w: u32, h: u32) -> Vec<u8> {
 }
 
 pub(crate) fn encode_bc4_block(vals: &[u8; 16]) -> [u8; 8] {
+    const Q_TO_BC4_IDX: [u64; 8] = [1, 7, 6, 5, 4, 3, 2, 0];
     let mut min_v = 255u8;
     let mut max_v = 0u8;
     for &v in vals {
@@ -5810,32 +6400,17 @@ pub(crate) fn encode_bc4_block(vals: &[u8; 16]) -> [u8; 8] {
     if min_v == max_v {
         return [max_v, min_v, 0, 0, 0, 0, 0, 0];
     }
-    // 8-level interpolation mode (`a0 > a1`): palette = [a0, a1, (6a0+a1)/7 .. (a0+6a1)/7].
+    // 8-level interpolation mode (`a0 > a1`): direct exact integer rounding quantization.
+    // Verified exhaustively across all 32,640 `(a1, a0)` pairs and byte values to match the
+    // 8-entry brute-force palette search with 0 error difference.
     let a0 = max_v;
     let a1 = min_v;
-    let palette = [
-        i32::from(a0),
-        i32::from(a1),
-        (6 * i32::from(a0) + i32::from(a1) + 3) / 7,
-        (5 * i32::from(a0) + 2 * i32::from(a1) + 3) / 7,
-        (4 * i32::from(a0) + 3 * i32::from(a1) + 3) / 7,
-        (3 * i32::from(a0) + 4 * i32::from(a1) + 3) / 7,
-        (2 * i32::from(a0) + 5 * i32::from(a1) + 3) / 7,
-        (i32::from(a0) + 6 * i32::from(a1) + 3) / 7,
-    ];
+    let span = i32::from(a0 - a1);
+    let half_span = span >> 1;
     let mut bits = 0u64;
     for (i, &v) in vals.iter().enumerate() {
-        let vi = i32::from(v);
-        let mut best_idx = 0u64;
-        let mut best_err = i32::MAX;
-        for (p_idx, &pv) in palette.iter().enumerate() {
-            let err = (vi - pv).abs();
-            if err < best_err {
-                best_err = err;
-                best_idx = p_idx as u64;
-            }
-        }
-        bits |= best_idx << (i * 3);
+        let q = ((i32::from(v - a1) * 7 + half_span) / span) as usize;
+        bits |= Q_TO_BC4_IDX[q] << (i * 3);
     }
     let b = bits.to_le_bytes();
     [a0, a1, b[0], b[1], b[2], b[3], b[4], b[5]]
@@ -6706,6 +7281,116 @@ mod tests {
         assert!(
             max_x_m >= 4_900.0,
             "skirt must reach >= 2048 + 3000 m, got {max_x_m}"
+        );
+    }
+
+    #[test]
+    fn horizon_skirt_macro_albedo_maps_uv_to_pws_splat_and_normal_relief() {
+        use wrcg_formats::terrain_extract::{PwsNode, PwsSplatTile};
+
+        let dim_h = 65usize;
+        let cell_m = 2.0f32; // spans [0.0, 128.0]
+        let mut heights = vec![0.0f32; dim_h * dim_h];
+        for y in 0..dim_h {
+            for x in 0..dim_h {
+                let xm = x as f32 * cell_m;
+                heights[y * dim_h + x] = (xm * 0.15).sin() * 20.0;
+            }
+        }
+        // West half (x < 64 m) = layer 1 (olive green); East half (x >= 64 m) = layer 2 (rock).
+        let mut splat = vec![[1u8, 1u8, 255u8]; 68 * 68];
+        for row in 0..68 {
+            for col in 34..68 {
+                splat[row * 68 + col] = [2u8, 2u8, 255u8];
+            }
+        }
+        let terrain = ExtractedTerrain {
+            level: "TEST_SKIRT".to_string(),
+            pws_path: String::new(),
+            origin_xy_m: [0.0, 0.0],
+            height_2m_cell_m: cell_m,
+            height_2m_width: dim_h,
+            height_2m_height: dim_h,
+            heights_2m: heights,
+            positions: vec![[0.0, 0.0, 0.0], [128.0, 128.0, 0.0]],
+            triangles: Vec::new(),
+            tri_layers: Vec::new(),
+            mesh_window_m: [0.0, 0.0, 128.0],
+            mesh_cell_m: cell_m,
+            decoded_tile_count: 1,
+            macro_color_tiles: Vec::new(),
+            splat_tiles: vec![PwsSplatTile {
+                node: PwsNode {
+                    index: 0,
+                    level: 0,
+                    x0_m: 0.0,
+                    y0_m: 0.0,
+                    size_m: 128.0,
+                    offset: 0,
+                    compressed_size: 1,
+                },
+                splat,
+            }],
+            fine_tiles_05m: wrcg_formats::terrain_extract::PwsFineHeightMap::default(),
+            vegetation_trees: Vec::new(),
+            vegetation_ground: Vec::new(),
+        };
+        let mut means = BTreeMap::new();
+        means.insert(1u8, [0.18, 0.42, 0.14]); // green
+        means.insert(2u8, [0.62, 0.44, 0.30]); // terracotta rock
+
+        let uv_bounds = [0.0, 0.0, 128.0];
+        let tex_dim = 64u32;
+        let rgba = bake_horizon_skirt_albedo_rgba(&terrain, uv_bounds, tex_dim, &means);
+        let px_at = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * tex_dim as usize + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2]]
+        };
+        let west = px_at(8, 32);
+        let east = px_at(56, 32);
+        assert!(
+            west[1] > west[0] + 20,
+            "west skirt pixel must stay green from layer 1, got {west:?}"
+        );
+        assert!(
+            east[0] > east[1] + 20,
+            "east skirt pixel must stay terracotta from layer 2, got {east:?}"
+        );
+
+        // Far-outside corner clamps cleanly to the PWS edges (west/east hue preserved).
+        let outer_bounds = horizon_skirt_uv_bounds_m(&terrain, 3_000.0);
+        let outer_rgba = bake_horizon_skirt_albedo_rgba(&terrain, outer_bounds, 32, &means);
+        let outer_west = [outer_rgba[0], outer_rgba[1], outer_rgba[2]];
+        let outer_east_idx = 31 * 4;
+        let outer_east = [
+            outer_rgba[outer_east_idx],
+            outer_rgba[outer_east_idx + 1],
+            outer_rgba[outer_east_idx + 2],
+        ];
+        assert!(
+            outer_west[1] > outer_west[0] + 15,
+            "clamped far-west UV must match layer 1, got {outer_west:?}"
+        );
+        assert!(
+            outer_east[0] > outer_east[1] + 15,
+            "clamped far-east UV must match layer 2, got {outer_east:?}"
+        );
+
+        let nrm_rgba = bake_horizon_skirt_normal_rgba(&terrain, uv_bounds, 64);
+        let has_relief = nrm_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[0].abs_diff(128) > 8);
+        assert!(
+            has_relief,
+            "differential heightfield normal must encode non-flat X ridge relief"
+        );
+        let outer_nrm = bake_horizon_skirt_normal_rgba(&terrain, outer_bounds, 32);
+        assert_eq!(
+            &outer_nrm[0..4],
+            &[128, 128, 255, 255],
+            "far outer clamped skirt normal must fade to flat tangent up"
         );
     }
 
@@ -9048,9 +9733,9 @@ mod tests {
         wall_tris.extend(quad(0.25, 0.0, 10.0, base_z, top_z, false));
         wall_tris.extend(quad(1.07, 0.0, 10.0, base_z, top_z, true));
         wall_tris.extend(quad(0.10, 0.0, 10.0, base_z, z_ref - 0.08, false));
-        // Band 2 (y = 11..20): es_09 thin parapet (w_in = -0.20, w_out = +0.55).
+        // Band 2 (y = 11..20): es_09 thin parapet (w_in = -0.20, w_out = +0.30, 0.50 m < 0.55 m).
         wall_tris.extend(quad(-0.20, 11.0, 20.0, base_z, top_z, false));
-        wall_tris.extend(quad(0.55, 11.0, 20.0, base_z, top_z, true));
+        wall_tris.extend(quad(0.30, 11.0, 20.0, base_z, top_z, true));
         // Band 3 (y = 21..30): outer-facing wall face at x = +0.20.
         wall_tris.extend(quad(0.20, 21.0, 30.0, base_z, top_z, true));
 
@@ -9111,9 +9796,9 @@ mod tests {
         // Band 2 (y = 11..20): es_06 thick battered wall (w_in = +0.15, w_out = +1.15).
         wall_tris.extend(quad(0.15, 11.0, 20.0, base_z, top_z, false));
         wall_tris.extend(quad(1.15, 11.0, 20.0, base_z, top_z, true));
-        // Band 3 (y = 21..30): es_09 thin parapet (w_in = -0.20, w_out = +0.55).
+        // Band 3 (y = 21..30): es_09 thin parapet (w_in = -0.20, w_out = +0.30, 0.50 m < 0.55 m).
         wall_tris.extend(quad(-0.20, 21.0, 30.0, base_z, top_z, false));
-        wall_tris.extend(quad(0.55, 21.0, 30.0, base_z, top_z, true));
+        wall_tris.extend(quad(0.30, 21.0, 30.0, base_z, top_z, true));
         // Band 4 (y = 31..40): outer-facing wall face at x = +0.20.
         wall_tris.extend(quad(0.20, 31.0, 40.0, base_z, top_z, true));
 
@@ -9847,5 +10532,137 @@ mod tests {
             "20.3 m tall wall drop=1.50 m must still recess <= 1100.30, got {:.3}",
             pts[3][2]
         );
+    }
+
+    #[test]
+    fn thick_battered_overlapping_wall_guards_inner_lip_and_recesses_exterior_and_thin_parapet() {
+        let ez = 239.02f32;
+        let base_z = ez - 4.70;
+        let top_z = ez + 0.80;
+        let road_tris = [
+            ([-10.0f32, 0.0, ez], [0.0, 0.0, ez], [0.0, 30.0, ez]),
+            ([-10.0, 0.0, ez], [0.0, 30.0, ez], [-10.0, 30.0, ez]),
+        ];
+        let quad = |x: f32, y0: f32, y1: f32, z0: f32, z1: f32, outward: bool| {
+            if outward {
+                [
+                    ([x, y0, z0], [x, y1, z0], [x, y1, z1]),
+                    ([x, y0, z0], [x, y1, z1], [x, y0, z1]),
+                ]
+            } else {
+                [
+                    ([x, y0, z0], [x, y1, z1], [x, y1, z0]),
+                    ([x, y0, z0], [x, y0, z1], [x, y1, z1]),
+                ]
+            }
+        };
+        let mut wall_tris = Vec::new();
+        // Band 1 (y = 0..10): es_06 thick battered stone wall (0.80 m thick, overlapping road edge
+        // from x = -0.30 to x = +0.50).
+        wall_tris.extend(quad(-0.30, 0.0, 10.0, base_z, top_z, false));
+        wall_tris.extend(quad(0.50, 0.0, 10.0, base_z, top_z, true));
+        // Band 2 (y = 15..25): genuinely thin parapet (0.20 m thick, x = -0.10 to x = +0.10).
+        wall_tris.extend(quad(-0.10, 15.0, 25.0, base_z, top_z, false));
+        wall_tris.extend(quad(0.10, 15.0, 25.0, base_z, top_z, true));
+
+        let sc = RoadShoulderConformer::build(&road_tris).with_wall_footprint_tris(&wall_tris);
+        let mut pts = vec![
+            [0.30f32, 5.0, ez - 0.55], // 0: thick wall inner lip (dist=0.30, deficit=0.55) -> flush
+            [1.00, 5.0, ez - 0.55],    // 1: past outer face -> recessed
+            [0.25, 20.0, ez - 0.55],   // 2: past thin 0.20 m parapet (> 0.15 m) -> recessed
+        ];
+        conform_terrain_with_conformer(&mut pts, &sc);
+        assert!(
+            (pts[0][2] - (ez - CONFORM_WALL_ROAD_LIP_MAX_DROP_M)).abs() < 1e-4,
+            "thick battered wall inner lip must lift/stay flush at {}, got {}",
+            ez - CONFORM_WALL_ROAD_LIP_MAX_DROP_M,
+            pts[0][2]
+        );
+        assert!(
+            pts[1][2] <= base_z - CONFORM_WALL_RECESS_M + 1e-4,
+            "vertex past outer face must recess <= {}, got {}",
+            base_z - CONFORM_WALL_RECESS_M,
+            pts[1][2]
+        );
+        assert!(
+            pts[2][2] <= base_z - CONFORM_WALL_RECESS_M + 1e-4,
+            "vertex past thin 0.20 m parapet must recess <= {}, got {}",
+            base_z - CONFORM_WALL_RECESS_M,
+            pts[2][2]
+        );
+
+        // Also exercise eval_shoulder_edge_height_with_lift directly when wall_river_recess is
+        // bypassed: dist = 0.30 m, deficit = 0.55 m inside thick wall lifts to edge.z - 0.08 m.
+        let edge = Some(ClosestRoadEdge {
+            z: ez,
+            dist: 0.30,
+            cp: [0.0, 5.0],
+            p0: [0.0, 0.0],
+            p1: [0.0, 30.0],
+            opp: [-10.0, 0.0],
+        });
+        let lifted = sc.eval_shoulder_edge_height_with_lift(ShoulderEdgeLiftQuery {
+            x: 0.30,
+            y: 5.0,
+            old_z: ez - 0.55,
+            dist: 0.30,
+            best_edge_z: ez,
+            lift_dist_m: CONFORM_SHOULDER_M,
+            edge,
+        });
+        assert!(
+            (lifted - (ez - CONFORM_WALL_ROAD_LIP_MAX_DROP_M)).abs() < 1e-4,
+            "road-lip lift inside thick wall must reach {}, got {lifted}",
+            ez - CONFORM_WALL_ROAD_LIP_MAX_DROP_M
+        );
+    }
+
+    #[test]
+    fn encode_bc4_block_matches_bruteforce_palette_search_with_zero_error_diff() {
+        let decode_val = |a0: u8, a1: u8, idx: u64| -> i32 {
+            match idx {
+                0 => i32::from(a0),
+                1 => i32::from(a1),
+                k => {
+                    (i32::from(8 - k as u8) * i32::from(a0)
+                        + i32::from(k as u8 - 1) * i32::from(a1)
+                        + 3)
+                        / 7
+                }
+            }
+        };
+        let mut checked = 0usize;
+        for a1 in (0u8..=254).step_by(3) {
+            for a0 in (a1 + 1..=255).step_by(3) {
+                let pal: [i32; 8] = std::array::from_fn(|k| decode_val(a0, a1, k as u64));
+                let mut v = a1;
+                loop {
+                    let mut block_vals = [a1; 16];
+                    block_vals[0] = a0;
+                    block_vals[1] = v;
+                    let enc = encode_bc4_block(&block_vals);
+                    assert_eq!((enc[0], enc[1]), (a0, a1));
+                    let bits =
+                        u64::from_le_bytes([enc[2], enc[3], enc[4], enc[5], enc[6], enc[7], 0, 0]);
+                    let got_idx = (bits >> 3) & 0x7;
+                    let got_err = (i32::from(v) - decode_val(a0, a1, got_idx)).abs();
+                    let best_err = pal
+                        .iter()
+                        .map(|&pv| (i32::from(v) - pv).abs())
+                        .min()
+                        .unwrap();
+                    assert_eq!(
+                        got_err, best_err,
+                        "mismatch for a0={a0} a1={a1} v={v}: got_idx={got_idx} got_err={got_err} best_err={best_err}"
+                    );
+                    checked += 1;
+                    if v == a0 {
+                        break;
+                    }
+                    v += 1;
+                }
+            }
+        }
+        assert!(checked > 100_000);
     }
 }

@@ -9,6 +9,7 @@ use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use ue_asset::Usmap;
 use ue_asset::material::{TextureCloneRequest, WaterSurfaceCloneRequest};
@@ -26,14 +27,20 @@ use ue_asset::umap::{
     BakedDmLightingSpec, CrowdPropType, DEFAULT_LIMBO_PLANE_Z_CM, LIMBO_PLANE_PHYSMAT_NAME,
     UmapBuilder,
 };
-use ue_iostore::{IoStoreToc, compress_container, needs_repack};
+use ue_iostore::{
+    CompressOptions, IoStoreToc, VerifyMode, compress_container_with_progress, needs_repack,
+};
 use wrcg_formats::WrcgFs;
 use wrcg_formats::npy::{NpyArray, NpyDType, read_npy, read_npz};
 use wrcg_formats::plm::read_plm;
 use wrcg_formats::prm::read_prm;
 use wrcg_formats::ptx::{PtxFormat, decode_surface_rgba8, read_ptx};
 use wrcg_formats::route::{RoutePoint, read_route_csv};
-use wrcg_formats::stage_extract::{PrmSourceKind, StageSourceIr, extract_stage_from_wrcg};
+#[cfg(test)]
+use wrcg_formats::stage_extract::extract_stage_from_wrcg;
+use wrcg_formats::stage_extract::{
+    PrmSourceKind, StageSourceIr, extract_stage_from_wrcg_with_stage_mask,
+};
 use wrcg_formats::terrain_extract::{ExtractedTerrain, extract_terrain_from_wrcg};
 
 use crate::atmosphere::{
@@ -57,8 +64,9 @@ use crate::datatable::{
     wrcg_location_row_name, write_binary_loading_screen_table, write_binary_menu_tables,
 };
 use crate::deploy::{
-    DeployOptions, DeployStageSpec, deploy_stage_and_menu, filter_managed_menu_tables,
-    is_managed_menu_stem, merge_binary_loading_screen, merge_binary_menu_tables,
+    DeployOptions, DeployStageSpec, deploy_stage_and_menu_with_game_wait_cb,
+    filter_managed_menu_tables, is_managed_menu_stem, merge_binary_loading_screen,
+    merge_binary_menu_tables,
 };
 use crate::dm_gi_bake::{
     DmBiome, DmBiomeLightingPreset, DmCanopyPrimitive, DmGiBakeConfig, DmGiBakeInput,
@@ -71,18 +79,22 @@ use crate::foliage_07::{
     ROAD_GRAVEL_SAFETY_MARGIN_M, ROAD_SAFETY_MARGIN_M, RoadClearanceField, SPLAT_GRASS_BUDGET,
     SPLAT_GRASS_CELL_M, SPLAT_GRASS_MAX_DIST_M, SplatGrassGrid, SplatGrassOptions,
     StageFoliagePlan, TREE_TRUNK_MAX_ROAD_DIST_M, TREE_TRUNK_MAX_ROUTE_DIST_CM, TerrainLayerGrid,
-    TreeTrunkCapsuleBatch, build_road_clearance_field_with_extra_roads, cap_total_grass_instances,
+    TreeTrunkCapsuleBatch, build_cloth_fence_rock_obstacles,
+    build_road_clearance_field_with_extra_roads, cap_total_grass_instances,
     cap_total_grass_instances_prioritized_with_verge, extract_grouped_groundcover_rock_colliders,
     extract_grouped_tree_trunk_capsules, foliage_instance_matrix_on_slope,
-    generate_far_forest_instances_with_obstacles, generate_splat_grass_with_options,
-    generate_splat_groundcover_extras_with_options, is_grass_groundcover_species,
-    is_groundcover_extra_species, is_shrub_or_herbaceous_species, partition_stage_foliage,
-    regional_groundcover_by_hash, regional_groundcover_def, regional_groundcover_roster,
-    regional_rvt_assets, regional_tree_mesh, route_distance_grid, stock_tree_crown_radius_m,
-    stock_tree_height_scale_factor, uses_non_med_gravel_shoulder_clearance,
+    generate_far_backdrop_mesh_forest_instances, generate_far_forest_instances_with_obstacles,
+    generate_splat_grass_with_options, generate_splat_groundcover_extras_with_options,
+    is_grass_groundcover_species, is_groundcover_extra_species, is_shrub_or_herbaceous_species,
+    partition_stage_foliage, regional_groundcover_by_hash, regional_groundcover_def,
+    regional_groundcover_roster, regional_rvt_assets, regional_tree_mesh, route_distance_grid,
+    stock_tree_crown_radius_m, stock_tree_height_scale_factor,
+    uses_non_med_gravel_shoulder_clearance,
 };
 use crate::hism::{HismBuiltData, HismClusterBuilder, MeshBounds};
-use crate::pacenotes::emit_stage_pacenotes_datatable_for_route;
+use crate::pacenotes::{
+    PacenoteBuildOptions, PacenoteEmitRequest, emit_stage_pacenotes_datatable_for_route,
+};
 use crate::pipeline_07::{
     WorldPartitionComposeInput, bake_and_write_stage_svt, compose_world_partition_stage,
     compute_stage_endpoints_cm, downsample_rgba8_to_max_dim, stock_foliage_mesh_bounds_cm,
@@ -92,17 +104,19 @@ use crate::pipeline_pkg::{
     CookedStageUiTextures, DmGiEmitInput, ExtractedTerrainCookInput, IrCollisionInput,
     IrTextureCookInput, NativeFloraCookInput, PrmIrCookInput, PwsGrassPlacement,
     StageTerrainSurfaceTextures, TerrainCollisionCorridor, VegetationZFilter,
-    add_ir_collision_to_baked_builder, collect_curb_footprint_tris,
-    collect_extracted_terrain_collision_with_layers, collect_inclined_wall_obbs,
-    collect_river_footprint_tris, collect_roadside_cliff_aabbs, collect_static_curb_footprint_tris,
-    collect_static_tunnel_portal_tris, collect_static_wall_footprint_tris,
-    collect_wall_footprint_tris, compute_route_shift, compute_stage_pws_terrain_mean_linear_rgb,
-    cook_extracted_terrain_pass, cook_ir_prm_meshes, cook_ir_textures_from_pkg,
-    cook_native_flora_meshes, cook_stage_ui_textures, emit_baked_dm_gi_packages,
-    extract_foliage_from_ir_props, extract_vegetation_from_pws, filter_ir_to_active_stage_corridor,
+    add_ir_prm_collision_and_build_road_slab, add_ir_prop_colliders_with_road_slab,
+    collect_curb_footprint_tris, collect_extracted_terrain_collision_with_layers,
+    collect_inclined_wall_obbs, collect_river_footprint_tris, collect_roadside_cliff_aabbs,
+    collect_static_curb_footprint_tris, collect_static_tunnel_portal_tris,
+    collect_static_wall_footprint_tris, collect_wall_footprint_tris, compute_route_shift,
+    compute_stage_pws_terrain_mean_linear_rgb, cook_extracted_terrain_pass, cook_ir_prm_meshes,
+    cook_ir_textures_from_pkg, cook_native_flora_meshes, cook_stage_ui_textures,
+    emit_baked_dm_gi_packages, extract_foliage_from_ir_props, extract_vegetation_from_pws,
+    filter_ir_to_active_stage_corridor, filter_tree_trunk_batches_off_road,
     find_stage_inventory_entry, is_native_dryplant_species, point_to_segment_dist_sq_2d,
     resolve_prm_road_physmat, resolve_stage_config_or_direct,
 };
+use crate::progress::{ExportPhase, ExportProgressEvent, PhaseCounter, ProgressReporter};
 use crate::prop_cook::{
     CookedNativeFloraMesh, CookedTextureLookup, DonorArchetype, DonorClonerPool, PropCookInput,
     PropCookOutput, cook_ir_props_and_decals, has_any_token,
@@ -131,15 +145,25 @@ pub struct ExportOptions {
 pub struct StageTimings {
     pub plm_ms: f64,
     pub route_ms: f64,
+    #[serde(default)]
+    pub terrain_extract_ms: f64,
     pub textures_ms: f64,
     pub terrain_ms: f64,
     pub prm_meshes_ms: f64,
     pub baked_data_ms: f64,
+    #[serde(default)]
+    pub dm_gi_ms: f64,
     pub hism_ms: f64,
     pub cameras_ms: f64,
     pub level_ms: f64,
     pub verify_ms: f64,
     pub iostore_pack_ms: f64,
+    #[serde(default)]
+    pub pack_retoc_ms: f64,
+    #[serde(default)]
+    pub compress_ms: f64,
+    #[serde(default)]
+    pub deploy_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,6 +326,7 @@ struct StageContentCookOutput {
     simple_colliders: usize,
     hism_groups_built: Vec<CookedHismGroup>,
     native_flora_meshes: HashMap<String, CookedNativeFloraMesh>,
+    birch_white_bark_mat: Option<(String, String)>,
     foliage_plan: StageFoliagePlan,
     atmosphere: StageAtmospherePlan,
     crowd_plan: StageCrowdPlan,
@@ -328,9 +353,61 @@ fn resolve_and_log_road_tile_resolution(opts: &ExportOptions, stage_cfg: &StageB
 }
 
 pub fn run_stage_export(root: &Path, opts: &ExportOptions) -> Result<ExportSummary> {
-    let t_total = Instant::now();
-    let mut timings = StageTimings::default();
+    run_stage_export_with_progress(root, opts, &|_| {})
+}
 
+struct ExtractedStageRoute {
+    stage_ir: Option<StageSourceIr>,
+    plm_counts: (usize, usize, usize),
+    route: Vec<RoutePoint>,
+    shift_m: [f32; 3],
+}
+
+fn extract_stage_ir_and_route(
+    root: &Path,
+    env: &ExportEnv,
+    timings: &mut StageTimings,
+) -> Result<ExtractedStageRoute> {
+    let t = Instant::now();
+    let stage_ir = extract_stage_ir_or_fallback(env)?;
+    let plm_counts = if let Some(ref ir) = stage_ir {
+        (
+            ir.plm_node_count,
+            ir.prm_assets.len() + ir.prop_instances.len(),
+            usize::from(!ir.route_centerline.is_empty()),
+        )
+    } else {
+        parse_stage_plm_counts(root, &env.stage_cfg)?
+    };
+    timings.plm_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let (route, shift_m) = resolve_stage_route(stage_ir.as_ref(), env.wrcg_stage_dir.as_deref())?;
+    timings.route_ms = t.elapsed().as_secs_f64() * 1000.0;
+    Ok(ExtractedStageRoute {
+        stage_ir,
+        plm_counts,
+        route,
+        shift_m,
+    })
+}
+
+struct PreparedWorkspace {
+    env: ExportEnv,
+    road_tile_resolution: u32,
+    out_dir: PathBuf,
+    legacy_root: PathBuf,
+    content_root: PathBuf,
+    env_dir: PathBuf,
+    env_ue_base: String,
+}
+
+fn prepare_export_workspace(
+    root: &Path,
+    opts: &ExportOptions,
+    progress: &ProgressReporter<'_>,
+) -> Result<PreparedWorkspace> {
+    progress.begin_phase(ExportPhase::Prepare, 1, ExportPhase::Prepare.label());
     let env = prepare_export_env(root, opts)?;
     let road_tile_resolution = resolve_and_log_road_tile_resolution(opts, &env.stage_cfg);
     let out_dir = root
@@ -346,24 +423,50 @@ pub fn run_stage_export(root: &Path, opts: &ExportOptions) -> Result<ExportSumma
     }
     fs::create_dir_all(&env_dir)?;
     let env_ue_base = format!("/Game/Environments/{}", env.stage_cfg.name);
+    progress.finish_phase(ExportPhase::Prepare, 1, ExportPhase::Prepare.label());
+    Ok(PreparedWorkspace {
+        env,
+        road_tile_resolution,
+        out_dir,
+        legacy_root,
+        content_root,
+        env_dir,
+        env_ue_base,
+    })
+}
+
+/// Export a WRCG stage into a verified UE 5.6 `IoStore` container (and optionally deploy it),
+/// streaming lock-free throttled [`ExportProgressEvent`] updates across all 13 phases.
+pub fn run_stage_export_with_progress(
+    root: &Path,
+    opts: &ExportOptions,
+    on_progress: &(dyn Fn(ExportProgressEvent) + Sync),
+) -> Result<ExportSummary> {
+    let t_total = Instant::now();
+    let mut timings = StageTimings::default();
+    let progress = ProgressReporter::new(on_progress, opts.install);
+    let PreparedWorkspace {
+        env,
+        road_tile_resolution,
+        out_dir,
+        legacy_root,
+        content_root,
+        env_dir,
+        env_ue_base,
+    } = prepare_export_workspace(root, opts, &progress)?;
 
     // 0 & 1. Direct-from-.PKG stage extraction (primary path) + Route & stage origin shift
-    let t = Instant::now();
-    let stage_ir = extract_stage_ir_or_fallback(&env)?;
-    let (plm_nodes, plm_meshes, plm_splines) = if let Some(ref ir) = stage_ir {
-        (
-            ir.plm_node_count,
-            ir.prm_assets.len() + ir.prop_instances.len(),
-            usize::from(!ir.route_centerline.is_empty()),
-        )
-    } else {
-        parse_stage_plm_counts(root, &env.stage_cfg)?
-    };
-    timings.plm_ms = t.elapsed().as_secs_f64() * 1000.0;
-
-    let t = Instant::now();
-    let (route, shift_m) = resolve_stage_route(stage_ir.as_ref(), env.wrcg_stage_dir.as_deref())?;
-    timings.route_ms = t.elapsed().as_secs_f64() * 1000.0;
+    progress.begin_phase(
+        ExportPhase::ExtractTerrain,
+        1,
+        ExportPhase::ExtractTerrain.label(),
+    );
+    let ExtractedStageRoute {
+        stage_ir,
+        plm_counts: (plm_nodes, plm_meshes, plm_splines),
+        route,
+        shift_m,
+    } = extract_stage_ir_and_route(root, &env, &mut timings)?;
 
     // 2..6. PBR/ORM, SVT, Terrain, PRM, Foliage 0.7, 6-Slot BakedData, Atmosphere, Crowds, Cameras
     let (mut cooked, route_side_widths_cm) = cook_stage_content_passes(
@@ -383,6 +486,7 @@ pub fn run_stage_export(root: &Path, opts: &ExportOptions) -> Result<ExportSumma
             limbo_plane_z_m: resolve_donor_limbo_plane_z_m(root, &env.usmap)?,
         },
         &mut timings,
+        &progress,
     )?;
 
     // Prune unreferenced materials & textures before level composition & IoStore packing.
@@ -390,6 +494,7 @@ pub fn run_stage_export(root: &Path, opts: &ExportOptions) -> Result<ExportSumma
 
     // 7. Cook real WRCG loading screen & picker UI textures + compose World Partition level
     let (stage_entry, ui_textures) = cook_ui_textures_for_stage(&env, &env_dir, &env_ue_base)?;
+    progress.begin_phase(ExportPhase::Level, 1, ExportPhase::Level.label());
     let t = Instant::now();
     let (level_actors_written, wp_cells, pacenotes_emitted, lights_emitted, crowd_spawners) =
         compose_stage_level_if_donor(&StageLevelComposeCtx {
@@ -404,22 +509,26 @@ pub fn run_stage_export(root: &Path, opts: &ExportOptions) -> Result<ExportSumma
             shift_m,
         })?;
     timings.level_ms = t.elapsed().as_secs_f64() * 1000.0;
+    progress.finish_phase(ExportPhase::Level, 1, ExportPhase::Level.label());
 
     // 8 & 9. Verify emitted packages + Pack IoStore container + optional transactional deploy
-    let pack = verify_and_pack_stage(&mut VerifyAndPackInput {
-        pool: &env.pool,
-        root,
-        legacy_root: &legacy_root,
-        out_dir: &out_dir,
-        opts,
-        installs: &env.installs,
-        usmap: &env.usmap,
-        stage_cfg: &env.stage_cfg,
-        stage_entry: stage_entry.as_ref(),
-        ui_textures: ui_textures.as_ref(),
-        route: &route,
-        timings: &mut timings,
-    })?;
+    let pack = verify_and_pack_stage(
+        &mut VerifyAndPackInput {
+            pool: &env.pool,
+            root,
+            legacy_root: &legacy_root,
+            out_dir: &out_dir,
+            opts,
+            installs: &env.installs,
+            usmap: &env.usmap,
+            stage_cfg: &env.stage_cfg,
+            stage_entry: stage_entry.as_ref(),
+            ui_textures: ui_textures.as_ref(),
+            route: &route,
+            timings: &mut timings,
+        },
+        &progress,
+    )?;
 
     let summary = assemble_export_summary(&SummaryAssemblyInput {
         slug: &opts.slug,
@@ -494,20 +603,30 @@ fn compose_stage_level_if_donor(
     ctx: &StageLevelComposeCtx<'_>,
 ) -> Result<(usize, usize, usize, usize, usize)> {
     let (pacenotes_emitted, pacenote_table_pkg) = if let Some(ir) = ctx.stage_ir {
-        emit_stage_pacenotes_datatable_for_route(
-            ctx.root,
-            ctx.legacy_root,
-            &ctx.env.stage_cfg.name,
-            &ir.pacenotes,
-            ctx.route,
-            ctx.shift_m,
-            &ctx.env.usmap,
-        )?
+        emit_stage_pacenotes_datatable_for_route(&PacenoteEmitRequest {
+            root: ctx.root,
+            legacy_root: ctx.legacy_root,
+            stage_name: &ctx.env.stage_cfg.name,
+            pacenotes: &ir.pacenotes,
+            route: ctx.route,
+            shift_m: ctx.shift_m,
+            usmap: &ctx.env.usmap,
+            options: PacenoteBuildOptions {
+                is_snow: is_snow_stage_for_pacenotes(&ctx.env.stage_cfg),
+            },
+        })?
     } else {
         (0, None)
     };
     let Some(donor_umap) = find_donor_umap(ctx.root) else {
-        return Ok((0, 0, pacenotes_emitted, 0, 0));
+        bail!(
+            "Missing stock ACR donor level (.umap/.uexp) under {} \
+             (expected WalesS4HafrenSouth.umap or LimboLevel.umap). \
+             Ensure bin/retoc/retoc.exe exists and stock ACR is configured.",
+            crate::donors::donors_content_root(ctx.root)
+                .join("Levels")
+                .display()
+        );
     };
     let cooked = ctx.cooked;
     let terrain_material_mode =
@@ -549,6 +668,7 @@ fn compose_stage_level_if_donor(
             road_material_mode,
             hism_groups: &cooked.hism_groups_built,
             native_flora_meshes: &cooked.native_flora_meshes,
+            birch_white_bark_mat: cooked.birch_white_bark_mat.as_ref(),
             atmosphere: &cooked.atmosphere,
             plm_lights,
             crowd_plan: &cooked.crowd_plan,
@@ -913,78 +1033,81 @@ pub(crate) fn measure_route_prm_side_widths_cm(
     let grid = &width_grid.surface;
     let barrier_grid = &width_grid.barriers;
     let num_bins = (SIDE_WIDTH_MAX_M / SIDE_WIDTH_BIN_M).ceil() as usize;
-    let mut out = Vec::with_capacity(route.len());
+    route
+        .par_iter()
+        .enumerate()
+        .map(|(i, rp)| {
+            let p0 = route[i.saturating_sub(1)].pos;
+            let p1 = route[(i + 1).min(route.len() - 1)].pos;
+            let tx = p1.x - p0.x;
+            let ty = p1.y - p0.y;
+            let tlen = tx.hypot(ty).max(1e-6);
+            let (ux, uy) = (tx / tlen, ty / tlen);
+            // WRCG RH Z-up: `(-uy, ux)` is driver LEFT; `(uy, -ux)` is driver RIGHT.
+            let (nx_left, ny_left) = (-uy, ux);
+            let cx = (rp.pos.x / SIDE_WIDTH_CELL_M).floor() as i32;
+            let cy = (rp.pos.y / SIDE_WIDTH_CELL_M).floor() as i32;
 
-    for (i, rp) in route.iter().enumerate() {
-        let p0 = route[i.saturating_sub(1)].pos;
-        let p1 = route[(i + 1).min(route.len() - 1)].pos;
-        let tx = p1.x - p0.x;
-        let ty = p1.y - p0.y;
-        let tlen = tx.hypot(ty).max(1e-6);
-        let (ux, uy) = (tx / tlen, ty / tlen);
-        // WRCG RH Z-up: `(-uy, ux)` is driver LEFT; `(uy, -ux)` is driver RIGHT.
-        let (nx_left, ny_left) = (-uy, ux);
-        let cx = (rp.pos.x / SIDE_WIDTH_CELL_M).floor() as i32;
-        let cy = (rp.pos.y / SIDE_WIDTH_CELL_M).floor() as i32;
+            let mut left_bins = vec![false; num_bins];
+            let mut right_bins = vec![false; num_bins];
+            let mut left_barrier: Option<usize> = None;
+            let mut right_barrier: Option<usize> = None;
 
-        let mut left_bins = vec![false; num_bins];
-        let mut right_bins = vec![false; num_bins];
-        let mut left_barrier: Option<usize> = None;
-        let mut right_barrier: Option<usize> = None;
-
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                if let Some(pts) = grid.get(&(cx + dx, cy + dy)) {
-                    for s in pts {
-                        if (s.z - rp.pos.z).abs() > SIDE_WIDTH_MAX_DZ_M {
-                            continue;
-                        }
-                        let rx = s.x - rp.pos.x;
-                        let ry = s.y - rp.pos.y;
-                        if (rx * ux + ry * uy).abs() > 4.0 {
-                            continue;
-                        }
-                        let lat = rx * nx_left + ry * ny_left;
-                        let alat = lat.abs();
-                        if alat <= SIDE_WIDTH_MAX_M {
-                            let b = ((alat / SIDE_WIDTH_BIN_M).floor() as usize).min(num_bins - 1);
-                            if lat >= 0.0 {
-                                left_bins[b] = true;
-                            } else {
-                                right_bins[b] = true;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(pts) = grid.get(&(cx + dx, cy + dy)) {
+                        for s in pts {
+                            if (s.z - rp.pos.z).abs() > SIDE_WIDTH_MAX_DZ_M {
+                                continue;
+                            }
+                            let rx = s.x - rp.pos.x;
+                            let ry = s.y - rp.pos.y;
+                            if (rx * ux + ry * uy).abs() > 4.0 {
+                                continue;
+                            }
+                            let lat = rx * nx_left + ry * ny_left;
+                            let alat = lat.abs();
+                            if alat <= SIDE_WIDTH_MAX_M {
+                                let b =
+                                    ((alat / SIDE_WIDTH_BIN_M).floor() as usize).min(num_bins - 1);
+                                if lat >= 0.0 {
+                                    left_bins[b] = true;
+                                } else {
+                                    right_bins[b] = true;
+                                }
                             }
                         }
                     }
-                }
-                if let Some(bpts) = barrier_grid.get(&(cx + dx, cy + dy)) {
-                    for &[bx, by, bz] in bpts {
-                        if (bz - rp.pos.z).abs() > 2.0 {
-                            continue;
-                        }
-                        let rx = bx - rp.pos.x;
-                        let ry = by - rp.pos.y;
-                        if (rx * ux + ry * uy).abs() > 3.5 {
-                            continue;
-                        }
-                        let lat = rx * nx_left + ry * ny_left;
-                        let alat = lat.abs();
-                        if alat > 1.75 && alat <= SIDE_WIDTH_MAX_M {
-                            let b = (alat / SIDE_WIDTH_BIN_M).floor() as usize;
-                            if lat >= 0.0 {
-                                left_barrier = Some(left_barrier.map_or(b, |prev| prev.min(b)));
-                            } else {
-                                right_barrier = Some(right_barrier.map_or(b, |prev| prev.min(b)));
+                    if let Some(bpts) = barrier_grid.get(&(cx + dx, cy + dy)) {
+                        for &[bx, by, bz] in bpts {
+                            if (bz - rp.pos.z).abs() > 2.0 {
+                                continue;
+                            }
+                            let rx = bx - rp.pos.x;
+                            let ry = by - rp.pos.y;
+                            if (rx * ux + ry * uy).abs() > 3.5 {
+                                continue;
+                            }
+                            let lat = rx * nx_left + ry * ny_left;
+                            let alat = lat.abs();
+                            if alat > 1.75 && alat <= SIDE_WIDTH_MAX_M {
+                                let b = (alat / SIDE_WIDTH_BIN_M).floor() as usize;
+                                if lat >= 0.0 {
+                                    left_barrier = Some(left_barrier.map_or(b, |prev| prev.min(b)));
+                                } else {
+                                    right_barrier =
+                                        Some(right_barrier.map_or(b, |prev| prev.min(b)));
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        let left_cm = measure_side_extent_cm(&left_bins, left_barrier, default_hw_cm);
-        let right_cm = measure_side_extent_cm(&right_bins, right_barrier, default_hw_cm);
-        out.push([left_cm, right_cm]);
-    }
-    out
+            let left_cm = measure_side_extent_cm(&left_bins, left_barrier, default_hw_cm);
+            let right_cm = measure_side_extent_cm(&right_bins, right_barrier, default_hw_cm);
+            [left_cm, right_cm]
+        })
+        .collect()
 }
 
 fn resolve_route_spline_hints(stage_cfg: &StageBuildConfig) -> Vec<&str> {
@@ -1009,14 +1132,33 @@ fn resolve_route_spline_hints(stage_cfg: &StageBuildConfig) -> Vec<&str> {
     hints
 }
 
+fn is_snow_stage_for_pacenotes(stage_cfg: &StageBuildConfig) -> bool {
+    if stage_cfg.acr_surface.as_deref().is_some_and(|s| {
+        let up = s.to_ascii_uppercase();
+        up.contains("SNOW") || up.contains("ICE")
+    }) {
+        return true;
+    }
+    stage_foliage_region(stage_cfg) == FoliageRegion::NordicSnow
+}
+
 fn extract_stage_ir_or_fallback(env: &ExportEnv) -> Result<Option<StageSourceIr>> {
     let spline_hints = resolve_route_spline_hints(&env.stage_cfg);
+    let stage_mask = find_stage_inventory_entry(&env.wrcg_fs, &env.stage_cfg)
+        .and_then(|e| e.selective_load_id)
+        .filter(|&id| id < 24)
+        .map(|id| 1u32 << id);
     let has_explicit_hint = !spline_hints.is_empty();
     let attempt = if has_explicit_hint {
         let mut first_err: Option<anyhow::Error> = None;
         let mut found = None;
         for hint in &spline_hints {
-            match extract_stage_from_wrcg(&env.wrcg_fs, &env.stage_cfg.wrcg_level, Some(hint)) {
+            match extract_stage_from_wrcg_with_stage_mask(
+                &env.wrcg_fs,
+                &env.stage_cfg.wrcg_level,
+                Some(hint),
+                stage_mask,
+            ) {
                 Ok(ir) => {
                     found = Some(ir);
                     break;
@@ -1039,7 +1181,12 @@ fn extract_stage_ir_or_fallback(env: &ExportEnv) -> Result<Option<StageSourceIr>
             })),
         }
     } else {
-        extract_stage_from_wrcg(&env.wrcg_fs, &env.stage_cfg.wrcg_level, None)
+        extract_stage_from_wrcg_with_stage_mask(
+            &env.wrcg_fs,
+            &env.stage_cfg.wrcg_level,
+            None,
+            stage_mask,
+        )
     };
     match attempt {
         Ok(mut ir) => {
@@ -1280,6 +1427,7 @@ fn cook_stage_terrain_and_materials(
     default_matte_orm: Option<&(String, String)>,
     pre_extracted_terrain: Option<ExtractedTerrain>,
     terrain_mean_linear_rgb: Option<[f32; 3]>,
+    progress: &ProgressReporter<'_>,
 ) -> Result<TerrainAndMaterialsPass> {
     let terrain_mat_obj = format!("MI_{}Terrain", input.stage_cfg.name);
     let terrain_mat_pkg = format!("{}/Materials/{terrain_mat_obj}", input.env_ue_base);
@@ -1304,6 +1452,7 @@ fn cook_stage_terrain_and_materials(
         &terrain_mat_pkg,
         &terrain_mat_obj,
         pre_extracted_terrain,
+        progress,
     )?;
     let baked_svt = bake_and_write_stage_svt(
         &input.stage_cfg.name,
@@ -1339,8 +1488,9 @@ fn cook_textures_and_default_matte(
     input: &ContentPassInput<'_>,
     donors: &DonorClonerPool,
     terrain_mean_linear_rgb: Option<[f32; 3]>,
+    progress: &ProgressReporter<'_>,
 ) -> Result<CookedStageTextures> {
-    let textures = cook_textures_direct_or_legacy(input, terrain_mean_linear_rgb)?;
+    let textures = cook_textures_direct_or_legacy(input, terrain_mean_linear_rgb, progress)?;
     let default_matte_orm = donors
         .has_any()
         .then(|| {
@@ -1500,8 +1650,31 @@ fn cook_prm_props_water_and_plan(
     cooked_textures_pass: &CookedStageTextures,
     tm: &TerrainAndMaterialsPass,
     timings: &mut StageTimings,
+    progress: &ProgressReporter<'_>,
 ) -> Result<PrmPropsWaterAndPlan> {
     let t = Instant::now();
+    let prm_count = input.stage_ir.map_or(0, |ir| ir.prm_assets.len());
+    let prop_psi_count = input.stage_ir.map_or(0, |ir| {
+        ir.prop_instances
+            .iter()
+            .map(|p| p.psi_path.as_str())
+            .collect::<HashSet<_>>()
+            .len()
+    });
+    let prm_props_total = prm_count + prop_psi_count;
+    let prm_props_done = AtomicUsize::new(0);
+    progress.begin_phase(
+        ExportPhase::PrmAndProps,
+        prm_props_total,
+        ExportPhase::PrmAndProps.label(),
+    );
+    let sub_progress = PhaseCounter::new(
+        progress,
+        ExportPhase::PrmAndProps,
+        &prm_props_done,
+        prm_props_total,
+        ExportPhase::PrmAndProps.label(),
+    );
     let (cooked_prm_actors, prm_mats_cloned, prop_out) = cook_prm_and_props_pass(
         input,
         donors,
@@ -1511,10 +1684,16 @@ fn cook_prm_props_water_and_plan(
             .default_foliage_normal_roughness
             .as_ref(),
         tm,
+        sub_progress,
     )?;
     let (water_actors, adjusted_water_planes) =
         cook_stage_water_planes(input, tm.terrain_pass.surface_sampler.as_ref(), donors)?;
     timings.prm_meshes_ms = t.elapsed().as_secs_f64() * 1000.0;
+    progress.finish_phase(
+        ExportPhase::PrmAndProps,
+        prm_props_total,
+        ExportPhase::PrmAndProps.label(),
+    );
     let t = Instant::now();
     let (replay_cameras, atmosphere, crowd_plan) = plan_cameras_atmosphere_and_crowds(
         input,
@@ -1524,8 +1703,9 @@ fn cook_prm_props_water_and_plan(
         &prop_out.prop_obstacles,
     );
     timings.cameras_ms = t.elapsed().as_secs_f64() * 1000.0;
-    let route_side_widths_cm =
-        measure_stage_route_side_widths_cm(input, tm.terrain_pass.extracted_terrain.as_ref());
+    let route_side_widths_cm = input.pool.install(|| {
+        measure_stage_route_side_widths_cm(input, tm.terrain_pass.extracted_terrain.as_ref())
+    });
     Ok(PrmPropsWaterAndPlan {
         cooked_prm_actors,
         water_actors,
@@ -1539,21 +1719,116 @@ fn cook_prm_props_water_and_plan(
     })
 }
 
-fn cook_stage_content_passes(
+struct BakedAndDmGiOutput {
+    baked_collision_meshes: usize,
+    baked_collision_triangles: usize,
+    simple_colliders: usize,
+    resolved_anchors: Option<ResolvedStageAnchors>,
+    baked_dm_lighting: Option<BakedDmLightingSpec>,
+}
+
+fn run_baked_and_dm_gi_phases(
     input: &ContentPassInput<'_>,
+    terrain_pass: &mut TerrainDirectPassResult,
+    prop_out: &PropCookOutput,
+    foliage_out: &FoliagePassResult,
     timings: &mut StageTimings,
-) -> Result<(StageContentCookOutput, Vec<[f64; 2]>)> {
-    let donors = DonorClonerPool::open(input.root);
+    progress: &ProgressReporter<'_>,
+) -> Result<BakedAndDmGiOutput> {
+    progress.begin_phase(ExportPhase::BakedData, 1, ExportPhase::BakedData.label());
+    let (baked_collision_meshes, baked_collision_triangles, simple_colliders, resolved_anchors) =
+        run_baked_data_pass(
+            input,
+            terrain_pass,
+            prop_out,
+            &foliage_out.tree_trunk_capsules,
+            &foliage_out.groundcover_rock_colliders,
+            timings,
+        )?;
+    progress.finish_phase(ExportPhase::BakedData, 1, ExportPhase::BakedData.label());
+    progress.begin_phase(
+        ExportPhase::DmGiAndAssets,
+        1,
+        ExportPhase::DmGiAndAssets.label(),
+    );
+    let t_dm = Instant::now();
+    let baked_dm_lighting = bake_and_emit_stage_dm_gi(
+        input,
+        terrain_pass.extracted_terrain.as_ref(),
+        terrain_pass.h2_grid.as_ref(),
+        &foliage_out.hism_groups_built,
+        &foliage_out.native_flora_meshes,
+    )?;
+    timings.dm_gi_ms = t_dm.elapsed().as_secs_f64() * 1000.0;
+    progress.finish_phase(
+        ExportPhase::DmGiAndAssets,
+        1,
+        ExportPhase::DmGiAndAssets.label(),
+    );
+    Ok(BakedAndDmGiOutput {
+        baked_collision_meshes,
+        baked_collision_triangles,
+        simple_colliders,
+        resolved_anchors,
+        baked_dm_lighting,
+    })
+}
+
+struct ExtractedAndCookedTextures {
+    pre_extracted_terrain: Option<ExtractedTerrain>,
+    terrain_mean_linear_rgb: Option<[f32; 3]>,
+    cooked_textures_pass: CookedStageTextures,
+    tex_lookup: CookedTextureLookup,
+}
+
+fn extract_and_cook_textures_phase(
+    input: &ContentPassInput<'_>,
+    donors: &DonorClonerPool,
+    timings: &mut StageTimings,
+    progress: &ProgressReporter<'_>,
+) -> Result<ExtractedAndCookedTextures> {
+    let t_ext = Instant::now();
     let pre_extracted_terrain =
         extract_terrain_from_wrcg(input.wrcg_fs, &input.stage_cfg.wrcg_level).ok();
+    timings.terrain_extract_ms = t_ext.elapsed().as_secs_f64() * 1000.0;
+    progress.finish_phase(
+        ExportPhase::ExtractTerrain,
+        1,
+        ExportPhase::ExtractTerrain.label(),
+    );
     let terrain_mean_linear_rgb = pre_extracted_terrain
         .as_ref()
         .and_then(compute_stage_pws_terrain_mean_linear_rgb);
     let t = Instant::now();
     let cooked_textures_pass =
-        cook_textures_and_default_matte(input, &donors, terrain_mean_linear_rgb)?;
-    let mut tex_lookup = build_cooked_texture_lookup(&cooked_textures_pass.textures);
+        cook_textures_and_default_matte(input, donors, terrain_mean_linear_rgb, progress)?;
+    let tex_lookup = build_cooked_texture_lookup(&cooked_textures_pass.textures);
     timings.textures_ms = t.elapsed().as_secs_f64() * 1000.0;
+    progress.finish_phase(
+        ExportPhase::Textures,
+        cooked_textures_pass.textures.len().max(1),
+        ExportPhase::Textures.label(),
+    );
+    Ok(ExtractedAndCookedTextures {
+        pre_extracted_terrain,
+        terrain_mean_linear_rgb,
+        cooked_textures_pass,
+        tex_lookup,
+    })
+}
+
+fn cook_stage_content_passes(
+    input: &ContentPassInput<'_>,
+    timings: &mut StageTimings,
+    progress: &ProgressReporter<'_>,
+) -> Result<(StageContentCookOutput, Vec<[f64; 2]>)> {
+    let donors = DonorClonerPool::open(input.root);
+    let ExtractedAndCookedTextures {
+        pre_extracted_terrain,
+        terrain_mean_linear_rgb,
+        cooked_textures_pass,
+        mut tex_lookup,
+    } = extract_and_cook_textures_phase(input, &donors, timings, progress)?;
     let t = Instant::now();
     let mut tm = cook_stage_terrain_and_materials(
         input,
@@ -1562,8 +1837,14 @@ fn cook_stage_content_passes(
         cooked_textures_pass.default_matte_orm.as_ref(),
         pre_extracted_terrain,
         terrain_mean_linear_rgb,
+        progress,
     )?;
     timings.terrain_ms = t.elapsed().as_secs_f64() * 1000.0;
+    progress.finish_phase(
+        ExportPhase::Terrain,
+        tm.terrain_pass.baked_tiles.len().max(1),
+        ExportPhase::Terrain.label(),
+    );
     let mid = cook_prm_props_water_and_plan(
         input,
         &donors,
@@ -1571,7 +1852,9 @@ fn cook_stage_content_passes(
         &cooked_textures_pass,
         &tm,
         timings,
+        progress,
     )?;
+    progress.begin_phase(ExportPhase::Foliage, 1, ExportPhase::Foliage.label());
     let foliage_out = run_foliage_pass_with_timing(
         input,
         &mut FoliagePassDeps {
@@ -1589,27 +1872,20 @@ fn cook_stage_content_passes(
         },
         timings,
     )?;
+    progress.finish_phase(ExportPhase::Foliage, 1, ExportPhase::Foliage.label());
     let textures_cooked = cooked_textures_pass.textures.len() + foliage_out.textures_cooked;
     let pbr_orm_textures = cooked_textures_pass.pbr_orm_textures + foliage_out.orm_textures_cooked;
     let materials_cloned = tm.materials_cloned
         + mid.prm_mats_cloned
         + mid.prop_out.materials_cloned
         + foliage_out.materials_cloned;
-    let (baked_collision_meshes, baked_collision_triangles, simple_colliders, resolved_anchors) =
-        run_baked_data_pass(
-            input,
-            &mut tm.terrain_pass,
-            &mid.prop_out,
-            &foliage_out.tree_trunk_capsules,
-            &foliage_out.groundcover_rock_colliders,
-            timings,
-        )?;
-    let baked_dm_lighting = bake_and_emit_stage_dm_gi(
+    let baked = run_baked_and_dm_gi_phases(
         input,
-        tm.terrain_pass.extracted_terrain.as_ref(),
-        tm.terrain_pass.h2_grid.as_ref(),
-        &foliage_out.hism_groups_built,
-        &foliage_out.native_flora_meshes,
+        &mut tm.terrain_pass,
+        &mid.prop_out,
+        &foliage_out,
+        timings,
+        progress,
     )?;
     let route_side_widths_cm = mid.route_side_widths_cm;
     let out = finalize_stage_content_output(StageContentFinalizeInput {
@@ -1626,11 +1902,11 @@ fn cook_stage_content_passes(
         atmosphere: mid.atmosphere,
         crowd_plan: mid.crowd_plan,
         replay_cameras: mid.replay_cameras,
-        baked_collision_meshes,
-        baked_collision_triangles,
-        simple_colliders,
-        resolved_anchors,
-        baked_dm_lighting,
+        baked_collision_meshes: baked.baked_collision_meshes,
+        baked_collision_triangles: baked.baked_collision_triangles,
+        simple_colliders: baked.simple_colliders,
+        resolved_anchors: baked.resolved_anchors,
+        baked_dm_lighting: baked.baked_dm_lighting,
     });
     Ok((out, route_side_widths_cm))
 }
@@ -1681,7 +1957,11 @@ fn finalize_stage_content_output(f: StageContentFinalizeInput<'_>) -> StageConte
         },
         physics_actors: f.prop_out.physics_actors,
         physics_support_actor: f.prop_out.physics_support_actor,
-        decal_actors: f.prop_out.decal_actors,
+        decal_actors: {
+            let mut decals = f.prop_out.decal_actors;
+            decals.extend(f.tm.terrain_pass.gravel_seam_decals);
+            decals
+        },
         props_cooked: f.prop_out.unique_prop_meshes + f.prop_out.unique_cloth_meshes,
         terrain_albedo_tiles_baked: f.tm.terrain_pass.albedo_tiles_baked,
         baked_collision_meshes: f.baked_collision_meshes,
@@ -1689,6 +1969,7 @@ fn finalize_stage_content_output(f: StageContentFinalizeInput<'_>) -> StageConte
         simple_colliders: f.simple_colliders,
         hism_groups_built: f.foliage_out.hism_groups_built,
         native_flora_meshes: f.foliage_out.native_flora_meshes,
+        birch_white_bark_mat: f.foliage_out.birch_white_bark_mat,
         foliage_plan: f.foliage_out.foliage_plan,
         atmosphere: f.atmosphere,
         crowd_plan: f.crowd_plan,
@@ -2229,10 +2510,21 @@ fn clamp_large_water_mesh_for_route(
     }
 }
 
-/// Returns `true` for dry-stage `DYNAMICPUDDLE_*` planes so they are never emitted as
-/// hard-edged water sheets (e.g. 25 on Kenya, 5 on Mexico).
+/// Returns `true` when `plane_name` identifies a dynamic puddle water plane regardless of
+/// underscore, hyphen, or space separators (e.g. `DYNAMICPUDDLE_SS1_04`, `Dynamic_Puddle_01`).
+pub(crate) fn is_dynamic_puddle_water_plane_name(plane_name: &str) -> bool {
+    let normalized: String = plane_name
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' '))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    normalized.contains("DYNAMICPUDDLE")
+}
+
+/// Returns `true` for dry-stage dynamic puddle planes so they are never emitted as
+/// hard-edged water sheets (e.g. Kenya, Mexico, Turkey).
 pub(crate) fn should_skip_water_plane_mesh(plane_name: &str, is_wet: bool) -> bool {
-    !is_wet && plane_name.to_ascii_uppercase().contains("DYNAMICPUDDLE")
+    !is_wet && is_dynamic_puddle_water_plane_name(plane_name)
 }
 
 fn build_water_plane_static_mesh(
@@ -2732,15 +3024,16 @@ fn cook_prm_and_props_pass(
     default_matte_orm: Option<&(String, String)>,
     default_foliage_normal_roughness: Option<&(String, String)>,
     tm: &TerrainAndMaterialsPass,
+    progress: PhaseCounter<'_>,
 ) -> Result<(Vec<PlacedActorEntry>, usize, PropCookOutput)> {
     let (cooked_prm_actors, prm_mats_cloned) = cook_prm_meshes_direct_or_legacy(
         input,
         donors,
         tex_lookup,
-        default_matte_orm,
         default_foliage_normal_roughness,
         &tm.terrain_pass,
         (&tm.road_mat_pkg, &tm.road_mat_obj),
+        progress,
     )?;
     let prop_out = cook_stage_props_if_ir(
         input,
@@ -2749,6 +3042,7 @@ fn cook_prm_and_props_pass(
         default_matte_orm,
         default_foliage_normal_roughness,
         tm,
+        progress,
     )?;
     Ok((cooked_prm_actors, prm_mats_cloned, prop_out))
 }
@@ -2760,6 +3054,7 @@ fn cook_stage_props_if_ir(
     default_matte_orm: Option<&(String, String)>,
     default_foliage_normal_roughness: Option<&(String, String)>,
     tm: &TerrainAndMaterialsPass,
+    progress: PhaseCounter<'_>,
 ) -> Result<PropCookOutput> {
     let Some(ir) = input.stage_ir else {
         return Ok(PropCookOutput::default());
@@ -2792,6 +3087,7 @@ fn cook_stage_props_if_ir(
             .dominant_road_mean_linear_rgb
             .or(tm.terrain_mean_linear_rgb),
         tarmac_section1_tris: &tm.terrain_pass.tarmac_section1_road_tris,
+        progress: Some(progress),
     })?;
     eprintln!(
         "[rust-exporter] visual props, physics, decals & cloth fences for {}: {} prop meshes ({} static actors, {} BC_PhysicsActor breakables, {} Chaos support slabs, {} clearance-filtered), {} DecalActors, {} cloth fences ({} actors), {} MICs",
@@ -2813,10 +3109,10 @@ fn cook_prm_meshes_direct_or_legacy(
     input: &ContentPassInput<'_>,
     donors: &DonorClonerPool,
     tex_lookup: &CookedTextureLookup,
-    _default_matte_orm: Option<&(String, String)>,
     default_foliage_normal_roughness: Option<&(String, String)>,
     terrain_pass: &TerrainDirectPassResult,
     road_mat: (&str, &str),
+    progress: PhaseCounter<'_>,
 ) -> Result<(Vec<PlacedActorEntry>, usize)> {
     let (road_mat_pkg, road_mat_obj) = road_mat;
     let surface_textures = &terrain_pass.surface_textures;
@@ -2847,6 +3143,8 @@ fn cook_prm_meshes_direct_or_legacy(
             terrain_sampler,
             fallback_mat_pkg: road_mat_pkg,
             fallback_mat_obj: road_mat_obj,
+            is_wet: is_wet_stage(input.stage_cfg),
+            progress: Some(progress),
         })
     } else {
         let actors = input.pool.install(|| {
@@ -2867,6 +3165,7 @@ fn cook_prm_meshes_direct_or_legacy(
 fn cook_textures_direct_or_legacy(
     input: &ContentPassInput<'_>,
     terrain_mean_linear_rgb: Option<[f32; 3]>,
+    progress: &ProgressReporter<'_>,
 ) -> Result<Vec<CookedTextureInfo>> {
     if let Some(ir) = input.stage_ir
         && !ir.textures_by_role.is_empty()
@@ -2883,6 +3182,7 @@ fn cook_textures_direct_or_legacy(
             decals_enabled: input.stage_cfg.decals.unwrap_or(true),
             road_albedo: input.stage_cfg.road_albedo.unwrap_or(1.0) as f32,
             terrain_mean_linear_rgb,
+            progress: Some(progress),
         })?;
         if !direct.is_empty() {
             return Ok(direct);
@@ -2918,6 +3218,7 @@ struct TerrainDirectPassResult {
     albedo_tiles_baked: usize,
     tile_materials_cloned: usize,
     road_tiles: usize,
+    gravel_seam_decals: Vec<ue_asset::umap::DecalActorSpec>,
 }
 
 impl TerrainDirectPassResult {
@@ -2944,6 +3245,7 @@ impl TerrainDirectPassResult {
             albedo_tiles_baked: 0,
             tile_materials_cloned: 0,
             road_tiles: 0,
+            gravel_seam_decals: Vec::new(),
         }
     }
 }
@@ -2977,6 +3279,7 @@ fn cook_terrain_direct_or_legacy(
     terrain_mat_pkg: &str,
     terrain_mat_obj: &str,
     pre_extracted_terrain: Option<ExtractedTerrain>,
+    progress: &ProgressReporter<'_>,
 ) -> Result<TerrainDirectPassResult> {
     if let Some(mut et) = pre_extracted_terrain {
         let prm_assets = input
@@ -3023,6 +3326,7 @@ fn cook_terrain_direct_or_legacy(
             tyre_marks: input.stage_cfg.tyre_marks != Some(false),
             fallback_mat_pkg: terrain_mat_pkg,
             fallback_mat_obj: terrain_mat_obj,
+            progress: Some(progress),
         })?;
         // Sync `ExtractedTerrain.positions` to the exact road-conformed vertex elevations used by
         // visual tiles (`0.0 cm` flush), and build a separate collision-only height array for
@@ -3056,6 +3360,7 @@ fn cook_terrain_direct_or_legacy(
             albedo_tiles_baked: cooked.albedo_tiles_baked,
             tile_materials_cloned: cooked.tile_materials_cloned,
             road_tiles: cooked.road_tiles,
+            gravel_seam_decals: cooked.gravel_seam_decals,
         });
     }
 
@@ -3114,14 +3419,16 @@ fn run_foliage_pass_with_timing(
         road_albedo: input.stage_cfg.road_albedo.unwrap_or(1.0) as f32,
         fallback_mat: deps.fallback_mat,
     };
-    let out = cook_foliage_and_hism_pass(
-        input,
-        deps.terrain_pass,
-        deps.water_planes,
-        deps.prop_obstacles,
-        deps.route_side_widths_cm,
-        &mut native_flora_input,
-    )?;
+    let out = input.pool.install(|| {
+        cook_foliage_and_hism_pass(
+            input,
+            deps.terrain_pass,
+            deps.water_planes,
+            deps.prop_obstacles,
+            deps.route_side_widths_cm,
+            &mut native_flora_input,
+        )
+    })?;
     timings.hism_ms = t.elapsed().as_secs_f64() * 1000.0;
     Ok(out)
 }
@@ -3441,6 +3748,7 @@ fn filter_foliage_by_crown_clearance(
 struct FoliagePassResult {
     hism_groups_built: Vec<CookedHismGroup>,
     native_flora_meshes: HashMap<String, CookedNativeFloraMesh>,
+    birch_white_bark_mat: Option<(String, String)>,
     foliage_plan: StageFoliagePlan,
     tree_trunk_capsules: Vec<TreeTrunkCapsuleBatch>,
     groundcover_rock_colliders: Vec<GroundcoverRockColliderBatch>,
@@ -3722,6 +4030,39 @@ fn cull_and_cap_stage_foliage(
     }
 }
 
+fn cook_birch_white_bark_override(
+    input: &ContentPassInput<'_>,
+    donors: &DonorClonerPool,
+    foliage_region: FoliageRegion,
+    hism_groups_built: &[CookedHismGroup],
+) -> Result<(Option<(String, String)>, usize)> {
+    let has_silver_birch = hism_groups_built.iter().any(|g| {
+        let (_, mesh_obj) = regional_tree_mesh(
+            foliage_region,
+            &g.species,
+            g.mesh_index.unsigned_abs() as usize,
+        );
+        crate::pipeline_07::is_silver_birch_mesh(mesh_obj)
+    });
+    if !(has_silver_birch && donors.has_birch_bark()) {
+        return Ok((None, 0));
+    }
+    let mat_obj = format!("MI_{}BirchWhiteBark", input.stage_cfg.name);
+    let mat_pkg = format!("{}/Materials/Foliage/{mat_obj}", input.env_ue_base);
+    let mat_dir = input.env_dir.join("Materials").join("Foliage");
+    fs::create_dir_all(&mat_dir)?;
+    let wrote = donors.clone_birch_white_bark_and_write(
+        &mat_pkg,
+        &mat_obj,
+        &mat_dir.join(format!("{mat_obj}.uasset")),
+    )?;
+    Ok(if wrote {
+        (Some((mat_pkg, mat_obj)), 1)
+    } else {
+        (None, 0)
+    })
+}
+
 fn cook_foliage_and_hism_pass(
     input: &ContentPassInput<'_>,
     terrain_pass: &TerrainDirectPassResult,
@@ -3747,6 +4088,8 @@ fn cook_foliage_and_hism_pass(
     let cfg = HismClusterBuildInput {
         wrcg_stage_dir: input.wrcg_stage_dir,
         stage_ir: input.stage_ir,
+        wrcg_fs: input.wrcg_fs,
+        water_planes,
         extracted_terrain: terrain_pass.extracted_terrain.as_ref(),
         h2_grid: terrain_pass.h2_grid.as_ref(),
         surface_sampler: terrain_pass.surface_sampler.as_ref(),
@@ -3797,15 +4140,22 @@ fn cook_foliage_and_hism_pass(
         )
     });
     hism_groups_built.extend(grass_groups);
+    let (birch_white_bark_mat, extra_mats_cloned) = cook_birch_white_bark_override(
+        input,
+        native_flora_input.donors,
+        foliage_region,
+        &hism_groups_built,
+    )?;
     Ok(FoliagePassResult {
         hism_groups_built,
         native_flora_meshes: native_out.meshes,
+        birch_white_bark_mat,
         foliage_plan,
         tree_trunk_capsules,
         groundcover_rock_colliders,
         textures_cooked: native_out.textures_cooked,
         orm_textures_cooked: native_out.orm_textures_cooked,
-        materials_cloned: native_out.materials_cloned,
+        materials_cloned: native_out.materials_cloned + extra_mats_cloned,
     })
 }
 
@@ -4122,6 +4472,19 @@ fn ensure_stock_countries_rows(
     Ok(dt.rows.into_iter().map(|r| r.row_name).collect())
 }
 
+const STOCK_MENU_BASELINE_FILTERS: &[&str] = &[
+    "Data/Database/Main/Common/DT_Levels.uasset",
+    "Data/Database/Main/Common/DT_Countries.uasset",
+    "Data/Database/Main/AI/DT_AITrackVariantsCarsData.uasset",
+    "Data/UI/Datatable/DT_LoadingScreen.uasset",
+    "Data/Database/Main/TrackSelection/DT_Tracks.uasset",
+    "Data/Database/Main/TrackSelection/DT_TracksVariants.uasset",
+    "Data/Database/Main/TrackSelection/DT_TracksLocations.uasset",
+    "Data/Database/Main/TrackSelection/DT_TracksLocationsLogos.uasset",
+    "Data/Database/Main/TrackSelection/DT_TracksLocationsBackgrounds.uasset",
+    "Data/Database/Main/TrackSelection/DT_TracksTextures.uasset",
+];
+
 fn ensure_stock_menu_baseline(
     root: &Path,
     installs: &InstallsConfig,
@@ -4139,6 +4502,7 @@ fn ensure_stock_menu_baseline(
         .join("stock-menu-baseline");
     let content_data = cache_root.join("acr").join("Content").join("Data");
     let menu_dir = content_data.join(MENU_MAIN_REL_DATA_PATH);
+    let countries_path = menu_dir.join("Common").join("DT_Countries.uasset");
     let retoc = root.join("bin").join("retoc").join("retoc.exe");
     let stock_paks = installs.acr_stock_paks();
     let has_all_tables = menu_dir.is_dir()
@@ -4147,7 +4511,8 @@ fn ensure_stock_menu_baseline(
                 .iter()
                 .all(|stem| t.keys().any(|k| table_stem(k) == *stem))
         })
-        && content_data.join(LOADING_SCREEN_REL_DATA_PATH).is_file();
+        && content_data.join(LOADING_SCREEN_REL_DATA_PATH).is_file()
+        && countries_path.is_file();
     if !has_all_tables {
         if !retoc.is_file() || !stock_paks.join("pakchunk1-Windows.utoc").is_file() {
             bail!(
@@ -4156,29 +4521,29 @@ fn ensure_stock_menu_baseline(
             );
         }
         fs::create_dir_all(&cache_root)?;
-        for filter in [
-            "DT_LoadingScreen",
-            "DT_AITrackVariantsCarsData",
-            "DT_Tracks",
-            "DT_Levels",
-        ] {
-            let status = Command::new(&retoc)
-                .args([
-                    "to-legacy",
-                    "--version",
-                    "UE5_6",
-                    "--no-shaders",
-                    "--no-script-objects",
-                    "-f",
-                    filter,
-                ])
-                .arg(&stock_paks)
-                .arg(&cache_root)
-                .status()
-                .with_context(|| format!("Failed to invoke {} for '{filter}'", retoc.display()))?;
-            if !status.success() {
-                bail!("retoc failed extracting stock menu table filter '{filter}'");
-            }
+        let mut cmd = Command::new(&retoc);
+        cmd.args([
+            "to-legacy",
+            "--version",
+            "UE5_6",
+            "--no-shaders",
+            "--no-script-objects",
+        ]);
+        for filter in STOCK_MENU_BASELINE_FILTERS {
+            cmd.arg("-f").arg(filter);
+        }
+        let status = cmd
+            .arg(&stock_paks)
+            .arg(&cache_root)
+            .status()
+            .with_context(|| {
+                format!(
+                    "Failed to invoke {} for stock menu baseline",
+                    retoc.display()
+                )
+            })?;
+        if !status.success() {
+            bail!("retoc failed extracting stock menu baseline tables");
         }
     }
     let country_rows = ensure_stock_countries_rows(&retoc, &stock_paks, &cache_root, usmap)?;
@@ -4537,15 +4902,36 @@ fn prepare_incoming_menu_dir(input: &VerifyAndPackInput<'_>) -> Result<(PathBuf,
 
 fn verify_and_pack_stage(
     input: &mut VerifyAndPackInput<'_>,
+    progress: &ProgressReporter<'_>,
 ) -> Result<(usize, u32, u32, Option<PathBuf>)> {
     let t = Instant::now();
     let legacy_assets = collect_ue_packages(input.legacy_root)?;
+    let verify_total = legacy_assets.len();
+    let verify_done = AtomicUsize::new(0);
+    progress.begin_phase(
+        ExportPhase::Verify,
+        verify_total,
+        ExportPhase::Verify.label(),
+    );
     input.pool.install(|| -> Result<()> {
-        legacy_assets
-            .par_iter()
-            .try_for_each(|path| verify_package_identity(input.legacy_root, path))
+        legacy_assets.par_iter().try_for_each(|path| {
+            let res = verify_package_identity(input.legacy_root, path);
+            let done = verify_done.fetch_add(1, Ordering::Relaxed) + 1;
+            progress.step(
+                ExportPhase::Verify,
+                done,
+                verify_total,
+                ExportPhase::Verify.label(),
+            );
+            res
+        })
     })?;
     input.timings.verify_ms = t.elapsed().as_secs_f64() * 1000.0;
+    progress.finish_phase(
+        ExportPhase::Verify,
+        verify_total,
+        ExportPhase::Verify.label(),
+    );
 
     let t = Instant::now();
     let (iostore_chunks, iostore_blocks, iostore_utoc_path) = pack_and_verify_iostore(
@@ -4553,10 +4939,15 @@ fn verify_and_pack_stage(
         input.legacy_root,
         input.out_dir,
         &input.opts.slug,
+        input.pool,
+        input.timings,
+        progress,
     )?;
     if input.opts.install
         && let Some(ref utoc) = iostore_utoc_path
     {
+        progress.begin_phase(ExportPhase::Deploy, 1, ExportPhase::Deploy.label());
+        let t_dep = Instant::now();
         let (baseline_menu_dir, incoming_menu_dir, active_row) = match prepare_incoming_menu_dir(
             input,
         ) {
@@ -4568,7 +4959,7 @@ fn verify_and_pack_stage(
                 (None, None, Vec::new())
             }
         };
-        let deploy_report = deploy_stage_and_menu(
+        let deploy_report = deploy_stage_and_menu_with_game_wait_cb(
             &DeployStageSpec {
                 slug: input.opts.slug.clone(),
                 stage_utoc_src: utoc.clone(),
@@ -4584,7 +4975,10 @@ fn verify_and_pack_stage(
                 usmap_path: Some(input.root.join("bin").join("acr_stage.usmap")),
                 wait_for_game_exit: true,
             },
+            &|waiting| progress.set_waiting_for_game(waiting),
         )?;
+        input.timings.deploy_ms = t_dep.elapsed().as_secs_f64() * 1000.0;
+        progress.finish_phase(ExportPhase::Deploy, 1, ExportPhase::Deploy.label());
         eprintln!(
             "[rust-exporter] deployed {} at priority {} -> {}",
             deploy_report.slug,
@@ -4634,6 +5028,8 @@ fn prepare_export_env(root: &Path, opts: &ExportOptions) -> Result<ExportEnv> {
         usmap_path.display(),
         budget.general_workers
     );
+
+    crate::donors::ensure_acr_donors_extracted(root, &installs)?;
 
     let legacy_dir = root.join("work").join("wrcg").join(&opts.slug);
     let wrcg_stage_dir = legacy_dir.is_dir().then_some(legacy_dir);
@@ -6231,22 +6627,37 @@ fn build_collision_terrain_for_baked(
     Some(col_et)
 }
 
-fn build_and_write_baked_data(
-    input: BakedDataPassInput<'_>,
-) -> Result<(usize, usize, usize, Option<ResolvedStageAnchors>)> {
-    let region = stage_acr_region(input.stage_cfg);
-    // Keep BakedData MeshColliderData.Colors at stock ACR 0.7 constant `[0, 0, 0, 1]`
-    // (66,624 / 66,624 official meshes across WalesS4, AlsaceS2, SwedenS1, SwedenS3, MainMenuWales),
-    // saving 62–111 MiB per stage.
-    let mut builder = BakedCollisionBuilder::with_region(region);
-    // Explicit staging pad matching `PersistentLevel.SM_LimboPlane`; bypasses corridor and prop-Z filters.
-    add_limbo_plane_collision(&mut builder, input.limbo_plane_z_m)?;
-    add_foliage_simple_colliders(
-        &mut builder,
-        input.tree_trunk_capsules,
-        input.groundcover_rock_colliders,
-    )?;
+fn add_foliage_colliders_with_road_slab(
+    builder: &mut BakedCollisionBuilder,
+    tree_trunk_capsules: &[TreeTrunkCapsuleBatch],
+    groundcover_rock_colliders: &[GroundcoverRockColliderBatch],
+    road_slab: Option<&crate::pipeline_pkg::DrivableRoadSlabGrid>,
+    shift_m: [f32; 3],
+    stage_name: &str,
+) -> Result<()> {
+    let filtered_trunks_owned;
+    let capsules = if let Some(slab) = road_slab {
+        let (kept, dropped) =
+            filter_tree_trunk_batches_off_road(tree_trunk_capsules, slab, shift_m);
+        if dropped > 0 {
+            eprintln!(
+                "[rust-exporter] tree trunk road-slab guard ({stage_name}): dropped {dropped} on-road capsules"
+            );
+        }
+        filtered_trunks_owned = kept;
+        filtered_trunks_owned.as_slice()
+    } else {
+        tree_trunk_capsules
+    };
+    add_foliage_simple_colliders(builder, capsules, groundcover_rock_colliders)
+}
 
+fn collect_baked_terrain_collision(
+    builder: &mut BakedCollisionBuilder,
+    input: &mut BakedDataPassInput<'_>,
+    road_slab_opt: Option<&crate::pipeline_pkg::DrivableRoadSlabGrid>,
+    region: AcrRegion,
+) -> Result<()> {
     if let Some(et) = input.extracted_terrain {
         let terrain_layers = input
             .stage_ir
@@ -6259,55 +6670,96 @@ fn build_and_write_baked_data(
         // `BakedData` while keeping visual `ExtractedTerrain.positions` flush with road Z.
         let collision_et = build_collision_terrain_for_baked(
             et,
-            input.collision_terrain_positions,
+            input.collision_terrain_positions.take(),
             input.shoulder_conformer,
             &input.stage_cfg.name,
         );
         let et_for_collision = collision_et.as_ref().unwrap_or(et);
         collect_extracted_terrain_collision_with_layers(
-            &mut builder,
+            builder,
             et_for_collision,
             terrain_layers,
-            corridor.as_ref(),
-            &input.stage_cfg.name,
-            input.shift_m,
-            region,
+            &crate::pipeline_pkg::TerrainCollisionOpts {
+                corridor: corridor.as_ref(),
+                road_slab: road_slab_opt,
+                stage_name: &input.stage_cfg.name,
+                shift_m: input.shift_m,
+                region,
+            },
         )?;
     } else if let Some(arrays) = input.terrain_arrays {
         collect_terrain_collision_meshes(
-            &mut builder,
+            builder,
             arrays,
             &input.stage_cfg.name,
             input.shift_m,
             region,
         )?;
     }
-    if let Some(ir) = input.stage_ir {
-        add_ir_collision_to_baked_builder(
+    Ok(())
+}
+
+fn build_and_write_baked_data(
+    mut input: BakedDataPassInput<'_>,
+) -> Result<(usize, usize, usize, Option<ResolvedStageAnchors>)> {
+    let region = stage_acr_region(input.stage_cfg);
+    // Keep BakedData MeshColliderData.Colors at stock ACR 0.7 constant `[0, 0, 0, 1]`
+    // (66,624 / 66,624 official meshes across WalesS4, AlsaceS2, SwedenS1, SwedenS3, MainMenuWales),
+    // saving 62–111 MiB per stage.
+    let mut builder = BakedCollisionBuilder::with_region(region);
+    // Explicit staging pad matching `PersistentLevel.SM_LimboPlane`; bypasses corridor and prop-Z filters.
+    add_limbo_plane_collision(&mut builder, input.limbo_plane_z_m)?;
+
+    let ir_collision_input = input.stage_ir.map(|ir| IrCollisionInput {
+        ir,
+        stage_name: &input.stage_cfg.name,
+        route: input.route,
+        excluded_prop_indices: input.excluded_prop_indices,
+        surface_sampler: input.surface_sampler,
+        shift_m: input.shift_m,
+        region,
+    });
+    let road_slab = if let Some(ref ir_input) = ir_collision_input {
+        Some(add_ir_prm_collision_and_build_road_slab(
             &mut builder,
-            &IrCollisionInput {
-                ir,
-                stage_name: &input.stage_cfg.name,
-                route: input.route,
-                excluded_prop_indices: input.excluded_prop_indices,
-                surface_sampler: input.surface_sampler,
-                shift_m: input.shift_m,
-                region,
-            },
-        )?;
-    } else if let Some(dir) = input.wrcg_stage_dir {
+            ir_input,
+        )?)
+    } else {
+        None
+    };
+    let road_slab_opt = road_slab.as_ref().filter(|g| !g.is_empty());
+
+    add_foliage_colliders_with_road_slab(
+        &mut builder,
+        input.tree_trunk_capsules,
+        input.groundcover_rock_colliders,
+        road_slab_opt,
+        input.shift_m,
+        &input.stage_cfg.name,
+    )?;
+
+    let stage_name = input.stage_cfg.name.clone();
+    let route = input.route;
+    let shift_m = input.shift_m;
+    let env_ue_base = input.env_ue_base;
+    let env_dir = input.env_dir;
+    let wrcg_stage_dir = input.wrcg_stage_dir;
+    collect_baked_terrain_collision(&mut builder, &mut input, road_slab_opt, region)?;
+    if let Some(ref ir_input) = ir_collision_input {
+        add_ir_prop_colliders_with_road_slab(&mut builder, ir_input, road_slab_opt)?;
+    } else if let Some(dir) = wrcg_stage_dir {
         collect_prm_collision_meshes(
             &mut builder,
             &dir.join("collision_all_prm.npz"),
-            &input.stage_cfg.name,
-            input.shift_m,
+            &stage_name,
+            shift_m,
             region,
         )?;
         collect_extra_collision_meshes(
             &mut builder,
             &dir.join("collision_extra.npz"),
-            &input.stage_cfg.name,
-            input.shift_m,
+            &stage_name,
+            shift_m,
             region,
         )?;
     }
@@ -6320,15 +6772,13 @@ fn build_and_write_baked_data(
     let mesh_count = baked.meshes.len();
     let tri_count = baked.total_triangles();
     let simple_count = baked.simple_colliders.len();
-    let resolved_anchors =
-        resolve_and_log_stage_anchors(&baked, input.route, input.shift_m, &input.stage_cfg.name);
+    let resolved_anchors = resolve_and_log_stage_anchors(&baked, route, shift_m, &stage_name);
 
     if mesh_count > 0 || simple_count > 0 {
-        let obj_name = format!("DA_{}BakedData", input.stage_cfg.name);
-        let pkg_path = format!("{}/DataAssets/{obj_name}", input.env_ue_base);
-        let level_pkg = format!("/Game/Levels/{}", input.stage_cfg.name);
-        let uasset_path = input
-            .env_dir
+        let obj_name = format!("DA_{stage_name}BakedData");
+        let pkg_path = format!("{env_ue_base}/DataAssets/{obj_name}");
+        let level_pkg = format!("/Game/Levels/{stage_name}");
+        let uasset_path = env_dir
             .join("DataAssets")
             .join(format!("{obj_name}.uasset"));
         baked.write_package(
@@ -6452,6 +6902,7 @@ struct DenseGrassInput<'a> {
     shift_m: [f32; 3],
     surface_sampler: Option<&'a TerrainSurfaceSampler>,
     prop_obstacles: &'a [PropObstacleObb],
+    rock_obstacles: &'a [PropObstacleObb],
     foliage_region: FoliageRegion,
     road_clearance: Option<&'a RoadClearanceField>,
     is_gravel: bool,
@@ -6668,6 +7119,7 @@ fn append_banner_sign_grass_obstacles(
             min_z_m: f64::from(wc.z) - hz,
             max_z_m: f64::from(wc.z) + hz,
             is_building: false,
+            is_vehicle: false,
         });
     }
     out
@@ -6694,6 +7146,7 @@ fn generate_dense_splat_grass_and_extras(
         has_road_collision: prepared.has_road_collision,
         road_clearance: input.road_clearance,
         prop_obstacles: input.prop_obstacles,
+        rock_obstacles: input.rock_obstacles,
         surface_sampler: input.surface_sampler,
         shift_m: input.shift_m,
         budget: SPLAT_GRASS_BUDGET,
@@ -6811,6 +7264,8 @@ fn build_grass_container_hisms(
 struct HismClusterBuildInput<'a> {
     wrcg_stage_dir: Option<&'a Path>,
     stage_ir: Option<&'a StageSourceIr>,
+    wrcg_fs: &'a WrcgFs,
+    water_planes: &'a [wrcg_formats::plm::PlmWaterPlane],
     extracted_terrain: Option<&'a ExtractedTerrain>,
     h2_grid: Option<&'a (Vec<f32>, usize, usize)>,
     surface_sampler: Option<&'a TerrainSurfaceSampler>,
@@ -6835,6 +7290,9 @@ fn add_dense_grass_and_far_forest(
             .map_or(&[][..], |ir| ir.terrain_layers.as_slice());
         let foliage_obstacles =
             append_banner_sign_grass_obstacles(cfg.stage_ir, cfg.prop_obstacles);
+        let fence_rock_obstacles = cfg.stage_ir.map_or_else(Vec::new, |ir| {
+            build_cloth_fence_rock_obstacles(&ir.cloth_fences)
+        });
         let mut extras = Vec::new();
         let (generated, extra_count) = generate_dense_splat_grass_and_extras(
             &DenseGrassInput {
@@ -6845,6 +7303,7 @@ fn add_dense_grass_and_far_forest(
                 shift_m: cfg.shift_m,
                 surface_sampler: cfg.surface_sampler,
                 prop_obstacles: &foliage_obstacles,
+                rock_obstacles: &fence_rock_obstacles,
                 foliage_region: cfg.foliage_region,
                 road_clearance,
                 is_gravel: cfg.is_gravel,
@@ -6890,6 +7349,14 @@ fn add_dense_grass_and_far_forest(
     let Some(et) = cfg.extracted_terrain else {
         return;
     };
+    append_far_forest_groups(cfg, et, grouped);
+}
+
+fn append_far_forest_groups(
+    cfg: &HismClusterBuildInput<'_>,
+    et: &ExtractedTerrain,
+    grouped: &mut BTreeMap<(String, i32), Vec<[f64; 16]>>,
+) {
     let terrain_layers = cfg
         .stage_ir
         .map_or(&[][..], |ir| ir.terrain_layers.as_slice());
@@ -6911,6 +7378,7 @@ fn add_dense_grass_and_far_forest(
             "[rust-exporter] far-forest impostors: {far_count} distant trees (4 m cells, 150-350 m ramp)"
         );
     }
+    append_far_backdrop_mesh_trees(cfg, et, &mut far_trees);
     for inst in &mut far_trees {
         if !crate::foliage_07::is_native_flora_species(&inst.species) {
             let (_, mesh_obj) = regional_tree_mesh(
@@ -6924,6 +7392,78 @@ fn add_dense_grass_and_far_forest(
             .entry((inst.species.clone(), inst.mesh_index))
             .or_default()
             .push(foliage_instance_matrix(inst));
+    }
+}
+
+fn append_far_backdrop_mesh_trees(
+    cfg: &HismClusterBuildInput<'_>,
+    et: &ExtractedTerrain,
+    far_trees: &mut Vec<FoliageInstance>,
+) {
+    if !crate::foliage_07::region_allows_far_backdrop_forest(cfg.foliage_region) {
+        return;
+    }
+    let Some(ir) = cfg.stage_ir else {
+        return;
+    };
+    let pkgs = cfg.wrcg_fs.open_pkg_collection().ok();
+    let mut backdrop_tris: Vec<[[f32; 3]; 3]> = Vec::new();
+    for inst in &ir.prop_instances {
+        let up = inst.psi_path.to_ascii_uppercase();
+        if !(up.contains("FAR_MESH") || up.contains("FAR_MOUNTAIN")) {
+            continue;
+        }
+        let Some(asset) = ir.prop_catalog.get(&inst.psi_path) else {
+            continue;
+        };
+        let Ok(sections) = wrcg_formats::stage_extract::load_prop_lod0_render_sections(
+            cfg.wrcg_fs,
+            pkgs.as_ref(),
+            asset,
+        ) else {
+            continue;
+        };
+        for sec in sections {
+            let npos = sec.positions.len();
+            for tri in sec.indices.as_chunks::<3>().0 {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 < npos && i1 < npos && i2 < npos {
+                    backdrop_tris.push([
+                        inst.world_transform
+                            .transform_point3(Vec3::from_array(sec.positions[i0]))
+                            .to_array(),
+                        inst.world_transform
+                            .transform_point3(Vec3::from_array(sec.positions[i1]))
+                            .to_array(),
+                        inst.world_transform
+                            .transform_point3(Vec3::from_array(sec.positions[i2]))
+                            .to_array(),
+                    ]);
+                }
+            }
+        }
+    }
+    if backdrop_tris.is_empty() {
+        return;
+    }
+    let water_z_m = cfg
+        .water_planes
+        .iter()
+        .map(|w| w.world_transform.w_axis.z)
+        .fold(None::<f32>, |acc, z| Some(acc.map_or(z, |m| m.max(z))));
+    let backdrop_count = generate_far_backdrop_mesh_forest_instances(
+        &backdrop_tris,
+        et,
+        cfg.route,
+        cfg.shift_m,
+        cfg.foliage_region,
+        water_z_m,
+        far_trees,
+    );
+    if backdrop_count > 0 {
+        eprintln!(
+            "[rust-exporter] far-backdrop cone forest: {backdrop_count} grounded trees on *_FAR_MESH"
+        );
     }
 }
 
@@ -7012,7 +7552,9 @@ fn collect_stage_foliage_groups(cfg: &HismClusterBuildInput<'_>) -> Result<Colle
     let veg_json = cfg
         .wrcg_stage_dir
         .map(|d| d.join("vegetation").join("instances.json"));
-    if let Some(path) = veg_json.as_deref()
+    if cfg.extracted_terrain.is_none()
+        && cfg.stage_ir.is_none()
+        && let Some(path) = veg_json.as_deref()
         && path.is_file()
     {
         load_veg_instances_json(
@@ -7154,6 +7696,9 @@ fn pack_and_verify_iostore(
     legacy_root: &Path,
     out_dir: &Path,
     slug: &str,
+    pool: &rayon::ThreadPool,
+    timings: &mut StageTimings,
+    progress: &ProgressReporter<'_>,
 ) -> Result<(u32, u32, Option<PathBuf>)> {
     let retoc = root.join("bin").join("retoc").join("retoc.exe");
     if !retoc.is_file() {
@@ -7173,12 +7718,15 @@ fn pack_and_verify_iostore(
         let _ = fs::remove_file(final_utoc.with_extension(ext));
     }
 
+    progress.begin_phase(ExportPhase::PackRetoc, 1, ExportPhase::PackRetoc.label());
+    let t_retoc = Instant::now();
     let output = Command::new(&retoc)
         .args(["to-zen", "--version", "UE5_6"])
         .arg(legacy_root)
         .arg(&raw_utoc)
         .output()
         .with_context(|| format!("Failed to invoke {}", retoc.display()))?;
+    timings.pack_retoc_ms = t_retoc.elapsed().as_secs_f64() * 1000.0;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -7188,9 +7736,40 @@ fn pack_and_verify_iostore(
             output.status.code()
         );
     }
+    progress.finish_phase(ExportPhase::PackRetoc, 1, ExportPhase::PackRetoc.label());
 
     // Pure-Rust lossless Zlib compression (preserves uncompressed bootstrap blocks for UE 5.6!)
-    compress_container(&raw_utoc, &final_utoc, 6)?;
+    progress.begin_phase(
+        ExportPhase::CompressIoStore,
+        1,
+        ExportPhase::CompressIoStore.label(),
+    );
+    let t_comp = Instant::now();
+    pool.install(|| {
+        compress_container_with_progress(
+            &raw_utoc,
+            &final_utoc,
+            CompressOptions {
+                level: 6,
+                verify: VerifyMode::FullReadback,
+                compute_output_sha256: false,
+            },
+            &|done, total| {
+                progress.step(
+                    ExportPhase::CompressIoStore,
+                    done,
+                    total,
+                    ExportPhase::CompressIoStore.label(),
+                );
+            },
+        )
+    })?;
+    timings.compress_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+    progress.finish_phase(
+        ExportPhase::CompressIoStore,
+        1,
+        ExportPhase::CompressIoStore.label(),
+    );
 
     // Copy companion .pak alongside final .utoc if retoc produced one
     let raw_pak = raw_utoc.with_extension("pak");
@@ -7224,6 +7803,13 @@ fn pack_and_verify_iostore(
 }
 
 fn find_donor_umap(root: &Path) -> Option<PathBuf> {
+    let donor_levels = crate::donors::donors_content_root(root).join("Levels");
+    for name in ["WalesS4HafrenSouth.umap", "LimboLevel.umap"] {
+        let cand = donor_levels.join(name);
+        if cand.is_file() && cand.with_extension("uexp").is_file() {
+            return Some(cand);
+        }
+    }
     let nc = root.join("work").join("acr").join("native-compat");
     if let Ok(entries) = fs::read_dir(&nc) {
         let dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
@@ -7400,6 +7986,9 @@ fn prune_unreferenced_stage_assets(
         && !cooked.cooked_prm_actors.is_empty()
     {
         ref_mats.insert(cooked.road_mat_pkg.to_ascii_uppercase());
+    }
+    if let Some((mat_pkg, _)) = &cooked.birch_white_bark_mat {
+        ref_mats.insert(mat_pkg.to_ascii_uppercase());
     }
 
     let mat_prefix_a = format!("{env_ue_base}/Materials/").to_ascii_uppercase();
@@ -8694,6 +9283,7 @@ mod tests {
             simple_colliders: 0,
             hism_groups_built: Vec::new(),
             native_flora_meshes: HashMap::new(),
+            birch_white_bark_mat: None,
             foliage_plan: StageFoliagePlan::default(),
             atmosphere: build_stage_atmosphere_plan("TEST", false, &[], [0.0; 3], &[]),
             crowd_plan: plan_stage_crowds_with_fences(
@@ -8721,6 +9311,83 @@ mod tests {
         assert!(tex_dir.join("T_LiveDecal.uasset").is_file());
         assert!(!tex_dir.join("T_Dead.uasset").is_file());
         assert!(!tex_dir.join("T_Dead.uexp").is_file());
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+    }
+
+    #[test]
+    fn prune_unreferenced_stage_assets_retains_birch_white_bark_mic() {
+        let tmp = std::env::temp_dir().join("acr_builder_prune_birch_white_bark_test");
+        let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
+        let env_ue_base = "/Game/Environments/WrcgFiArvaja";
+        let mats_dir = tmp.join("Materials").join("Foliage");
+        fs::create_dir_all(&mats_dir).unwrap();
+
+        let birch_obj = "MI_WrcgFiArvajaBirchWhiteBark";
+        let birch_pkg = format!("{env_ue_base}/Materials/Foliage/{birch_obj}");
+        let double_prefix_obj = "MI_WrcgWrcgFiArvajaBirchWhiteBark";
+        let double_prefix_pkg = format!("{env_ue_base}/Materials/Foliage/{double_prefix_obj}");
+        write_stub_uasset_pkg(
+            &mats_dir.join(format!("{birch_obj}.uasset")),
+            &birch_pkg,
+            &[],
+        );
+        write_stub_uasset_pkg(
+            &mats_dir.join(format!("{double_prefix_obj}.uasset")),
+            &double_prefix_pkg,
+            &[],
+        );
+
+        let cooked = StageContentCookOutput {
+            textures_cooked: 0,
+            pbr_orm_textures: 0,
+            materials_cloned: 2,
+            terrain_mat_pkg: String::new(),
+            terrain_mat_obj: String::new(),
+            road_mat_pkg: String::new(),
+            road_mat_obj: String::new(),
+            road_tile_resolution: 4096,
+            road_tiles: 0,
+            baked_tiles: Vec::new(),
+            terrain_actors: Vec::new(),
+            cooked_prm_actors: Vec::new(),
+            has_per_section_prm_mats: false,
+            prop_actors: Vec::new(),
+            physics_actors: Vec::new(),
+            physics_support_actor: None,
+            decal_actors: Vec::new(),
+            props_cooked: 0,
+            terrain_albedo_tiles_baked: 1,
+            baked_collision_meshes: 0,
+            baked_collision_triangles: 0,
+            simple_colliders: 0,
+            hism_groups_built: Vec::new(),
+            native_flora_meshes: HashMap::new(),
+            birch_white_bark_mat: Some((birch_pkg, birch_obj.to_string())),
+            foliage_plan: StageFoliagePlan::default(),
+            atmosphere: build_stage_atmosphere_plan("TEST", false, &[], [0.0; 3], &[]),
+            crowd_plan: plan_stage_crowds_with_fences(
+                &[],
+                [0.0; 3],
+                None,
+                CrowdRegion::from_stage_hint("TEST", false),
+                &[],
+            ),
+            baked_svt: None,
+            baked_dm_lighting: None,
+            surface_sampler: None,
+            replay_cameras: Vec::new(),
+            resolved_anchors: None,
+            rvt_volumes: 0,
+        };
+
+        let (pruned_mats, _) = prune_unreferenced_stage_assets(&tmp, env_ue_base, &cooked).unwrap();
+        assert_eq!(pruned_mats, 1);
+        assert!(mats_dir.join(format!("{birch_obj}.uasset")).is_file());
+        assert!(
+            !mats_dir
+                .join(format!("{double_prefix_obj}.uasset"))
+                .is_file()
+        );
         let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
     }
 
@@ -8801,6 +9468,7 @@ mod tests {
             simple_colliders: 0,
             hism_groups_built: Vec::new(),
             native_flora_meshes: HashMap::new(),
+            birch_white_bark_mat: None,
             foliage_plan: StageFoliagePlan::default(),
             atmosphere: build_stage_atmosphere_plan("TEST", false, &[], [0.0; 3], &[]),
             crowd_plan: plan_stage_crowds_with_fences(
@@ -9767,6 +10435,7 @@ mod tests {
             simple_colliders: 0,
             hism_groups_built: Vec::new(),
             native_flora_meshes: HashMap::new(),
+            birch_white_bark_mat: None,
             foliage_plan: StageFoliagePlan::default(),
             atmosphere: build_stage_atmosphere_plan("TEST", false, &[], [0.0; 3], &[]),
             crowd_plan: plan_stage_crowds_with_fences(
@@ -9893,6 +10562,7 @@ mod tests {
             simple_colliders: 0,
             hism_groups_built: Vec::new(),
             native_flora_meshes,
+            birch_white_bark_mat: None,
             foliage_plan: StageFoliagePlan::default(),
             atmosphere: build_stage_atmosphere_plan("TEST", false, &[], [0.0; 3], &[]),
             crowd_plan: plan_stage_crowds_with_fences(
@@ -10299,9 +10969,16 @@ mod tests {
 
     #[test]
     fn dry_stage_skips_dynamic_puddle_water_planes_but_keeps_rivers_and_oceans() {
+        assert!(is_dynamic_puddle_water_plane_name("DYNAMICPUDDLE_SS1_04"));
+        assert!(is_dynamic_puddle_water_plane_name("Dynamic_Puddle_01"));
+        assert!(is_dynamic_puddle_water_plane_name("dynamic-puddle 08"));
+        assert!(!is_dynamic_puddle_water_plane_name("Ocean_1"));
         assert!(should_skip_water_plane_mesh("DYNAMICPUDDLE_SS1_04", false));
         assert!(should_skip_water_plane_mesh("DynamicPuddle_01", false));
+        assert!(should_skip_water_plane_mesh("Dynamic_Puddle_01", false));
+        assert!(should_skip_water_plane_mesh("Dynamic_Puddle_08", false));
         assert!(!should_skip_water_plane_mesh("DYNAMICPUDDLE_SS1_04", true));
+        assert!(!should_skip_water_plane_mesh("Dynamic_Puddle_01", true));
         assert!(!should_skip_water_plane_mesh("Ocean_1", false));
         assert!(!should_skip_water_plane_mesh(
             "RIVER_SPAWNER_2675531983",
@@ -10781,5 +11458,125 @@ mod tests {
         assert!((b.half_extents_m[1] - (0.05 + SIGN_BANNER_GRASS_PAD_M)).abs() < 1e-6);
         assert!((b.min_z_m - 5.0).abs() < 1e-6);
         assert!((b.max_z_m - 6.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn find_donor_umap_prefers_acr07_donors_over_legacy_fallbacks() {
+        let root = std::env::temp_dir().join(format!(
+            "acr_builder_donor_umap_{}_{}",
+            std::process::id(),
+            stage_core::fs_ops::random_hex(4)
+        ));
+        let write_pair = |p: &Path| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"umap").unwrap();
+            fs::write(p.with_extension("uexp"), b"uexp").unwrap();
+        };
+        let donor_levels = crate::donors::donors_content_root(&root).join("Levels");
+        let wales = donor_levels.join("WalesS4HafrenSouth.umap");
+        let limbo = donor_levels.join("LimboLevel.umap");
+        let nc_wales = root.join(
+            "work/acr/native-compat/old/templates/acr/Content/Levels/WalesS4HafrenSouth.umap",
+        );
+        let legacy_el = root.join("work/acr/legacy_el/acr/Content/Levels/GreeceS3Elatia.umap");
+
+        assert_eq!(find_donor_umap(&root), None);
+        write_pair(&legacy_el);
+        assert_eq!(find_donor_umap(&root), Some(legacy_el));
+
+        write_pair(&nc_wales);
+        assert_eq!(find_donor_umap(&root), Some(nc_wales));
+
+        write_pair(&limbo);
+        assert_eq!(find_donor_umap(&root), Some(limbo.clone()));
+
+        write_pair(&wales);
+        assert_eq!(find_donor_umap(&root), Some(wales.clone()));
+
+        // Missing `.uexp` must disqualify Wales and fall back to Limbo.
+        fs::remove_file(wales.with_extension("uexp")).unwrap();
+        assert_eq!(find_donor_umap(&root), Some(limbo));
+
+        stage_core::remove_dir_retry(&root).unwrap();
+    }
+
+    #[test]
+    fn collect_stage_foliage_groups_skips_legacy_instances_json_in_direct_mode() {
+        let root = std::env::temp_dir().join(format!(
+            "acr_builder_veg_precedence_{}_{}",
+            std::process::id(),
+            stage_core::fs_ops::random_hex(4)
+        ));
+        let veg_dir = root.join("vegetation");
+        fs::create_dir_all(&veg_dir).unwrap();
+        fs::write(
+            veg_dir.join("instances.json"),
+            r#"{"instances":[{"species":"LEGACY_SENTINEL_TREE","mesh":0,"x":0.0,"y":0.0,"z":0.0,"yaw_deg":0.0,"scale":1.0}]}"#,
+        )
+        .unwrap();
+
+        let wrcg_fs = WrcgFs::new(root.clone(), root.clone());
+        let base_cfg = HismClusterBuildInput {
+            wrcg_stage_dir: Some(&root),
+            stage_ir: None,
+            wrcg_fs: &wrcg_fs,
+            water_planes: &[],
+            extracted_terrain: None,
+            h2_grid: None,
+            surface_sampler: None,
+            section1_road_tris: &[],
+            prop_obstacles: &[],
+            route: &[],
+            shift_m: [0.0, 0.0, 0.0],
+            emit_groundcover: false,
+            foliage_region: FoliageRegion::CentralEurope,
+            is_gravel: false,
+        };
+        let legacy = collect_stage_foliage_groups(&base_cfg).unwrap();
+        assert!(
+            legacy
+                .grouped
+                .contains_key(&("LEGACY_SENTINEL_TREE".to_string(), 0)),
+            "legacy-only mode should load vegetation/instances.json"
+        );
+
+        let ir = test_stage_ir_with_props(BTreeMap::new(), Vec::new());
+        let ir_cfg = HismClusterBuildInput {
+            stage_ir: Some(&ir),
+            ..base_cfg
+        };
+        let with_ir = collect_stage_foliage_groups(&ir_cfg).unwrap();
+        assert!(with_ir.grouped.is_empty());
+        assert_eq!(with_ir.foliage_instances, [] as [FoliageInstance; 0]);
+
+        let et = ExtractedTerrain {
+            level: "TEST".to_string(),
+            pws_path: String::new(),
+            origin_xy_m: [0.0, 0.0],
+            height_2m_cell_m: 2.0,
+            height_2m_width: 0,
+            height_2m_height: 0,
+            heights_2m: Vec::new(),
+            positions: Vec::new(),
+            triangles: Vec::new(),
+            tri_layers: Vec::new(),
+            mesh_window_m: [0.0, 0.0, 0.0],
+            mesh_cell_m: 2.0,
+            decoded_tile_count: 0,
+            macro_color_tiles: Vec::new(),
+            splat_tiles: Vec::new(),
+            fine_tiles_05m: wrcg_formats::terrain_extract::PwsFineHeightMap::from_tiles(Vec::new()),
+            vegetation_trees: Vec::new(),
+            vegetation_ground: Vec::new(),
+        };
+        let et_cfg = HismClusterBuildInput {
+            extracted_terrain: Some(&et),
+            ..base_cfg
+        };
+        let with_et = collect_stage_foliage_groups(&et_cfg).unwrap();
+        assert!(with_et.grouped.is_empty());
+        assert_eq!(with_et.foliage_instances, [] as [FoliageInstance; 0]);
+
+        stage_core::remove_dir_retry(&root).unwrap();
     }
 }

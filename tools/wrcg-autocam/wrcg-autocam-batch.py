@@ -47,11 +47,16 @@ KNOWN_MAPS = {
     "mcss3": (0, 5, "MC_MONTECARLO"),
     "nzss2": (10, 3, "NZ_NEW_ZEALAND"),
     "jpjapan": (12, 1, "JP_JAPAN"),
+    "crss1": (2, 1, "HR_CROATIA"),
+    "fiss3": (7, 1, "FI2_FINLAND"),
+    "gbss1": (20, 1, "GB_WALESGB"),
+    "tkss1": (19, 1, "TK_TURKEY"),
+    "ypss1": (8, 1, "BE_YPRES"),
 }
 
 
 def log(msg: str) -> None:
-    print(f"[wrcg-autocam-batch] {msg}", flush=True)
+    print(f"[wrcg-autocam-batch {datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
 def norm_key(s: str) -> str:
@@ -74,7 +79,7 @@ def resolve_map(manifest: dict, manifest_path: pathlib.Path, job: dict) -> dict:
                 sl_data = json.loads(p.read_text(encoding="utf-8"))
             except Exception:
                 sl_data = {}
-    level_hint = str(sl_data.get("wrcg_level") or "").strip()
+    level_hint = str(sl_data.get("wrcg_level") or manifest.get("wrcg_level") or "").strip()
     if job.get("rally") is not None:
         rally = int(job["rally"])
     elif known:
@@ -202,22 +207,29 @@ def run_job(ipc, base: int, log_path: pathlib.Path, job: dict, global_started: f
             wa.close_all_messageboxes(ipc, base)
 
         out_png = out_dir / f"{sid}.png"
-        try:
-            w, h, fmt, png_bytes = wa.capture_png(ipc, out_png)
-        except Exception as exc:
-            log(f"    capture failed ({exc}); clearing overlays, re-hooking swapchain, retrying once")
+        capture_err = None
+        for attempt in range(3):
             try:
-                ipc.cmd("REPREP", timeout=30.0)
-            except Exception as rexc:
-                log(f"    REPREP failed: {rexc}")
-            wa.clear_overlays(ipc, base)
-            wa.hide_hud(ipc)
-            cam = wa.get_camera(ipc, base)
-            free_mode = wa.ensure_freecam(ipc, base, cam)
-            wa.set_pose(ipc, free_mode, pos, look, hfov)
-            time.sleep(0.12)
-            wa.close_all_messageboxes(ipc, base)
-            w, h, fmt, png_bytes = wa.capture_png(ipc, out_png)
+                w, h, fmt, png_bytes = wa.capture_png(ipc, out_png)
+                capture_err = None
+                break
+            except Exception as exc:
+                capture_err = exc
+                log(f"    capture attempt {attempt + 1}/3 failed ({exc})")
+                if attempt < 2:
+                    # Cold first-time stage loads can stall Present for >10s;
+                    # retry the capture in place (do NOT rescan the swapchain:
+                    # REPREP walks the whole working set and freezes the game).
+                    time.sleep(0.8)
+                    wa.clear_overlays(ipc, base)
+                    wa.hide_hud(ipc)
+                    cam = wa.get_camera(ipc, base)
+                    free_mode = wa.ensure_freecam(ipc, base, cam)
+                    wa.set_pose(ipc, free_mode, pos, look, hfov)
+                    time.sleep(0.15)
+                    wa.close_all_messageboxes(ipc, base)
+        if capture_err is not None:
+            raise capture_err
         capture_res = (w, h, fmt)
         elapsed = time.time() - t_shot
         log(f"    saved {out_png.name} {w}x{h} fmt={fmt} ({png_bytes/1e6:.2f} MB) in {elapsed:.1f}s")
@@ -318,6 +330,13 @@ def main() -> int:
             # keep going: next LaunchSpecial can recover unless the game died
             if not wa.find_wrcg_pids():
                 log("game exited; stopping batch")
+                break
+            try:
+                ping_status, _ = ipc.cmd("PING", timeout=2.0)
+            except Exception:
+                ping_status = ""
+            if ping_status != "OK":
+                log("game IPC unresponsive; stopping batch")
                 break
     ok_count = sum(1 for d in done if d.get("ok"))
     log(f"batch finished: {ok_count}/{len(done)} jobs OK in {time.time()-started:.1f}s")

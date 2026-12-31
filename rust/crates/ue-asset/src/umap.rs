@@ -427,6 +427,7 @@ pub enum HismCollisionMode {
 pub struct HismRenderFlags {
     pub cast_shadow: bool,
     pub affect_distance_field_lighting: bool,
+    pub evaluate_world_position_offset: bool,
     pub collision: HismCollisionMode,
     pub mobility: HismMobility,
 }
@@ -444,6 +445,7 @@ impl HismRenderFlags {
         Self {
             cast_shadow: false,
             affect_distance_field_lighting: false,
+            evaluate_world_position_offset: true,
             collision: HismCollisionMode::NoCollision,
             mobility: HismMobility::Static,
         }
@@ -455,9 +457,18 @@ impl HismRenderFlags {
         Self {
             cast_shadow: true,
             affect_distance_field_lighting: false,
+            evaluate_world_position_offset: true,
             collision: HismCollisionMode::NoCollision,
             mobility: HismMobility::Static,
         }
+    }
+
+    /// Disable World Position Offset evaluation (`bEvaluateWorldPositionOffset = false`) so
+    /// custom 1-UV `.P3D` flora never receives wind/bend vertex displacement.
+    #[must_use]
+    pub const fn without_wpo(mut self) -> Self {
+        self.evaluate_world_position_offset = false;
+        self
     }
 }
 
@@ -4168,9 +4179,18 @@ impl UmapBuilder {
     fn ensure_material_imports(&mut self, materials: &[(String, String)]) -> Vec<PropertyValue> {
         let mut out = Vec::with_capacity(materials.len());
         for (mpkg, mobj) in materials {
-            let mimp =
-                self.ensure_asset_import("/Script/Engine", "MaterialInstanceConstant", mpkg, mobj);
-            out.push(PropertyValue::Object(mimp));
+            if mpkg.is_empty() || mobj.is_empty() {
+                // Null element preserves the StaticMesh's default material at that slot index.
+                out.push(PropertyValue::Object(0));
+            } else {
+                let mimp = self.ensure_asset_import(
+                    "/Script/Engine",
+                    "MaterialInstanceConstant",
+                    mpkg,
+                    mobj,
+                );
+                out.push(PropertyValue::Object(mimp));
+            }
         }
         out
     }
@@ -4719,6 +4739,12 @@ fn apply_hism_render_flags(
         "bAffectDistanceFieldLighting".to_string(),
         PropertyValue::Bool(flags.affect_distance_field_lighting),
     );
+    if !flags.evaluate_world_position_offset {
+        hism_props.insert(
+            "bEvaluateWorldPositionOffset".to_string(),
+            PropertyValue::Bool(false),
+        );
+    }
     let mobility_entry = match flags.mobility {
         HismMobility::Static => "Static",
         HismMobility::Movable => "Movable",
@@ -7972,6 +7998,12 @@ mod tests {
         let (_, tree_comp) = builder
             .add_hism_actor(&make_hism("WrcgVeg_Tree", HismRenderFlags::tree()), &usmap)
             .unwrap();
+        let (_, native_no_wpo_comp) = builder
+            .add_hism_actor(
+                &make_hism("WrcgVeg_NativeNoWpo", HismRenderFlags::tree().without_wpo()),
+                &usmap,
+            )
+            .unwrap();
 
         let tmp = std::env::temp_dir().join("ue_asset_spine_hism_flags_test");
         let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
@@ -7980,8 +8012,9 @@ mod tests {
         verify_package_identity(&tmp, &dst).unwrap();
 
         let reloaded = UmapBuilder::open_donor(&dst).unwrap();
-        assert_hism_flags_reloaded(&reloaded, grass_comp, false, &usmap);
-        assert_hism_flags_reloaded(&reloaded, tree_comp, true, &usmap);
+        assert_hism_flags_reloaded(&reloaded, grass_comp, false, None, &usmap);
+        assert_hism_flags_reloaded(&reloaded, tree_comp, true, None, &usmap);
+        assert_hism_flags_reloaded(&reloaded, native_no_wpo_comp, true, Some(false), &usmap);
         let _ = stage_core::fs_ops::remove_dir_retry(&tmp);
     }
 
@@ -7989,6 +8022,7 @@ mod tests {
         umap: &UmapBuilder,
         comp_ref: i32,
         expected_cast_shadow: bool,
+        expected_eval_wpo: Option<bool>,
         usmap: &Usmap,
     ) {
         let payload = &umap.exports_data[(comp_ref - 1) as usize];
@@ -8007,6 +8041,10 @@ mod tests {
         assert_eq!(
             props.get("bAffectDistanceFieldLighting"),
             Some(&PropertyValue::Bool(false))
+        );
+        assert_eq!(
+            props.get("bEvaluateWorldPositionOffset"),
+            expected_eval_wpo.map(PropertyValue::Bool).as_ref()
         );
         assert_eq!(props.get("Mobility"), Some(&PropertyValue::Byte(0)));
         assert_eq!(
@@ -9535,6 +9573,68 @@ mod tests {
             resolve_import_name(&umap.header, hmat),
             Some("MI_Ribwort_RVT_Munster")
         );
+    }
+
+    #[test]
+    fn hism_override_materials_preserves_null_slots_for_bark_only_override() {
+        let Some((usmap, mut builder)) =
+            oracle_usmap_and_builder("/Game/Levels/WrcgBirchBarkOracle", "WrcgBirchBarkOracle")
+        else {
+            return;
+        };
+        let white_bark = (
+            "/Game/Environments/Test/Materials/MI_WrcgTestBirchWhiteBark".to_string(),
+            "MI_WrcgTestBirchWhiteBark".to_string(),
+        );
+        let hism_spec = HismActorSpec {
+            actor_name: "InstancedFoliage_BirchTest".to_string(),
+            component_name: "HISM_BirchTest".to_string(),
+            mesh_package_path: "/Game/Foliage/Trees/Silverbirch/SM_Silverbirch03".to_string(),
+            mesh_asset_name: "SM_Silverbirch03".to_string(),
+            override_materials: vec![
+                white_bark.clone(),
+                (String::new(), String::new()),
+                white_bark,
+            ],
+            sorted_instances: vec![0],
+            instance_reorder_table: vec![0],
+            num_built_instances: 1,
+            instance_count_to_render: 1,
+            occlusion_layer_num_nodes: 1,
+            built_instance_bounds_min: [0.0, 0.0, 0.0],
+            built_instance_bounds_max: [100.0, 100.0, 500.0],
+            mesh_bounds_origin: [0.0, 0.0, 250.0],
+            mesh_bounds_extent: [100.0, 100.0, 250.0],
+            mesh_bounds_radius: 300.0,
+            start_cull_distance: 40_000,
+            end_cull_distance: 60_000,
+            hism_extras: vec![0u8; 4],
+            render_flags: HismRenderFlags::tree(),
+        };
+        let (_, hism_comp) = builder.add_hism_actor(&hism_spec, &usmap).unwrap();
+        let mut hp = 0usize;
+        let hprops = read_unversioned_properties(
+            &builder.exports_data[(hism_comp - 1) as usize],
+            &mut hp,
+            &usmap,
+            "HierarchicalInstancedStaticMeshComponent",
+        )
+        .unwrap();
+        let Some(PropertyValue::Array(hmats)) = hprops.get("OverrideMaterials") else {
+            panic!("HISM missing OverrideMaterials");
+        };
+        assert_eq!(hmats.len(), 3);
+        let (PropertyValue::Object(s0), PropertyValue::Object(s1), PropertyValue::Object(s2)) =
+            (&hmats[0], &hmats[1], &hmats[2])
+        else {
+            panic!("expected ObjectProperty slots in OverrideMaterials");
+        };
+        assert_eq!(
+            resolve_import_name(&builder.header, *s0),
+            Some("MI_WrcgTestBirchWhiteBark")
+        );
+        assert_eq!(*s1, 0, "empty leaf slot must serialize as FPackageIndex(0)");
+        assert_eq!(*s2, *s0, "transition bark slot must reuse white bark MIC");
     }
 
     #[test]

@@ -1,0 +1,182 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.1.0)'
+        required: true
+        type: string
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG } else { $env:REF_NAME }
+          if (-not $tag -or $tag -notmatch '^v[0-9A-Za-z._-]+$') {
+            Write-Error "Invalid release tag '$tag'. Expected format starting with 'v' (e.g. v0.1.0)."
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Write-Host "Preparing release $tag"
+
+      - name: Verify bin/acr_stage.usmap is present
+        run: |
+          $usmap = "bin/acr_stage.usmap"
+          if (-not (Test-Path -Path $usmap -PathType Leaf) -or (Get-Item $usmap).Length -eq 0) {
+            Write-Host "::error::Missing or empty $usmap. Track bin/acr_stage.usmap in git (git add -f bin/acr_stage.usmap) before cutting a release."
+            exit 1
+          }
+          $hash = (Get-FileHash -Path $usmap -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Verified $usmap ($((Get-Item $usmap).Length) bytes, sha256=$hash)"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust -> target
+            rust/stage-studio-ui -> target
+
+      - name: Locate Windows SDK fxc.exe
+        # rust/stage-studio-ui/.cargo/config.toml points GPUI_FXC_PATH at gitignored tools/fxc-shim.exe
+        # for local GNU builds; override it with the runner's Windows SDK x64 fxc.exe.
+        run: |
+          $fxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter fxc.exe -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\fxc\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $fxc) {
+            $cmd = Get-Command fxc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $fxc = $cmd.Source }
+          }
+          if (-not $fxc) {
+            Write-Error "Could not locate Windows SDK x64 fxc.exe for GPUI_FXC_PATH."
+            exit 1
+          }
+          Write-Host "Using GPUI_FXC_PATH=$fxc"
+          Add-Content -Path $env:GITHUB_ENV -Value "GPUI_FXC_PATH=$fxc"
+
+      - name: Build release CLI
+        run: cargo build --manifest-path rust/Cargo.toml --release -p stage-studio --locked
+
+      - name: Build release GUI
+        run: cargo build --manifest-path rust/stage-studio-ui/Cargo.toml --release --locked
+
+      - name: Download and verify retoc v0.1.5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/trumank/retoc/releases/download/v0.1.5/retoc_cli-x86_64-pc-windows-msvc.zip'
+          $expectedSha256 = 'cc036b06ad3bdcf7003690b00d82719980c374e48a95bf0654f9959148d263aa'
+          $tmpDir = Join-Path $env:RUNNER_TEMP 'retoc-v0.1.5'
+          $zipPath = Join-Path $tmpDir 'retoc.zip'
+          $extractDir = Join-Path $tmpDir 'extract'
+          $outDir = Join-Path $tmpDir 'bundle'
+
+          Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $extractDir, $outDir -Force | Out-Null
+
+          Invoke-WebRequest -Uri $url -OutFile $zipPath
+          $actualSha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            Write-Error "retoc SHA-256 mismatch! Expected $expectedSha256, got $actualSha256"
+            exit 1
+          }
+
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          foreach ($name in @('retoc.exe', 'LICENSE', 'README.md')) {
+            $found = Get-ChildItem -Path $extractDir -Recurse -File -Filter $name | Select-Object -First 1
+            if (-not $found) {
+              Write-Error "Expected '$name' inside retoc v0.1.5 archive but did not find it."
+              exit 1
+            }
+            Copy-Item -Path $found.FullName -Destination (Join-Path $outDir $name) -Force
+          }
+
+          $oodle = Get-ChildItem -Path $outDir -Recurse -File -Filter 'oo2core_9_win64.dll'
+          if ($oodle) {
+            Write-Error "Refusing to bundle oo2core_9_win64.dll."
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "RETOC_BUNDLE_DIR=$outDir"
+
+      - name: Assemble portable Windows package
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgName = "RallyStageBinder-$env:TAG-win-x64"
+          $distDir = Join-Path $PWD 'dist'
+          $stageDir = Join-Path $distDir $pkgName
+          $zipPath = Join-Path $distDir "$pkgName.zip"
+          $sumsPath = Join-Path $distDir 'SHA256SUMS.txt'
+
+          Remove-Item -Path $distDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path `
+            (Join-Path $stageDir 'bin/retoc'), `
+            (Join-Path $stageDir 'custom'), `
+            (Join-Path $stageDir 'licenses') -Force | Out-Null
+
+          Copy-Item 'rust/stage-studio-ui/target/release/stage-studio-ui.exe' (Join-Path $stageDir 'RallyStageBinder.exe') -Force
+          Copy-Item 'rust/target/release/stage-studio.exe' (Join-Path $stageDir 'bin/stage-studio.exe') -Force
+          Copy-Item 'bin/acr_stage.usmap' (Join-Path $stageDir 'bin/acr_stage.usmap') -Force
+          Copy-Item (Join-Path $env:RETOC_BUNDLE_DIR 'retoc.exe') (Join-Path $stageDir 'bin/retoc/retoc.exe') -Force
+          Copy-Item (Join-Path $env:RETOC_BUNDLE_DIR 'LICENSE') (Join-Path $stageDir 'bin/retoc/LICENSE') -Force
+          Copy-Item (Join-Path $env:RETOC_BUNDLE_DIR 'README.md') (Join-Path $stageDir 'bin/retoc/README.md') -Force
+          New-Item -ItemType File -Path (Join-Path $stageDir 'custom/.gitkeep') -Force | Out-Null
+          Copy-Item 'LICENSE' (Join-Path $stageDir 'LICENSE') -Force
+          Copy-Item 'README.md' (Join-Path $stageDir 'README.md') -Force
+          Copy-Item 'rust/stage-studio-ui/fonts/DINish-OFL.txt' (Join-Path $stageDir 'licenses/DINish-OFL.txt') -Force
+          Copy-Item 'rust/stage-studio-ui/fonts/Plex-OFL.txt' (Join-Path $stageDir 'licenses/Plex-OFL.txt') -Force
+
+          $forbidden = Get-ChildItem -Path $stageDir -Recurse -File | Where-Object {
+            $_.Name -ieq 'oo2core_9_win64.dll' -or $_.Extension -ieq '.pdb'
+          }
+          if ($forbidden) {
+            Write-Error "Forbidden files found in release package: $($forbidden.FullName -join ', ')"
+            exit 1
+          }
+
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText($sumsPath, "$zipHash  $pkgName.zip`n", [System.Text.UTF8Encoding]::new($false))
+
+          Write-Host "Packaged $zipPath ($((Get-Item $zipPath).Length) bytes, sha256=$zipHash)"
+          Get-ChildItem -Path $stageDir -Recurse -File | Select-Object @{Name='RelPath';Expression={$_.FullName.Substring($stageDir.Length + 1)}}, Length | Format-Table -AutoSize
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Rally Stage Binder ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
+          files: |
+            dist/RallyStageBinder-${{ steps.meta.outputs.tag }}-win-x64.zip
+            dist/SHA256SUMS.txt

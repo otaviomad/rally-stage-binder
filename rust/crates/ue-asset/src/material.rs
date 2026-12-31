@@ -1002,6 +1002,29 @@ impl MaterialInstanceCloner {
         normal_tex: (&str, &str),
         orm_tex: (&str, &str),
     ) -> Result<(Vec<u8>, Vec<u8>)> {
+        self.clone_masked_road_surface_with_specular(
+            package_path,
+            asset_name,
+            base_color_tex,
+            normal_tex,
+            orm_tex,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::clone_masked_road_surface`] that optionally overrides or inserts
+    /// `Global_SpecularIntensity` (verified live scalar on `M_MasterMaskedSurfaces`, default
+    /// `1.0` -> UE5 `Specular = 0.50`) so gravel/dirt road overlays match `Section 0` matte
+    /// Fresnel (`0.16` -> `0.08`) while snow overlays stay untouched (`None`).
+    pub fn clone_masked_road_surface_with_specular(
+        &self,
+        package_path: &str,
+        asset_name: &str,
+        base_color_tex: (&str, &str),
+        normal_tex: (&str, &str),
+        orm_tex: (&str, &str),
+        global_specular_intensity: Option<f32>,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
         if !self.is_masked_road_donor() {
             bail!(
                 "Donor is not a zero-VT M_MasterMaskedSurfaces masked road donor with Color/Normal/ORM + Tiling slots"
@@ -1026,6 +1049,18 @@ impl MaterialInstanceCloner {
             (orm_tex.0.to_string(), orm_tex.1.to_string()),
         );
         spec.scalar_overrides.insert("Tiling".to_string(), 1.0);
+        if let Some(spec_intensity) = global_specular_intensity {
+            if matches!(
+                params.get("Global_SpecularIntensity"),
+                Some(MaterialParamValue::Scalar { .. })
+            ) {
+                spec.scalar_overrides
+                    .insert("Global_SpecularIntensity".to_string(), spec_intensity);
+            } else {
+                spec.scalar_inserts
+                    .insert("Global_SpecularIntensity".to_string(), spec_intensity);
+            }
+        }
         for name in ["OpacityPowerClose", "OpacityPowerFar"] {
             if matches!(params.get(name), Some(MaterialParamValue::Scalar { .. })) {
                 spec.scalar_overrides.insert(name.to_string(), 1.0);

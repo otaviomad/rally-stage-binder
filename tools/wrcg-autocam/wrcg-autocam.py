@@ -106,13 +106,24 @@ def find_wrcg_pids() -> list[int]:
     return pids
 
 
+def _unlink_quiet(p: pathlib.Path, attempts: int = 100) -> None:
+    # The injected DLL polls autocam_cmd.txt every ~40ms; on Windows an unlink
+    # racing with its open() fails with a sharing violation (WinError 32).
+    for _ in range(attempts):
+        try:
+            p.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            time.sleep(0.05)
+
+
 class WrcgIpc:
     def __init__(self) -> None:
         IPC_DIR.mkdir(parents=True, exist_ok=True)
         for p in IPC_DIR.glob("ack_*.txt"):
-            p.unlink(missing_ok=True)
+            _unlink_quiet(p)
         for p in (IPC_DIR / "autocam_cmd.txt", IPC_DIR / "capture.raw", IPC_DIR / "capture.raw.meta"):
-            p.unlink(missing_ok=True)
+            _unlink_quiet(p)
         self.seq = int(time.time() * 1000) & 0x3FFFFFFF
 
     def cmd(self, verb: str, args: str = "", timeout: float = 5.0) -> tuple[str, str]:

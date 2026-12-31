@@ -1,11 +1,12 @@
 use crate::app::{ActiveModal, StageStudioApp};
 use crate::queue::Phase;
 use crate::theme::{self, Palette};
+use crate::util::ISSUES_URL;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
-    svg,
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
+    StatefulInteractiveElement, Styled, div, px, svg, transparent_black,
 };
 
 impl StageStudioApp {
@@ -17,12 +18,19 @@ impl StageStudioApp {
         } else {
             match self.queue.phase {
                 Phase::Review => format!("QUEUE   |   {}", self.queue.len()),
-                Phase::Running if self.queue.total() == 1 => "EXPORTING".into(),
-                Phase::Running => format!(
-                    "EXPORTING   {}/{} DONE",
-                    self.queue.completed(),
-                    self.queue.total()
-                ),
+                Phase::Running => {
+                    let pct =
+                        (self.queue.overall_progress().clamp(0.0, 0.99) * 100.0).round() as u32;
+                    if self.queue.total() == 1 {
+                        format!("EXPORTING  {pct}%")
+                    } else {
+                        format!(
+                            "EXPORTING  {}/{} · {pct}%",
+                            self.queue.completed(),
+                            self.queue.total()
+                        )
+                    }
+                }
                 Phase::Results if self.queue.failed() == 0 => "RESULTS".into(),
                 Phase::Results => format!("RESULTS   |   {} TO RETRY", self.queue.failed()),
             }
@@ -48,6 +56,7 @@ impl StageStudioApp {
                         ),
                 )
             })
+            .child(report_issue_button(p))
             .child(
                 theme::button("queue", label, p, highlighted, false)
                     .font_family(theme::DISPLAY)
@@ -132,4 +141,33 @@ fn brand(p: Palette) -> impl IntoElement {
                 .child(div().flex_1().bg(p.yellow))
                 .child(div().flex_1().bg(p.red)),
         )
+}
+
+fn report_issue_button(p: Palette) -> impl IntoElement {
+    h_flex()
+        .id("report-issue")
+        .role(Role::Link)
+        .aria_label("Report an issue on GitHub")
+        .tooltip(|window, cx| theme::tooltip("Report an issue on GitHub").build(window, cx))
+        .tab_index(0)
+        .flex_shrink_0()
+        .h(px(theme::CONTROL))
+        .px(px(10.))
+        .gap(px(6.))
+        .items_center()
+        .border_2()
+        .border_color(transparent_black())
+        .cursor_pointer()
+        .font_family(theme::UI)
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.muted)
+        .whitespace_nowrap()
+        .hover(move |el| el.bg(p.hover).border_color(p.soft).text_color(p.ink))
+        .focus_visible(move |el| el.border_color(p.blue_badge).text_color(p.ink))
+        .active(move |el| el.bg(p.well).text_color(p.ink))
+        .child("Report an issue")
+        .child(theme::icon("icons/github.svg", 15.))
+        .on_click(|_, _, cx| cx.open_url(ISSUES_URL))
 }

@@ -9,3 +9,7 @@ work/
 *.log
 .DS_Store
 Thumbs.db
+
+# Bundled runtime binaries (keep only the UE5 schema mapping tracked for CI & releases)
+bin/*
+!bin/acr_stage.usmap

@@ -6,6 +6,7 @@ pub mod crowd_07;
 pub mod datatable;
 pub mod deploy;
 pub mod dm_gi_bake;
+pub mod donors;
 pub mod foliage_07;
 pub mod hism;
 pub mod maintenance;
@@ -13,6 +14,7 @@ pub mod pacenotes;
 pub mod pipeline;
 mod pipeline_07;
 mod pipeline_pkg;
+pub mod progress;
 pub mod prop_cook;
 pub mod road_bake;
 pub mod spawn_anchors;
@@ -70,7 +72,11 @@ pub use hism::{
 pub use maintenance::{
     MaintenanceReport, RepairJournal, check_installed, repair_installed, rollback_repair,
 };
-pub use pipeline::{CookedHismGroup, ExportOptions, ExportSummary, StageTimings, run_stage_export};
+pub use pipeline::{
+    CookedHismGroup, ExportOptions, ExportSummary, StageTimings, run_stage_export,
+    run_stage_export_with_progress,
+};
+pub use progress::{ExportPhase, ExportProgressEvent};
 pub use spawn_anchors::{
     LIMBO_PLANE_HALF_EXTENT_M, ResolvedStageAnchors, SERVICE_PARK_Z_CLEARANCE_M,
     START_END_Z_CLEARANCE_M, StageEndpoints, add_limbo_plane_collision, resolve_stage_anchors,

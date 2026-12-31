@@ -4,7 +4,8 @@ pub mod oodle;
 pub mod toc;
 
 pub use compress::{
-    CompressionReport, compare_containers, compress_container, needs_repack, repair_bootstrap,
+    CompressOptions, CompressionReport, VerifyMode, compare_containers, compress_container,
+    compress_container_with_progress, needs_repack, repair_bootstrap,
 };
 pub use mounts::{
     InstalledState, TripletInfo, installed_stage_states, patch_priority, scan_triplets,
